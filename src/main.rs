@@ -5,6 +5,7 @@ compile_error!("Cursorious runs on macOS only.");
 mod ax;
 mod consent;
 mod hands;
+mod image;
 mod keys;
 mod mouse;
 mod policy;
@@ -48,11 +49,18 @@ define_class!(
         fn toggle_allow_all(&self, _sender: Option<&AnyObject>) {
             consent::toggle_allow_all();
         }
+        #[unsafe(method(toggleImages:))]
+        fn toggle_images(&self, _sender: Option<&AnyObject>) {
+            image::toggle();
+        }
         /// Called for each item right before the menu opens.
         #[unsafe(method(validateMenuItem:))]
         fn validate(&self, item: &NSMenuItem) -> bool {
             if item.action() == Some(sel!(toggleAllowAll:)) {
                 item.setState(consent::allow_all() as isize);
+            }
+            if item.action() == Some(sel!(toggleImages:)) {
+                item.setState(image::enabled() as isize);
             }
             true
         }
@@ -104,16 +112,18 @@ fn main() {
         ns_string!("Answering an MCP client"),
     );
 
-    let (stop_title, allow_title, quit_title) = if turkish() {
+    let (stop_title, allow_title, image_title, quit_title) = if turkish() {
         (
             "Durdur ve izinleri geri al (Esc Esc)",
             "Hepsine izin ver, sorma",
+            "Pencere görüntüsüne izin ver",
             "Cursorious’tan Çık",
         )
     } else {
         (
             "Stop and withdraw approvals (Esc Esc)",
             "Allow everything, don’t ask",
+            "Allow window pictures",
             "Quit Cursorious",
         )
     };
@@ -133,16 +143,19 @@ fn main() {
     let allow_item = item(allow_title, sel!(toggleAllowAll:));
     unsafe { allow_item.setTarget(Some(&target)) };
     menu.addItem(&allow_item);
+    let image_item = item(image_title, sel!(toggleImages:));
+    unsafe { image_item.setTarget(Some(&target)) };
+    menu.addItem(&image_item);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&item(quit_title, sel!(terminate:)));
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(-1.0);
     if let Some(button) = status.button(mtm) {
-        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             ns_string!("cursorarrow.motionlines"),
             Some(ns_string!("Cursorious")),
         );
-        match image {
-            Some(image) => button.setImage(Some(&image)),
+        match icon {
+            Some(icon) => button.setImage(Some(&icon)),
             None => button.setTitle(ns_string!("Cu")),
         }
     }

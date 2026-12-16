@@ -3,7 +3,7 @@
 use crate::{
     ax, consent,
     hands::{self, Step},
-    policy, stop, turkish,
+    image, policy, stop, turkish,
 };
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use serde::Deserialize;
@@ -33,6 +33,8 @@ struct LookArgs {
     app: String,
     #[serde(default)]
     positions: bool,
+    #[serde(default)]
+    image: bool,
 }
 
 #[derive(Deserialize)]
@@ -42,17 +44,20 @@ struct DoArgs {
     steps: Vec<Step>,
     #[serde(default)]
     positions: bool,
+    #[serde(default)]
+    image: bool,
 }
 
 fn tools() -> Value {
     let app = json!({"type":"string","description":"Name of a running application, for example Calculator"});
     let positions = json!({"type":"boolean","description":"Also return the center of every text and control as [label, x, y], and of every area as [name, x, y, width, height]"});
+    let image = json!({"type":"boolean","description":"Also return a picture of the window. Only for applications that list no useful controls, or for something drawn such as an icon or a tooltip. The user has to switch this on. Picture pixels divided by image_scale are window points."});
     json!({"tools":[
         {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, and named areas. Fast, takes no screenshot and does not bring the window forward.",
-         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"positions":positions}},
+         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"positions":positions,"image":image}},
          "annotations":{"readOnlyHint":true}},
         {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Stops at the first problem and says which step.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also in the background and while they move. Add #2 to a name for the second control with that name.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name and checks the result. Prefer it to click and type.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls.\n{\"click\":[x,y]} {\"double_click\":[x,y]} {\"drag\":[[x,y],...]} one continuous stroke.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} {\"key\":\"cmd+z\"} {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. Everything except press and the waits brings the window to the front.",
-         "inputSchema":{"type":"object","additionalProperties":false,"required":["app","steps"],"properties":{"app":app,"positions":positions,"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
+         "inputSchema":{"type":"object","additionalProperties":false,"required":["app","steps"],"properties":{"app":app,"positions":positions,"image":image,"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
     ]})
 }
 
@@ -108,15 +113,15 @@ async fn ask(header: String, message: String, ticket: u64) -> bool {
 
 async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
     let invalid = |e: serde_json::Error| format!("Invalid arguments: {e}");
-    let (app, steps, positions) = match name {
+    let (app, steps, positions, with_image) = match name {
         "look" => {
             let a: LookArgs = serde_json::from_value(args).map_err(invalid)?;
-            (a.app, None, a.positions)
+            (a.app, None, a.positions, a.image)
         }
         "do" => {
             let a: DoArgs = serde_json::from_value(args).map_err(invalid)?;
             hands::validate(&a.steps)?;
-            (a.app, Some(a.steps), a.positions)
+            (a.app, Some(a.steps), a.positions, a.image)
         }
         _ => return Err("Unknown tool.".into()),
     };
@@ -176,9 +181,22 @@ async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
         return Err("Stopped by the user.".into());
     }
     let pid = app.pid;
-    let result = tokio::task::spawn_blocking(move || match steps {
-        None => hands::look(pid, positions, Instant::now()),
-        Some(steps) => hands::run(pid, &steps, positions, ticket),
+    let result = tokio::task::spawn_blocking(move || {
+        let mut result = match steps {
+            None => hands::look(pid, positions, Instant::now()),
+            Some(steps) => hands::run(pid, &steps, positions, ticket),
+        }?;
+        if with_image {
+            // The steps have already run, so a missing picture is no failure.
+            match image::take(pid, ticket) {
+                Ok(picture) => {
+                    result["image"] = json!(picture.data);
+                    result["image_scale"] = json!(picture.scale);
+                }
+                Err(e) => result["image_error"] = json!(e),
+            }
+        }
+        Ok(result)
     })
     .await
     .map_err(|_| "The call failed unexpectedly.".to_string())?;
@@ -208,7 +226,14 @@ async fn answer(state: &State, line: &str) -> Option<Value> {
                 .unwrap_or_default()
                 .to_string();
             match call(state, &name, req["params"]["arguments"].clone()).await {
-                Ok(v) => json!({"content":[{"type":"text","text":v.to_string()}]}),
+                Ok(mut v) => {
+                    let picture = v.as_object_mut().and_then(|o| o.remove("image"));
+                    let mut content = vec![json!({"type":"text","text":v.to_string()})];
+                    if let Some(data) = picture {
+                        content.push(json!({"type":"image","data":data,"mimeType":"image/png"}));
+                    }
+                    json!({"content":content})
+                }
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
             }
         }

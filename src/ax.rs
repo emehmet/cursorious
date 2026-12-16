@@ -390,16 +390,22 @@ fn role_name(role: &str) -> Option<&'static str> {
     })
 }
 
+fn front_window(app: &Cf) -> Option<Cf> {
+    app.get("AXFocusedWindow")
+        .or_else(|| app.get("AXMainWindow"))
+}
+
+pub fn window_rect(pid: i32) -> Option<Rect> {
+    front_window(&application(pid)?)?.rect()
+}
+
 /// Reads the front window of one application without bringing it forward.
 pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
     if !is_trusted() {
         return Err("Cursorious has no Accessibility permission. Turn it on in System Settings > Privacy & Security > Accessibility.".into());
     }
     let app = application(pid).ok_or("That application cannot be read.")?;
-    let window = app
-        .get("AXFocusedWindow")
-        .or_else(|| app.get("AXMainWindow"))
-        .ok_or("The application has no open window.")?;
+    let window = front_window(&app).ok_or("The application has no open window.")?;
     let rect = window.rect().ok_or("The window has no position.")?;
     let title = window.string("AXTitle").unwrap_or_default();
     let started = Instant::now();

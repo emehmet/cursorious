@@ -47,9 +47,9 @@ official result.
 | Read a tooltip of a drawn icon (MB-11) | 0 of 3 | 72 s |
 
 In the failed IR-01 run the test app's permission prompt was answered before
-the agent acted, most likely by the person at the Mac. MB-11 cannot pass: the
-icons and the tooltip exist only as pixels, and Cursorious does not look at
-pixels. Other tools
+the agent acted, most likely by the person at the Mac. MB-11 could not pass:
+the icons and the tooltip exist only as pixels, and this version had no window
+pictures. Other tools
 [pass all seven](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv).
 The three multi-app tasks, and working while someone else uses the Mac, have
 not been tested.
@@ -58,7 +58,8 @@ not been tested.
 
 **`look`** returns the front window of an application: title, size, displayed
 text, control names with their current values, and named areas. With
-`"positions": true` it adds where each one is.
+`"positions": true` it adds where each one is. With `"image": true` it adds a
+picture of the window, if you have switched that on.
 
 **`do`** runs up to 60 steps in order, then returns what `look` returns. It
 stops at the first problem and says which step failed.
@@ -97,6 +98,15 @@ scripts/install.sh
 
 Then allow **Cursorious** in System Settings > Privacy & Security >
 Accessibility. It does not need Screen Recording.
+
+### Optional: window pictures
+
+Some applications do not describe their controls. For those you can switch on
+"Allow window pictures" in the menu. macOS then asks for the Screen Recording
+permission; restart Cursorious after you allow it. The agent gets a single
+picture when it asks for one. It shows the windows of that one application and
+nothing else on your screen, and it is not saved to disk. Hiding keys and card
+numbers does not work in pictures.
 
 Add it to Claude Code:
 
@@ -140,8 +150,8 @@ every build, and macOS will ask for the permission again after each one.
   tools tell the agent to treat it as data, but cannot guarantee that it does.
 - Web browsers are not blocked. Think before you allow one.
 - Some applications, Pinta among them, do not describe their controls to macOS.
-  There the agent has to work with points, and needs a screenshot from
-  somewhere else to find them.
+  There the agent has to work with points, and needs window pictures to find
+  them.
 - Only tested on one Mac so far. Windows and Linux are not supported.
 
 ## Development
@@ -155,6 +165,7 @@ cargo clippy --all-targets -- -D warnings
 |---|---|
 | `src/ax.rs` | Reads windows and presses controls through Accessibility |
 | `src/hands.rs` | Runs the steps of a call |
+| `src/image.rs` | Optional window pictures |
 | `src/mouse.rs` | Pointer events |
 | `src/policy.rs` | Blocked applications and risky steps |
 | `src/consent.rs` | The approval dialog |
