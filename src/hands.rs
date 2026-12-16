@@ -43,6 +43,17 @@ pub enum Place {
     Name(String),
 }
 
+/// A list item, and the one it goes next to.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Move {
+    item: String,
+    #[serde(default)]
+    above: Option<String>,
+    #[serde(default)]
+    below: Option<String>,
+}
+
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Ring {
@@ -59,7 +70,8 @@ pub enum Step {
     Hover(Place),
     Click([f64; 2]),
     DoubleClick([f64; 2]),
-    Drag(Vec<[f64; 2]>),
+    Drag(Vec<Place>),
+    Move(Move),
     DragTo(Handover),
     TypeRing(Ring),
     Type(String),
@@ -110,8 +122,15 @@ pub fn validate(steps: &[Step]) -> Result<(), String> {
                 if points.len() < 2 || points.len() > 400 {
                     return Err("A drag needs 2 to 400 points.".into());
                 }
-                points.iter().try_for_each(|p| finite(p))?
+                points.iter().try_for_each(|p| match p {
+                    Place::Point(p) => finite(p),
+                    Place::Name(_) => Ok(()),
+                })?
             }
+            Step::Move(m) if m.above.is_some() == m.below.is_some() => {
+                return Err("A move needs either \"above\" or \"below\".".into())
+            }
+            Step::Move(_) => {}
             Step::TypeRing(r) => {
                 finite(&[r.center[0], r.center[1], r.radius])?;
                 if r.items.is_empty() || r.items.len() > 60 {
@@ -142,7 +161,10 @@ pub fn receivers(steps: &[Step]) -> Vec<String> {
 }
 
 pub fn look(pid: i32, positions: bool, started: Instant) -> Result<Value, String> {
-    let window = read(pid)?;
+    Ok(describe(&read(pid)?, positions, started))
+}
+
+fn describe(window: &Window, positions: bool, started: Instant) -> Value {
     let origin = window.rect;
     let place = |rect: Option<Rect>| {
         let (x, y) = rect?.center();
@@ -197,14 +219,14 @@ pub fn look(pid: i32, positions: bool, started: Instant) -> Result<Value, String
             _ => json!(shorten(name)),
         })
         .collect();
-    Ok(json!({
+    json!({
         "areas": areas,
         "title": shorten(&window.title),
         "size": [origin.w as i64, origin.h as i64],
         "texts": texts,
         "controls": controls,
         "ms": started.elapsed().as_millis() as u64,
-    }))
+    })
 }
 
 /// A known issuer prefix and the checksum every payment card number passes.
@@ -284,6 +306,39 @@ fn read(pid: i32) -> Result<Window, String> {
     Ok(window)
 }
 
+/// Reading some windows takes long. Those are not read more often than needed.
+const QUICK: Duration = Duration::from_millis(150);
+
+/// Reads the window once it has stopped changing, so that clients do not have
+/// to guess how long to wait.
+fn settled(pid: i32) -> Result<Window, String> {
+    let same = |a: &Window, b: &Window| {
+        a.title == b.title
+            && a.texts == b.texts
+            && a.controls.len() == b.controls.len()
+            && a.controls
+                .iter()
+                .zip(&b.controls)
+                .all(|(a, b)| a.name == b.name && a.value == b.value && a.enabled == b.enabled)
+    };
+    let started = Instant::now();
+    let mut last = ax::read_window(pid, READ_LIMIT)?;
+    if started.elapsed() > QUICK {
+        return Ok(last);
+    }
+    sleep(ms(120));
+    while started.elapsed() < ms(800) {
+        let next = ax::read_window(pid, READ_LIMIT)?;
+        let done = same(&last, &next);
+        last = next;
+        if done {
+            break;
+        }
+        sleep(ms(60));
+    }
+    Ok(last)
+}
+
 /// True once per process.
 fn first_visit(pid: i32) -> bool {
     static SEEN: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
@@ -307,6 +362,55 @@ fn pick<'a>(controls: &'a [Control], query: &str) -> Result<&'a Control, String>
         }
     }
     Err(error)
+}
+
+/// Whether the name was not there at all, rather than there several times.
+fn is_missing(error: &str) -> bool {
+    error.starts_with("No control")
+}
+
+/// Where something with this name is: a control, a displayed text, an area, or
+/// an unnamed control that shows the name, as files in Finder do.
+fn locate(window: &Window, name: &str) -> Result<Rect, String> {
+    let found = match pick(&window.controls, name) {
+        Ok(control) => control.rect(),
+        Err(e) if !is_missing(&e) => return Err(e),
+        Err(e) => {
+            let named = |list: &[(String, Option<Rect>)]| {
+                let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
+                pick_index(&names, name).map(|i| list[i].1)
+            };
+            let shown = || {
+                let unnamed: Vec<&Control> = window
+                    .controls
+                    .iter()
+                    .filter(|c| c.name.is_empty())
+                    .collect();
+                let values: Vec<&str> = unnamed
+                    .iter()
+                    .map(|c| c.value.as_deref().unwrap_or_default())
+                    .collect();
+                pick_index(&values, name).map(|i| unnamed[i].rect())
+            };
+            let or = |found: Result<_, String>, next: &dyn Fn() -> Result<_, String>| match found {
+                Err(e) if is_missing(&e) => next(),
+                other => other,
+            };
+            or(or(named(&window.texts), &|| named(&window.areas)), &shown).map_err(|other| {
+                if is_missing(&other) {
+                    e
+                } else {
+                    other
+                }
+            })?
+        }
+    };
+    let rect = found.ok_or_else(|| format!("\"{name}\" has no position."))?;
+    let ((x, y), w) = (rect.center(), window.rect);
+    if x < w.x || y < w.y || x >= w.x + w.w || y >= w.y + w.h {
+        return Err(format!("\"{name}\" is scrolled out of view."));
+    }
+    Ok(rect)
 }
 
 fn pick_index(names: &[&str], query: &str) -> Result<usize, String> {
@@ -572,9 +676,7 @@ impl Hands {
         if self.behind()?.is_none() {
             self.front()?;
         }
-        if pick(&window.controls, name).is_err() {
-            *window = ax::read_window(self.pid, READ_LIMIT)?;
-        }
+        self.expect(window, name)?;
         let field = pick(&window.controls, name)?;
         if field.role == "PopUpButton" {
             return self.choose(window, name, text);
@@ -685,16 +787,45 @@ impl Hands {
         Ok(false)
     }
 
-    fn find(&self, window: &mut Window, name: &str) -> Result<(f64, f64), String> {
-        *window = ax::read_window(self.pid, READ_LIMIT)?;
-        let rect = match pick(&window.controls, name) {
-            Ok(control) => control.rect(),
-            Err(e) => {
-                let names: Vec<&str> = window.areas.iter().map(|a| a.0.as_str()).collect();
-                window.areas[pick_index(&names, name).map_err(|_| e)?].1
+    /// Reads the window again until the name is there. An earlier step may still
+    /// be bringing it up.
+    fn expect(&self, window: &mut Window, name: &str) -> Result<(), String> {
+        let until = Instant::now() + ms(700);
+        while matches!(locate(window, name), Err(e) if is_missing(&e)) {
+            self.check()?;
+            if Instant::now() > until {
+                break;
             }
+            sleep(ms(40));
+            *window = ax::read_window(self.pid, READ_LIMIT)?;
+        }
+        Ok(())
+    }
+
+    fn place(&self, window: &mut Window, place: &Place) -> Result<(f64, f64), String> {
+        match place {
+            Place::Point(p) => self.point(*p),
+            Place::Name(name) => {
+                self.expect(window, name)?;
+                Ok(locate(window, name)?.center())
+            }
+        }
+    }
+
+    /// Drags a list item to just above or below another one.
+    fn reorder(&mut self, window: &mut Window, step: &Move) -> Result<(), String> {
+        // After an earlier move the items are still sliding to their places.
+        *window = settled(self.pid)?;
+        let (next_to, share) = match (&step.above, &step.below) {
+            (Some(name), _) => (name, 0.15),
+            (None, Some(name)) => (name, 0.85),
+            (None, None) => return Err("A move needs a place.".into()),
         };
-        Ok(rect.ok_or(format!("\"{name}\" has no position."))?.center())
+        let (x, from) = locate(window, &step.item)?.center();
+        let target = locate(window, next_to)?;
+        let (cx, cy) = target.center();
+        let row = ax::row_rect(self.pid, cx, cy).unwrap_or(target);
+        self.drag(&[(x, from), (x, row.y + row.h * share)], self.pid)
     }
 
     fn write(&mut self, text: &str) -> Result<(), String> {
@@ -750,12 +881,23 @@ impl Hands {
     fn press(&mut self, window: &mut Window, names: &[String]) -> Result<(), String> {
         for (i, name) in names.iter().enumerate() {
             self.check()?;
-            // Earlier presses may have changed the window, so look again once.
-            if pick(&window.controls, name).is_err() {
-                *window = ax::read_window(self.pid, READ_LIMIT)?;
-            }
+            self.expect(window, name)?;
             let done = format!("{i} of {} pressed.", names.len());
-            let control = pick(&window.controls, name).map_err(|e| format!("{e} {done}"))?;
+            let control = match pick(&window.controls, name) {
+                Ok(control) => control,
+                // A displayed text, such as a row of a list.
+                Err(e) if is_missing(&e) => {
+                    let at = locate(window, name)
+                        .map_err(|e| format!("{e} {done}"))?
+                        .center();
+                    if self.behind()?.is_none() || !ax::select_row(self.pid, at.0, at.1) {
+                        self.click(at, 1, false)
+                            .map_err(|e| format!("{e} {done}"))?;
+                    }
+                    continue;
+                }
+                Err(e) => return Err(format!("{e} {done}")),
+            };
             if !control.enabled {
                 return Err(format!("\"{name}\" is disabled. {done}"));
             }
@@ -811,6 +953,12 @@ pub fn run(
 ) -> Result<Value, String> {
     let started = Instant::now();
     let mut window = read(pid)?;
+    // The first reading may have had to wait for a page, so time another one.
+    let again = Instant::now();
+    if let Ok(fresh) = ax::read_window(pid, READ_LIMIT) {
+        window = fresh;
+    }
+    let quick = again.elapsed() < QUICK;
     let mut hands = Hands {
         pid,
         rect: window.rect,
@@ -821,23 +969,28 @@ pub fn run(
     };
     let _guard = hands.behind()?.map(|_| Guard::start(pid));
     for (i, step) in steps.iter().enumerate() {
+        // The step before may have replaced controls that keep their names.
+        let passive = |s: &Step| matches!(s, Step::WaitMs(_) | Step::WaitText(_));
+        if i > 0 && !passive(step) && quick {
+            window = ax::read_window(pid, READ_LIMIT)?;
+        }
         let result = match step {
             Step::Press(Names::One(n)) => hands.press(&mut window, std::slice::from_ref(n)),
             Step::Press(Names::Many(names)) => hands.press(&mut window, names),
             Step::Fill(fields) => fields
                 .iter()
                 .try_for_each(|(name, text)| hands.fill(&mut window, name, text)),
-            Step::Hover(Place::Point(p)) => hands.point(*p).and_then(|at| hands.hover(at)),
-            Step::Hover(Place::Name(name)) => {
-                hands.find(&mut window, name).and_then(|at| hands.hover(at))
-            }
+            Step::Hover(place) => hands
+                .place(&mut window, place)
+                .and_then(|at| hands.hover(at)),
             Step::Click(p) => hands.point(*p).and_then(|at| hands.click(at, 1, false)),
             Step::DoubleClick(p) => hands.point(*p).and_then(|at| hands.click(at, 2, false)),
             Step::Drag(points) => points
                 .iter()
-                .map(|p| hands.point(*p))
+                .map(|p| hands.place(&mut window, p))
                 .collect::<Result<Vec<_>, _>>()
                 .and_then(|path| hands.drag(&path, pid)),
+            Step::Move(step) => hands.reorder(&mut window, step),
             Step::DragTo(step) => hands.drag_to(step),
             Step::TypeRing(ring) => ring.items.iter().enumerate().try_for_each(|(n, item)| {
                 let angle = std::f64::consts::TAU * n as f64 / ring.items.len() as f64;
@@ -865,10 +1018,17 @@ pub fn run(
             Step::WaitText(text) => hands.wait_text(&mut window, text),
             Step::WaitMs(n) => hands.pause(ms(*n)),
         };
-        result.map_err(|e| format!("Step {} of {} failed: {e}", i + 1, steps.len()))?;
+        if let Err(e) = result {
+            let e = format!("Step {} of {} failed: {e}", i + 1, steps.len());
+            if stop::count() != ticket {
+                return Err(e);
+            }
+            // Often a dialog is in the way. Seeing it saves the client a call.
+            let now = settled(pid).map(|w| describe(&w, positions, started));
+            return Err(now.map_or(e.clone(), |now| format!("{e}\nThe window now: {now}")));
+        }
     }
-    sleep(ms(60));
-    look(pid, positions, started)
+    Ok(describe(&settled(pid)?, positions, started))
 }
 
 #[cfg(test)]
@@ -883,6 +1043,7 @@ mod tests {
     fn steps_are_parsed_strictly_and_bounded() {
         assert!(steps(json!([
             {"press":["All Clear","4"]},{"press":"Equals"},{"drag":[[1,2],[3,4]]},
+            {"drag":["notes.txt","Archive"]},{"move":{"item":"A","above":"B"}},
             {"drag_to":{"from":[1,2],"app":"TextEdit","to":[3,4]}},
             {"type_ring":{"center":[10,10],"radius":5,"items":["12","1"]}},
             {"fill":{"Name":"A","Note":""}},{"hover":"Actions"},{"hover":[1,2]},
@@ -897,6 +1058,8 @@ mod tests {
             json!([{"key":"cmd+nope"}]),
             json!([{"wait_ms":60000}]),
             json!([{"fill":{}}]),
+            json!([{"move":{"item":"A"}}]),
+            json!([{"move":{"item":"A","above":"B","below":"C"}}]),
             json!([{"fill":{"Name":"two\nlines"}}]),
             json!([{"click":[1e9,2]}]),
             json!([{"press":"A","type":"B"}]),

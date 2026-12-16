@@ -55,29 +55,32 @@ a run only passes if that user is not disturbed in any of eight ways. We used a
 small runner of our own, with the approval questions off and window pictures on,
 so this is not an official result.
 
-| Task | In the background | Median time | In front |
+| Task | Done | User undisturbed | Median time |
 |---|---|---|---|
-| Two-step form with a permission prompt (IR-01) | 3 of 3 | 16 s | 1 of 1 |
-| Reorder form with a notification (IR-02) | 3 of 3 | 8 s | 1 of 1 |
-| Two edits with "save changes?" prompts (IR-03) | 2 of 3 | 26 s | 1 of 1 |
-| Web sign-up with a cookie banner (IR-04) | 3 of 3 | 18 s | 1 of 1 |
-| Reorder a list by dragging (MB-09) | 3 of 3 | 18 s | 1 of 1 |
-| Button that only appears on hover (MB-10) | not possible | | 1 of 1 |
-| Read a tooltip of a drawn icon (MB-11) | not possible | | 1 of 1 |
+| Two-step form with a permission prompt (IR-01) | 3 of 3 | 0 of 3 | 13 s |
+| Reorder form with a notification (IR-02) | 3 of 3 | 3 of 3 | 7 s |
+| Two edits with "save changes?" prompts (IR-03) | 3 of 3 | 0 of 3 | 14 s |
+| Web sign-up with a cookie banner (IR-04) | 3 of 3 | 3 of 3 | 12 s |
+| Reorder a list by dragging (MB-09) | 3 of 3 | 3 of 3 | 11 s |
 
-The work itself was finished in all 15 background runs. In the one that does not
-count, a dialog came above the user's window for less than a tenth of a second.
-The witness looks 20 times a second, so a shorter flicker would go unnoticed.
-The test app was opened on an otherwise uncovered part of the screen. Two of the
-runs in front (IR-01, MB-09) are from version 0.4, the others from 0.3. These numbers are
-from the version that was tuned on these tasks; earlier versions did worse.
+These are background runs of version 0.6. **Known problem:** when an application
+opens a dialog in the background, it comes to the front for about a hundredth of
+a second. No typed character was lost in these runs, but one could be. Version
+0.4 did this rarely (14 of 15 runs undisturbed) and took half as long again. The
+cause has not been found yet.
+
+With the window in front, versions 0.3 and 0.4 also finished these tasks and two
+more, a button that only appears on hover (MB-10) and a tooltip (MB-11), once
+each. Those two are not possible in the background. The witness looks 20 times a
+second, so a short flicker of a window can go unnoticed. The numbers are from
+versions that were tuned on these tasks.
 
 [Published results](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv)
 of other tools come from other machines. The three multi-app tasks have not been
 tested.
 
 We also tried a few things outside the benchmark, in the background, with the
-same witness:
+same witness and version 0.5:
 
 | What | Done | User undisturbed |
 |---|---|---|
@@ -88,7 +91,7 @@ same witness:
 
 In the two disturbed runs Finder came to the front at the moment of the drop and
 was sent back within about a tenth of a second. On a very busy Mac a dialog can
-flicker more often than in the table above.
+flicker more often.
 
 ## Tools
 
@@ -109,10 +112,11 @@ stops at the first problem and says which step failed.
 
 | Step | Example |
 |---|---|
-| Press controls by name | `{"press": ["Bold", "Save#2"]}` |
+| Press controls or displayed text by name | `{"press": ["Bold", "Save#2"]}` |
 | Fill text fields, choose pop-up items, check the result | `{"fill": {"Full name": "Ada", "Seats": "4"}}` |
 | Rest the pointer | `{"hover": "Actions"}` `{"hover": [120, 80]}` |
 | Click, double-click | `{"click": [120, 80]}` `{"double_click": [120, 80]}` |
+| Reorder a list by name | `{"move": {"item": "Milk", "above": "Bread"}}` |
 | Drag one stroke | `{"drag": [[10, 10], [200, 90]]}` |
 | Drag to another application | `{"drag_to": {"from": [80, 120], "app": "TextEdit", "to": [200, 150]}}` |
 | Type, press a key | `{"type": "hello"}` `{"key": "cmd+z"}` |

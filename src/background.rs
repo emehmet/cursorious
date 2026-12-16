@@ -48,6 +48,7 @@ extern "C" {
 extern "C" {
     fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn pthread_set_qos_class_self_np(class: u32, priority: c_int) -> c_int;
 }
 
 /// Functions without a public declaration. Any of them may be missing in
@@ -57,6 +58,8 @@ struct Private {
     set_window_location: unsafe extern "C" fn(Ref, f64, f64),
     post_record: unsafe extern "C" fn(Ref, *const u8) -> i32,
     set_field: unsafe extern "C" fn(Ref, u32, i64),
+    get_front: unsafe extern "C" fn(*mut c_void) -> i32,
+    set_front: unsafe extern "C" fn(Ref, u32, u32) -> i32,
 }
 
 pub fn find_private(name: &str) -> Option<*mut c_void> {
@@ -94,6 +97,14 @@ fn private() -> Result<&'static Private, String> {
                     *mut c_void,
                     unsafe extern "C" fn(Ref, u32, i64),
                 >(find_private("SLEventSetIntegerValueField")?),
+                get_front: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut c_void) -> i32,
+                >(find_private("_SLPSGetFrontProcess")?),
+                set_front: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Ref, u32, u32) -> i32,
+                >(find_private("SLPSSetFrontProcessWithOptions")?),
             })
         })
         .as_ref()
@@ -146,13 +157,12 @@ fn pause(ms: u64) {
     sleep(Duration::from_millis(ms));
 }
 
-/// An application that counts itself active while it stays in the background.
-pub struct Active {
-    pid: i32,
+/// One window of one process, as the window server knows it.
+struct Peer {
     psn: [u8; 8],
     window: u32,
 }
-impl Active {
+impl Peer {
     /// Kind 0x0D is an event of AppKit itself: 1 activated, 2 deactivated.
     fn tell(&self, kind: u8, subtype: u8) -> bool {
         let mut record = [0u8; 0xF8];
@@ -170,20 +180,28 @@ impl Active {
         )
     }
 }
+/// An application that counts itself active while it stays in the background.
+/// Dropping this ends it, so it must only be made for the target.
+pub struct Active {
+    pid: i32,
+    peer: Peer,
+}
 impl Active {
     /// A busy application may take its time. Pressing a button before it has
     /// taken notice would let it come to the front with its next dialog.
     fn wait_until(&self, active: bool) {
         let until = Instant::now() + Duration::from_millis(800);
-        while ax::believes_active(self.pid) != active && Instant::now() < until {
+        while ax::believes_active(self.pid) != Some(active) && Instant::now() < until {
             pause(4);
         }
     }
 }
 impl Drop for Active {
     fn drop(&mut self) {
-        self.tell(0x0D, 2);
+        self.peer.tell(0x0D, 2);
         self.wait_until(false);
+        // It says so a little before it has finished handling it.
+        pause(30);
     }
 }
 
@@ -204,18 +222,20 @@ impl Target {
         }
         let active = Active {
             pid: self.pid,
-            psn,
-            window: self.window,
+            peer: Peer {
+                psn,
+                window: self.window,
+            },
         };
-        if !active.tell(0x0D, 1) {
+        if !active.peer.tell(0x0D, 1) {
             return Err("The window could not be prepared for background input.".into());
         }
         active.wait_until(true);
         pause(20);
         if key {
             // The pair that makes a window the key window.
-            active.tell(1, 0);
-            active.tell(2, 0);
+            active.peer.tell(1, 0);
+            active.peer.tell(2, 0);
             pause(20);
         }
         Ok(active)
@@ -443,6 +463,43 @@ impl Target {
     }
 }
 
+/// What it takes to give the front back to the user's window at once.
+struct Front {
+    target: [u8; 8],
+    user: Peer,
+}
+impl Front {
+    fn of(target: i32) -> Option<Self> {
+        let pid = ax::focused_pid().filter(|user| *user != target)?;
+        let psn = |pid: i32| {
+            let mut psn = [0u8; 8];
+            let found = unsafe { GetProcessForPID(pid, psn.as_mut_ptr().cast()) } == 0;
+            found.then_some(psn)
+        };
+        Some(Self {
+            target: psn(target)?,
+            user: Peer {
+                psn: psn(pid)?,
+                window: ax::window_number(pid)?,
+            },
+        })
+    }
+    /// For an application that has activated itself, not for a user who went
+    /// there.
+    fn restore(&self) {
+        let Ok(functions) = private() else { return };
+        let mut now = [0u8; 8];
+        let front = unsafe { (functions.get_front)(now.as_mut_ptr().cast()) } == 0;
+        if front && now == self.target && !ax::user_switched() {
+            let psn = self.user.psn.as_ptr().cast();
+            // 0x200: as if the user had asked for it.
+            unsafe { (functions.set_front)(psn, self.user.window, 0x200) };
+            self.user.tell(1, 0);
+            self.user.tell(2, 0);
+        }
+    }
+}
+
 /// Watches the window order while steps run behind the user's window, and for
 /// a moment longer, because a dialog may open late.
 pub struct Guard(Arc<AtomicBool>);
@@ -451,11 +508,17 @@ impl Guard {
         let done = Arc::new(AtomicBool::new(false));
         let flag = done.clone();
         std::thread::spawn(move || {
+            // User interactive: on a busy Mac every late millisecond is visible.
+            unsafe { pthread_set_qos_class_self_np(0x21, 0) };
             let Some(order) = ax::Order::of(pid) else {
                 return;
             };
+            let front = Front::of(pid);
             let mut until = None;
             while until.is_none_or(|end| Instant::now() < end) {
+                if let Some(front) = &front {
+                    front.restore();
+                }
                 if !order.restore() {
                     return;
                 }

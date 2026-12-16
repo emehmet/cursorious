@@ -471,7 +471,7 @@ pub struct Order {
 
 /// Whether someone has just clicked or used Command, as in Command-Tab. Only
 /// the real mouse and keyboard count, not what is sent to one process.
-fn user_switched() -> bool {
+pub fn user_switched() -> bool {
     // 1: the state of the hardware. 1: left button down. 12: modifier keys.
     [1, 12]
         .iter()
@@ -517,23 +517,43 @@ impl Order {
     }
 }
 
-/// Whether the point is on an item that is moved by drag and drop.
-pub fn is_list_item(pid: i32, x: f64, y: f64) -> bool {
-    let mut node = inside(pid, x, y).map(|c| c.element);
+/// The element at the point or around it that has one of these roles.
+fn around(pid: i32, x: f64, y: f64, roles: &[&str]) -> Option<Cf> {
+    let mut node = inside(pid, x, y)?.element;
     for _ in 0..8 {
-        let Some(element) = node else { return false };
-        let role = element.string("AXRole").unwrap_or_default();
-        if matches!(role.as_str(), "AXRow" | "AXTable" | "AXOutline" | "AXList") {
-            return true;
+        if roles.contains(&node.string("AXRole")?.as_str()) {
+            return Some(node);
         }
-        node = element.get("AXParent");
+        node = node.get("AXParent")?;
     }
-    false
+    None
 }
 
-/// Whether the application itself believes that it is the active one.
-pub fn believes_active(pid: i32) -> bool {
-    application(pid).and_then(|a| a.flag("AXFrontmost")) == Some(true)
+/// Whether the point is on an item that is moved by drag and drop.
+pub fn is_list_item(pid: i32, x: f64, y: f64) -> bool {
+    around(pid, x, y, &["AXRow", "AXTable", "AXOutline", "AXList"]).is_some()
+}
+
+/// Selects the row of a list at that point without a click. False when the list
+/// does not take it. A click would let the application come to the front with
+/// the next thing it shows.
+pub fn select_row(pid: i32, x: f64, y: f64) -> bool {
+    let (Some(row), Some(key)) = (around(pid, x, y, &["AXRow"]), Cf::text("AXSelected")) else {
+        return false;
+    };
+    let set = unsafe { AXUIElementSetAttributeValue(row.0, key.0, kCFBooleanTrue) } == OK;
+    set && row.flag("AXSelected") == Some(true)
+}
+
+/// The whole row of a list at that point.
+pub fn row_rect(pid: i32, x: f64, y: f64) -> Option<Rect> {
+    around(pid, x, y, &["AXRow"])?.rect()
+}
+
+/// Whether the application itself believes that it is the active one. `None`
+/// when it does not answer.
+pub fn believes_active(pid: i32) -> Option<bool> {
+    application(pid)?.flag("AXFrontmost")
 }
 
 /// Electron applications describe their pages only when they are asked to.
