@@ -32,6 +32,7 @@ extern "C" {
     fn _AXUIElementGetWindow(element: Ref, id: *mut u32) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> Ref;
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
     fn AXValueGetValue(value: Ref, kind: u32, out: *mut c_void) -> u8;
 }
 
@@ -462,27 +463,57 @@ pub fn focused_pid() -> Option<i32> {
 pub struct Order {
     target: (i64, i64),
     user: i32,
+    app: Cf,
     window: Cf,
     raise: Cf,
+    front: Cf,
 }
+
+/// Whether someone has just clicked or used Command, as in Command-Tab. Only
+/// the real mouse and keyboard count, not what is sent to one process.
+fn user_switched() -> bool {
+    // 1: the state of the hardware. 1: left button down. 12: modifier keys.
+    [1, 12]
+        .iter()
+        .any(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(1, *kind) } < 0.7)
+}
+
 impl Order {
     pub fn of(target: i32) -> Option<Self> {
         let user = focused_pid().filter(|user| *user != target)?;
+        let app = application(user)?;
         Some(Self {
             target: (i64::from(target), 0),
             user,
-            window: front_window(&application(user)?)?,
+            window: front_window(&app)?,
+            app,
             raise: Cf::text("AXRaise")?,
+            front: Cf::text("AXFrontmost")?,
         })
     }
-    pub fn restore(&self) {
+    /// False when the user has gone to that application themselves. Then there
+    /// is nothing to restore any more.
+    pub fn restore(&self) -> bool {
         let user = (i64::from(self.user), 0);
         let first = windows_on_screen()
             .into_iter()
             .find(|w| *w == self.target || *w == user);
-        if first == Some(self.target) && has_focus(self.user) {
-            unsafe { AXUIElementPerformAction(self.window.0, self.raise.0) };
+        if first != Some(self.target) {
+            return true;
         }
+        if has_focus(self.user) {
+            unsafe { AXUIElementPerformAction(self.window.0, self.raise.0) };
+            return true;
+        }
+        if user_switched() {
+            return false;
+        }
+        // The application has activated itself, as Finder does now and then
+        // after a drop.
+        if focused_pid().map(i64::from) == Some(self.target.0) {
+            unsafe { AXUIElementSetAttributeValue(self.app.0, self.front.0, kCFBooleanTrue) };
+        }
+        true
     }
 }
 
@@ -498,6 +529,19 @@ pub fn is_list_item(pid: i32, x: f64, y: f64) -> bool {
         node = element.get("AXParent");
     }
     false
+}
+
+/// Whether the application itself believes that it is the active one.
+pub fn believes_active(pid: i32) -> bool {
+    application(pid).and_then(|a| a.flag("AXFrontmost")) == Some(true)
+}
+
+/// Electron applications describe their pages only when they are asked to.
+/// Others do not know this attribute and ignore it.
+pub fn ask_for_page(pid: i32) {
+    if let (Some(app), Some(key)) = (application(pid), Cf::text("AXManualAccessibility")) {
+        unsafe { AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue) };
+    }
 }
 
 /// The window server's number of the front window.

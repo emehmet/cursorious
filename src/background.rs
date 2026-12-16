@@ -148,6 +148,7 @@ fn pause(ms: u64) {
 
 /// An application that counts itself active while it stays in the background.
 pub struct Active {
+    pid: i32,
     psn: [u8; 8],
     window: u32,
 }
@@ -169,9 +170,20 @@ impl Active {
         )
     }
 }
+impl Active {
+    /// A busy application may take its time. Pressing a button before it has
+    /// taken notice would let it come to the front with its next dialog.
+    fn wait_until(&self, active: bool) {
+        let until = Instant::now() + Duration::from_millis(800);
+        while ax::believes_active(self.pid) != active && Instant::now() < until {
+            pause(4);
+        }
+    }
+}
 impl Drop for Active {
     fn drop(&mut self) {
         self.tell(0x0D, 2);
+        self.wait_until(false);
     }
 }
 
@@ -191,13 +203,15 @@ impl Target {
             return Err("The application is not running.".into());
         }
         let active = Active {
+            pid: self.pid,
             psn,
             window: self.window,
         };
         if !active.tell(0x0D, 1) {
             return Err("The window could not be prepared for background input.".into());
         }
-        pause(50);
+        active.wait_until(true);
+        pause(20);
         if key {
             // The pair that makes a window the key window.
             active.tell(1, 0);
@@ -268,24 +282,27 @@ impl Target {
         Ok(())
     }
 
+    /// The last point may lie in a window of another process, `receiver`.
     /// `go_on` is asked before every movement. The button is always released.
     pub fn drag(
         &self,
         path: &[(f64, f64)],
+        receiver: i32,
         go_on: impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         let (first, rest) = path.split_first().ok_or("An empty drag.")?;
         let end = rest.last().copied().unwrap_or(*first);
         // macOS drops on the topmost window at that point, whatever it is told.
         let visible = || {
-            [*first, end]
+            [(*first, self.pid), (end, receiver)]
                 .iter()
-                .all(|p| ax::at(p.0, p.1).is_some_and(|(pid, _)| pid == self.pid))
+                .all(|(p, owner)| ax::at(p.0, p.1).is_some_and(|(pid, _)| pid == *owner))
         };
         // A drag and drop session takes the keyboard from the user.
         let guard = ax::focused_pid().and_then(|user| FocusGuard::start(self.pid, user));
         let ready = guard.is_some() && visible();
-        if !ready && ax::is_list_item(self.pid, first.0, first.1) {
+        let expected = receiver != self.pid || ax::is_list_item(self.pid, first.0, first.1);
+        if !ready && expected {
             return Err(format!("Nothing was moved. {NEEDS_SIGHT}"));
         }
         let (_active, gesture) = self.prime(*first)?;
@@ -308,6 +325,17 @@ impl Target {
             }
             Ok::<(), String>(())
         });
+        // A short way can be over before the session has started. Released then,
+        // it would be a click, and a click activates the application.
+        let until = Instant::now() + Duration::from_millis(500);
+        while expected && !session && moved.is_ok() && Instant::now() < until {
+            if go_on().is_err() {
+                break;
+            }
+            self.mouse(DRAGGED, last, 1, 3, gesture)?;
+            pause(12);
+            session = ax::is_dragging(self.pid);
+        }
         // The application first handles the start of the session and the return
         // of the keyboard. It needs to hear the final point until then.
         let until = Instant::now() + Duration::from_millis(600);
@@ -321,10 +349,18 @@ impl Target {
             session = ax::is_dragging(self.pid);
         }
         pause(50);
+        // A window may have moved there in the meantime. Escape ends the
+        // session without a drop, so nothing lands in the wrong application.
+        let safe = !session || (ready && moved.is_ok() && go_on().is_ok() && visible());
+        if !safe {
+            self.keyboard(53, true, 0, &[])?;
+            self.keyboard(53, false, 0, &[])?;
+            pause(60);
+        }
         let released = self.mouse(UP, last, 1, 3, gesture);
         pause(100);
         moved.and(released).and_then(|()| go_on())?;
-        if session && (!ready || self.still_dragging()) {
+        if session && (!safe || self.still_dragging()) {
             return Err(format!(
                 "The drop did not finish, so look before repeating it. {NEEDS_SIGHT}"
             ));
@@ -372,6 +408,11 @@ impl Target {
 
     pub fn key(&self, code: u16, flags: u64) -> Result<(), String> {
         let _active = self.focus()?;
+        self.stroke(code, flags)
+    }
+
+    /// For a caller that holds the focus itself.
+    pub fn stroke(&self, code: u16, flags: u64) -> Result<(), String> {
         self.keyboard(code, true, flags, &[])?;
         pause(8);
         self.keyboard(code, false, flags, &[])?;
@@ -415,7 +456,9 @@ impl Guard {
             };
             let mut until = None;
             while until.is_none_or(|end| Instant::now() < end) {
-                order.restore();
+                if !order.restore() {
+                    return;
+                }
                 if until.is_none() && flag.load(Relaxed) {
                     until = Some(Instant::now() + Duration::from_millis(900));
                 }

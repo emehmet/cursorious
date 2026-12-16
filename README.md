@@ -30,7 +30,8 @@ If the application is not in front, Cursorious leaves it there. Fields are
 filled, items chosen and buttons pressed in the background: your pointer does
 not move, your keyboard focus stays where it is and your clipboard is not
 touched. When an application raises itself to show a dialog, your window is put
-back on top at once, so at most you see a flicker.
+back on top at once, so at most you see a flicker. If it takes the keyboard too,
+the focus returns within a fraction of a second, unless you went there yourself.
 
 Some things have limits there, and the agent is told so:
 
@@ -38,6 +39,8 @@ Some things have limits there, and the agent is told so:
   drops on the topmost window at that point, so nothing may cover it. While an
   item is dragged, Cursorious listens for the notice that the keyboard was taken
   from your application, and gives it back. It does not see what you type.
+- **Free strokes in web pages**, also in Electron applications, have no effect in
+  the background. Forms, lists and drag and drop work there.
 - **Hovering** needs the real pointer and the window in front. The agent can ask
   for that with `"front": true`.
 - Some toolkits, such as GTK, ignore background input and need the front too.
@@ -73,6 +76,20 @@ from the version that was tuned on these tasks; earlier versions did worse.
 of other tools come from other machines. The three multi-app tasks have not been
 tested.
 
+We also tried a few things outside the benchmark, in the background, with the
+same witness:
+
+| What | Done | User undisturbed |
+|---|---|---|
+| Drag a file into a folder in Finder | 5 of 5 | 3 of 5 |
+| Drag files from Finder into another application | 6 of 6 | 6 of 6 |
+| Form, pop-up list, typing and list order in a small Electron page | 12 of 12 | 12 of 12 |
+| Free stroke in that Electron page | 0 of 3 | 3 of 3 |
+
+In the two disturbed runs Finder came to the front at the moment of the drop and
+was sent back within about a tenth of a second. On a very busy Mac a dialog can
+flicker more often than in the table above.
+
 ## Tools
 
 **`look`** returns the front window of an application: title, size, displayed
@@ -97,6 +114,7 @@ stops at the first problem and says which step failed.
 | Rest the pointer | `{"hover": "Actions"}` `{"hover": [120, 80]}` |
 | Click, double-click | `{"click": [120, 80]}` `{"double_click": [120, 80]}` |
 | Drag one stroke | `{"drag": [[10, 10], [200, 90]]}` |
+| Drag to another application | `{"drag_to": {"from": [80, 120], "app": "TextEdit", "to": [200, 150]}}` |
 | Type, press a key | `{"type": "hello"}` `{"key": "cmd+z"}` |
 | Type around a circle | `{"type_ring": {"center": [300, 300], "radius": 180, "items": ["12", "1"]}}` |
 | Scroll | `{"scroll": [200, 200, 5]}` |
