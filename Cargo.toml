@@ -1,0 +1,22 @@
+[package]
+name = "cursorious"
+version = "0.1.0"
+edition = "2021"
+description = "Fast, approval-based macOS control for AI agents, as an MCP server."
+license = "MIT"
+repository = "https://github.com/emehmet/cursorious"
+publish = false
+
+[dependencies]
+block2 = "0.6"
+enigo = "0.6"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-foundation = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros"] }
+
+[profile.release]
+strip = true
+lto = "thin"

@@ -1,0 +1,415 @@
+//! macOS Accessibility: reading a window and pressing its controls without
+//! moving the pointer. Derived from OpenDive.
+use std::{
+    collections::VecDeque,
+    ffi::{c_char, c_void, CStr, CString},
+    ptr,
+    time::{Duration, Instant},
+};
+
+type Ref = *const c_void;
+const OK: i32 = 0;
+const UTF8: u32 = 0x0800_0100;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Pair(f64, f64);
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: Ref) -> u8;
+    static kAXTrustedCheckOptionPrompt: Ref;
+    fn AXUIElementCreateSystemWide() -> Ref;
+    fn AXUIElementCreateApplication(pid: i32) -> Ref;
+    fn AXUIElementCopyAttributeValue(element: Ref, attribute: Ref, value: *mut Ref) -> i32;
+    fn AXUIElementSetAttributeValue(element: Ref, attribute: Ref, value: Ref) -> i32;
+    fn AXUIElementPerformAction(element: Ref, action: Ref) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: Ref, seconds: f32) -> i32;
+    fn AXUIElementCopyElementAtPosition(app: Ref, x: f32, y: f32, element: *mut Ref) -> i32;
+    fn AXUIElementGetPid(element: Ref, pid: *mut i32) -> i32;
+    fn AXUIElementGetTypeID() -> usize;
+    fn AXValueGetTypeID() -> usize;
+    fn AXValueGetValue(value: Ref, kind: u32, out: *mut c_void) -> u8;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFBooleanTrue: Ref;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+    fn CFDictionaryCreate(
+        alloc: Ref,
+        keys: *const Ref,
+        values: *const Ref,
+        count: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> Ref;
+    fn CFStringCreateWithCString(alloc: Ref, text: *const c_char, encoding: u32) -> Ref;
+    fn CFStringGetCString(text: Ref, out: *mut c_char, size: isize, encoding: u32) -> u8;
+    fn CFStringGetLength(text: Ref) -> isize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFArrayGetCount(array: Ref) -> isize;
+    fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFBooleanGetValue(value: Ref) -> u8;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFGetTypeID(value: Ref) -> usize;
+    fn CFRetain(value: Ref) -> Ref;
+    fn CFRelease(value: Ref);
+}
+
+/// An owned Core Foundation reference, never null.
+struct Cf(Ref);
+impl Cf {
+    fn owned(value: Ref) -> Option<Self> {
+        (!value.is_null()).then_some(Self(value))
+    }
+    fn text(s: &str) -> Option<Self> {
+        let s = CString::new(s).ok()?;
+        Self::owned(unsafe { CFStringCreateWithCString(ptr::null(), s.as_ptr(), UTF8) })
+    }
+    fn get(&self, attribute: &str) -> Option<Cf> {
+        let key = Cf::text(attribute)?;
+        let mut out = ptr::null();
+        let err = unsafe { AXUIElementCopyAttributeValue(self.0, key.0, &mut out) };
+        if err == OK {
+            Cf::owned(out)
+        } else {
+            None
+        }
+    }
+    fn is(&self, kind: usize) -> bool {
+        unsafe { CFGetTypeID(self.0) == kind }
+    }
+    fn string(&self, attribute: &str) -> Option<String> {
+        let value = self.get(attribute)?;
+        unsafe {
+            if !value.is(CFStringGetTypeID()) {
+                return None;
+            }
+            // Up to four bytes per UTF-16 unit. Very long text is skipped.
+            let length = CFStringGetLength(value.0);
+            if length > 20_000 {
+                return None;
+            }
+            let mut buf = vec![0u8; length as usize * 4 + 1];
+            (CFStringGetCString(value.0, buf.as_mut_ptr().cast(), buf.len() as isize, UTF8) != 0)
+                .then(|| {
+                    CStr::from_ptr(buf.as_ptr().cast())
+                        .to_string_lossy()
+                        .into_owned()
+                })
+        }
+    }
+    fn filled(&self, attribute: &str) -> Option<String> {
+        self.string(attribute).filter(|s| !s.trim().is_empty())
+    }
+    fn flag(&self, attribute: &str) -> Option<bool> {
+        let value = self.get(attribute)?;
+        unsafe {
+            value
+                .is(CFBooleanGetTypeID())
+                .then(|| CFBooleanGetValue(value.0) != 0)
+        }
+    }
+    fn rect(&self) -> Option<Rect> {
+        let read = |attribute, kind| {
+            let value = self.get(attribute)?;
+            let mut pair = Pair::default();
+            unsafe {
+                (value.is(AXValueGetTypeID())
+                    && AXValueGetValue(value.0, kind, (&mut pair as *mut Pair).cast()) != 0)
+                    .then_some(pair)
+            }
+        };
+        let (Pair(x, y), Pair(w, h)) = (read("AXPosition", 1)?, read("AXSize", 2)?);
+        (w > 1.0 && h > 1.0).then_some(Rect { x, y, w, h })
+    }
+    fn children(&self) -> Vec<Cf> {
+        let Some(list) = self.get("AXChildren") else {
+            return vec![];
+        };
+        unsafe {
+            if !list.is(CFArrayGetTypeID()) {
+                return vec![];
+            }
+            (0..CFArrayGetCount(list.0).min(400))
+                .filter_map(|i| {
+                    let child = CFArrayGetValueAtIndex(list.0, i);
+                    (!child.is_null() && CFGetTypeID(child) == AXUIElementGetTypeID())
+                        .then(|| Cf(CFRetain(child)))
+                })
+                .collect()
+        }
+    }
+    fn pid(&self) -> Option<i32> {
+        let mut pid = 0;
+        (unsafe { AXUIElementGetPid(self.0, &mut pid) } == OK && pid > 0).then_some(pid)
+    }
+    fn name(&self) -> String {
+        ["AXTitle", "AXDescription", "AXPlaceholderValue"]
+            .iter()
+            .find_map(|a| self.filled(a))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    }
+}
+impl Drop for Cf {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) }
+    }
+}
+
+/// Screen position and size in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+impl Rect {
+    pub fn center(&self) -> (f64, f64) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+}
+
+pub fn is_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// macOS lists an application under Accessibility only after it has asked.
+pub fn ask_for_permission() -> bool {
+    unsafe {
+        let options = CFDictionaryCreate(
+            ptr::null(),
+            &kAXTrustedCheckOptionPrompt,
+            &kCFBooleanTrue,
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        );
+        let options = Cf::owned(options);
+        AXIsProcessTrustedWithOptions(options.as_ref().map_or(ptr::null(), |o| o.0)) != 0
+    }
+}
+
+fn own(pid: i32) -> bool {
+    u32::try_from(pid) == Ok(std::process::id())
+}
+
+/// Never our own process: AppKit may only be queried on the main thread.
+fn application(pid: i32) -> Option<Cf> {
+    if own(pid) {
+        return None;
+    }
+    let app = Cf::owned(unsafe { AXUIElementCreateApplication(pid) })?;
+    unsafe { AXUIElementSetMessagingTimeout(app.0, 1.5) };
+    Some(app)
+}
+
+pub fn has_focus(pid: i32) -> bool {
+    let system = Cf::owned(unsafe { AXUIElementCreateSystemWide() });
+    system
+        .and_then(|s| s.get("AXFocusedApplication")?.pid())
+        .is_some_and(|front| front == pid)
+}
+
+/// Activation is asynchronous, so this waits until the application has focus.
+pub fn bring_to_front(pid: i32) -> bool {
+    if has_focus(pid) {
+        return true;
+    }
+    let (Some(app), Some(key)) = (application(pid), Cf::text("AXFrontmost")) else {
+        return false;
+    };
+    if unsafe { AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue) } != OK {
+        return false;
+    }
+    let until = Instant::now() + Duration::from_millis(700);
+    while Instant::now() < until {
+        if has_focus(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Focus {
+    Other,
+    Text,
+    /// A password field.
+    Secret,
+}
+
+/// What would receive typed text.
+pub fn focus_in(pid: i32) -> Focus {
+    let Some(element) = application(pid).and_then(|a| a.get("AXFocusedUIElement")) else {
+        return Focus::Other;
+    };
+    let role = element.string("AXRole").unwrap_or_default();
+    let subrole = element.string("AXSubrole").unwrap_or_default();
+    match (role.as_str(), subrole.as_str()) {
+        ("AXSecureTextField", _) | (_, "AXSecureTextField") => Focus::Secret,
+        (_, "AXSearchField") => Focus::Other,
+        ("AXTextField" | "AXTextArea" | "AXComboBox", _) => Focus::Text,
+        _ => Focus::Other,
+    }
+}
+
+/// Owner and name of what is visible at a screen point. A dialog or another
+/// window may cover the application there.
+pub fn at(x: f64, y: f64) -> Option<(i32, String)> {
+    let system = Cf::owned(unsafe { AXUIElementCreateSystemWide() })?;
+    let mut out = ptr::null();
+    let err = unsafe { AXUIElementCopyElementAtPosition(system.0, x as f32, y as f32, &mut out) };
+    let element = (err == OK).then(|| Cf::owned(out)).flatten()?;
+    let pid = element.pid()?;
+    let name = if own(pid) {
+        String::new()
+    } else {
+        element.name()
+    };
+    Some((pid, name))
+}
+
+/// One control. The element stays live, so its position is read again right
+/// before it is used.
+pub struct Control {
+    element: Cf,
+    pub role: &'static str,
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Press {
+    Done,
+    /// There is no press action, so the control needs a real click.
+    Unsupported,
+    /// No answer. The application may or may not have reacted.
+    Unclear(i32),
+}
+
+impl Control {
+    pub fn press(&self) -> Press {
+        let Some(action) = Cf::text("AXPress") else {
+            return Press::Unsupported;
+        };
+        match unsafe { AXUIElementPerformAction(self.element.0, action.0) } {
+            OK => Press::Done,
+            -25205 | -25206 | -25208 => Press::Unsupported,
+            code => Press::Unclear(code),
+        }
+    }
+    pub fn rect(&self) -> Option<Rect> {
+        self.element.rect()
+    }
+}
+
+pub struct Window {
+    pub title: String,
+    pub rect: Rect,
+    pub controls: Vec<Control>,
+    pub texts: Vec<(String, Option<Rect>)>,
+}
+
+fn role_name(role: &str) -> Option<&'static str> {
+    Some(match role {
+        "AXButton" => "Button",
+        "AXTextField" => "TextField",
+        "AXTextArea" => "TextArea",
+        "AXComboBox" => "ComboBox",
+        "AXCheckBox" => "CheckBox",
+        "AXRadioButton" => "RadioButton",
+        "AXMenuItem" => "MenuItem",
+        "AXMenuButton" => "MenuButton",
+        "AXPopUpButton" => "PopUpButton",
+        "AXLink" => "Link",
+        "AXSlider" => "Slider",
+        "AXImage" => "Image",
+        _ => return None,
+    })
+}
+
+/// Reads the front window of one application without bringing it forward.
+pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
+    if !is_trusted() {
+        return Err("Cursorious has no Accessibility permission. Turn it on in System Settings > Privacy & Security > Accessibility.".into());
+    }
+    let app = application(pid).ok_or("That application cannot be read.")?;
+    let window = app
+        .get("AXFocusedWindow")
+        .or_else(|| app.get("AXMainWindow"))
+        .ok_or("The application has no open window.")?;
+    let rect = window.rect().ok_or("The window has no position.")?;
+    let title = window.string("AXTitle").unwrap_or_default();
+    let started = Instant::now();
+    let (mut controls, mut texts) = (Vec::new(), Vec::new());
+    let mut queue = VecDeque::from([(window, 0)]);
+    let mut visited = 0;
+    while let Some((node, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited > 2500 || controls.len() >= 300 || started.elapsed() > limit {
+            break;
+        }
+        let role = node.string("AXRole").unwrap_or_default();
+        if role == "AXSecureTextField"
+            || (role == "AXTextField"
+                && node.string("AXSubrole").as_deref() == Some("AXSecureTextField"))
+        {
+            continue;
+        }
+        if role == "AXStaticText" && texts.len() < 120 {
+            let text = node.filled("AXValue").or_else(|| node.filled("AXTitle"));
+            if let Some(text) = text.map(|t| visible(&t)).filter(|t| !t.is_empty()) {
+                texts.push((text, node.rect()));
+            }
+        }
+        if depth < 45 {
+            queue.extend(node.children().into_iter().map(|c| (c, depth + 1)));
+        }
+        if let Some(role) = role_name(&role) {
+            controls.push(Control {
+                role,
+                name: node.name(),
+                enabled: node.flag("AXEnabled").unwrap_or(true),
+                element: node,
+            });
+        }
+    }
+    Ok(Window {
+        title,
+        rect,
+        controls,
+        texts,
+    })
+}
+
+/// Drops invisible direction marks, which Calculator puts around its display.
+fn visible(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn own_process_is_never_read() {
+        assert!(application(std::process::id() as i32).is_none());
+        assert!(!own(1) && !own(-1));
+    }
+    #[test]
+    fn direction_marks_are_removed() {
+        assert_eq!(visible("\u{200E}63 "), "63");
+    }
+}
