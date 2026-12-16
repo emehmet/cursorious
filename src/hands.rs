@@ -432,7 +432,13 @@ impl Hands {
                 mouse::drag_to(last)?;
                 sleep(ms(4));
                 Ok::<(), String>(())
-            })
+            })?;
+            // Drawing applications cut a corner that is passed at full speed.
+            // A path of many points is a curve and has no corners to keep.
+            if path.len() <= 20 {
+                sleep(ms(20));
+            }
+            Ok(())
         });
         sleep(ms(15));
         // The button is released whatever happened on the way.

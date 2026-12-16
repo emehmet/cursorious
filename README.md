@@ -32,24 +32,27 @@ background.
 We ran seven of the ten tasks of
 [Cua Driver Bench](https://github.com/trycua/cua/tree/main/libs/cua-driver-bench),
 three times each, with its own test app, prompts and checkers, and Claude
-Sonnet 5.5 as the model. The window was in front and a person answered the
-approval questions. We used a small runner of our own, so this is not an
+Sonnet 5.5 as the model. The window was in front. The first five rows come from
+a run where a person answered the approval questions. The last two were run
+later with the questions off and window pictures on. We used a small runner of our own, so this is not an
 official result.
 
 | Task | Passed | Median time |
 |---|---|---|
 | Reorder form with a notification (IR-02) | 3 of 3 | 10 s |
-| Two-step form with a permission prompt (IR-01) | 2 of 3 | 19 s |
 | Two edits with "save changes?" prompts (IR-03) | 3 of 3 | 25 s |
 | Web sign-up with a cookie banner (IR-04) | 3 of 3 | 20 s |
 | Reorder a list by dragging (MB-09) | 3 of 3 | 12 s |
 | Button that only appears on hover (MB-10) | 3 of 3 | 12 s |
-| Read a tooltip of a drawn icon (MB-11) | 0 of 3 | 72 s |
+| Two-step form with a permission prompt (IR-01) | 3 of 3 | 16 s |
+| Read a tooltip of a drawn icon (MB-11) | 3 of 3 | 13 s |
 
-In the failed IR-01 run the test app's permission prompt was answered before
-the agent acted, most likely by the person at the Mac. MB-11 could not pass:
-the icons and the tooltip exist only as pixels, and this version had no window
-pictures. Other tools
+Earlier runs of those two tasks did worse. IR-01 passed 2 of 3: in one run the
+test app's permission prompt was answered before the agent acted, most likely by
+the person at the Mac. MB-11 passed 0 of 3 without window pictures, because its
+icons and tooltip exist only as pixels.
+
+Other tools also
 [pass all seven](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv).
 The three multi-app tasks, and working while someone else uses the Mac, have
 not been tested.
