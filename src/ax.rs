@@ -29,7 +29,9 @@ extern "C" {
     fn AXUIElementCopyElementAtPosition(app: Ref, x: f32, y: f32, element: *mut Ref) -> i32;
     fn AXUIElementGetPid(element: Ref, pid: *mut i32) -> i32;
     fn AXUIElementGetTypeID() -> usize;
+    fn _AXUIElementGetWindow(element: Ref, id: *mut u32) -> i32;
     fn AXValueGetTypeID() -> usize;
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> Ref;
     fn AXValueGetValue(value: Ref, kind: u32, out: *mut c_void) -> u8;
 }
 
@@ -53,6 +55,7 @@ extern "C" {
     fn CFArrayGetCount(array: Ref) -> isize;
     fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
     fn CFArrayGetTypeID() -> usize;
+    fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
     fn CFBooleanGetValue(value: Ref) -> u8;
     fn CFBooleanGetTypeID() -> usize;
     fn CFGetTypeID(value: Ref) -> usize;
@@ -287,6 +290,22 @@ pub fn focus_in(pid: i32) -> Focus {
     }
 }
 
+/// What one application has at a screen point, even if another window covers it.
+pub fn inside(pid: i32, x: f64, y: f64) -> Option<Control> {
+    let app = application(pid)?;
+    let mut out = ptr::null();
+    let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut out) };
+    let element = (err == OK).then(|| Cf::owned(out)).flatten()?;
+    let role = role_name(&element.string("AXRole")?).unwrap_or("Other");
+    Some(Control {
+        role,
+        name: element.name(),
+        enabled: element.flag("AXEnabled").unwrap_or(true),
+        value: None,
+        element,
+    })
+}
+
 /// Owner and name of what is visible at a screen point. A dialog or another
 /// window may cover the application there.
 pub fn at(x: f64, y: f64) -> Option<(i32, String)> {
@@ -338,6 +357,12 @@ impl Control {
     }
     pub fn read_value(&self) -> Option<String> {
         self.element.value(self.role)
+    }
+    /// Changes the text without any key press.
+    pub fn set_value(&self, text: &str) {
+        if let (Some(key), Some(text)) = (Cf::text("AXValue"), Cf::text(text)) {
+            unsafe { AXUIElementSetAttributeValue(self.element.0, key.0, text.0) };
+        }
     }
     pub fn request_focus(&self) {
         if let Some(key) = Cf::text("AXFocused") {
@@ -393,6 +418,89 @@ fn role_name(role: &str) -> Option<&'static str> {
 fn front_window(app: &Cf) -> Option<Cf> {
     app.get("AXFocusedWindow")
         .or_else(|| app.get("AXMainWindow"))
+}
+
+/// Owner and level of every window on the screen, front to back.
+fn windows_on_screen() -> Vec<(i64, i64)> {
+    let number = |dictionary: Ref, key: &Cf| unsafe {
+        let mut n = 0i64;
+        let value = CFDictionaryGetValue(dictionary, key.0);
+        (!value.is_null() && CFNumberGetValue(value, 4, (&mut n as *mut i64).cast()) != 0)
+            .then_some(n)
+    };
+    // 1: on-screen windows only. 16: without the desktop.
+    let list = Cf::owned(unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) });
+    let keys = (Cf::text("kCGWindowOwnerPID"), Cf::text("kCGWindowLayer"));
+    let (Some(list), (Some(owner), Some(layer))) = (list, keys) else {
+        return vec![];
+    };
+    (0..unsafe { CFArrayGetCount(list.0) })
+        .filter_map(|i| {
+            let window = unsafe { CFArrayGetValueAtIndex(list.0, i) };
+            Some((number(window, &owner)?, number(window, &layer)?))
+        })
+        .collect()
+}
+
+/// Whether a drag and drop session of this application is on the screen.
+pub fn is_dragging(pid: i32) -> bool {
+    // 500: the level of the dragged picture.
+    windows_on_screen().contains(&(i64::from(pid), 500))
+}
+
+/// Puts the user's window back on top if a window of another application has
+/// come above it. Applications raise themselves when they open a dialog, even
+/// in the background. The keyboard focus has not moved, so only the order is
+/// restored. Everything slow is prepared beforehand.
+pub struct Order {
+    target: (i64, i64),
+    user: i32,
+    window: Cf,
+    raise: Cf,
+}
+impl Order {
+    pub fn of(target: i32) -> Option<Self> {
+        let user = Cf::owned(unsafe { AXUIElementCreateSystemWide() })?
+            .get("AXFocusedApplication")?
+            .pid()
+            .filter(|user| *user != target)?;
+        Some(Self {
+            target: (i64::from(target), 0),
+            user,
+            window: front_window(&application(user)?)?,
+            raise: Cf::text("AXRaise")?,
+        })
+    }
+    pub fn restore(&self) {
+        let user = (i64::from(self.user), 0);
+        let first = windows_on_screen()
+            .into_iter()
+            .find(|w| *w == self.target || *w == user);
+        if first == Some(self.target) && has_focus(self.user) {
+            unsafe { AXUIElementPerformAction(self.window.0, self.raise.0) };
+        }
+    }
+}
+
+/// Whether the point is on an item that is moved by drag and drop.
+pub fn is_list_item(pid: i32, x: f64, y: f64) -> bool {
+    let mut node = inside(pid, x, y).map(|c| c.element);
+    for _ in 0..8 {
+        let Some(element) = node else { return false };
+        let role = element.string("AXRole").unwrap_or_default();
+        if matches!(role.as_str(), "AXRow" | "AXTable" | "AXOutline" | "AXList") {
+            return true;
+        }
+        node = element.get("AXParent");
+    }
+    false
+}
+
+/// The window server's number of the front window.
+pub fn window_number(pid: i32) -> Option<u32> {
+    let window = front_window(&application(pid)?)?;
+    let mut id = 0;
+    (unsafe { _AXUIElementGetWindow(window.0, &mut id) } == OK && id != 0).then_some(id)
 }
 
 pub fn window_rect(pid: i32) -> Option<Rect> {

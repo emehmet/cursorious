@@ -24,38 +24,46 @@ tool calls themselves, without the time your agent needs to think.
 | Press 7 Calculator keys and read the result | 1 | about 0.2 s |
 | Draw a clock with 12 numbers in Pinta | 1 | 1.8 s |
 
-Buttons are pressed by name, so this also works while the window is in the
-background.
+## Works behind your window
+
+If the application is not in front, Cursorious leaves it there. Fields are
+filled, items chosen and buttons pressed in the background: your pointer does
+not move, your keyboard focus stays where it is and your clipboard is not
+touched. When an application raises itself to show a dialog, your window is put
+back on top at once.
+
+Two things need the window in front, and the agent is told so: hovering, and
+dragging items of a list or files. It can then ask for it with `"front": true`.
+Some toolkits, such as GTK, ignore background input and need it too.
 
 ## How reliable
 
-We ran seven of the ten tasks of
-[Cua Driver Bench](https://github.com/trycua/cua/tree/main/libs/cua-driver-bench),
-three times each, with its own test app, prompts and checkers, and Claude
-Sonnet 5.5 as the model. The window was in front. The first five rows come from
-a run where a person answered the approval questions. The last two were run
-later with the questions off and window pictures on. We used a small runner of our own, so this is not an
-official result.
+We ran tasks of
+[Cua Driver Bench](https://github.com/trycua/cua/tree/main/libs/cua-driver-bench)
+with its own test app, prompts, checkers and witness, and Claude Sonnet 5.5 as
+the model. In the background test a simulated user types in another window, and
+a run only passes if that user is not disturbed in any of eight ways. We used a
+small runner of our own, with the approval questions off and window pictures on,
+so this is not an official result.
 
-| Task | Passed | Median time |
-|---|---|---|
-| Reorder form with a notification (IR-02) | 3 of 3 | 10 s |
-| Two edits with "save changes?" prompts (IR-03) | 3 of 3 | 25 s |
-| Web sign-up with a cookie banner (IR-04) | 3 of 3 | 20 s |
-| Reorder a list by dragging (MB-09) | 3 of 3 | 12 s |
-| Button that only appears on hover (MB-10) | 3 of 3 | 12 s |
-| Two-step form with a permission prompt (IR-01) | 3 of 3 | 16 s |
-| Read a tooltip of a drawn icon (MB-11) | 3 of 3 | 13 s |
+| Task | In the background | Median time | In front |
+|---|---|---|---|
+| Two-step form with a permission prompt (IR-01) | 3 of 3 | 15 s | 1 of 1 |
+| Reorder form with a notification (IR-02) | 3 of 3 | 8 s | 1 of 1 |
+| Two edits with "save changes?" prompts (IR-03) | 3 of 3 | 20 s | 1 of 1 |
+| Web sign-up with a cookie banner (IR-04) | 3 of 3 | 17 s | 1 of 1 |
+| Reorder a list by dragging (MB-09) | 0 of 3 | | 1 of 1 |
+| Button that only appears on hover (MB-10) | not possible | | 1 of 1 |
+| Read a tooltip of a drawn icon (MB-11) | not possible | | 1 of 1 |
 
-Earlier runs of those two tasks did worse. IR-01 passed 2 of 3: in one run the
-test app's permission prompt was answered before the agent acted, most likely by
-the person at the Mac. MB-11 passed 0 of 3 without window pictures, because its
-icons and tooltip exist only as pixels.
+The user was not disturbed in any of the 15 background runs, including the
+three where the agent stopped because the list needs a real drag. The witness
+looks 20 times a second, so a shorter flicker would go unnoticed. These numbers
+are from the version that was tuned on these tasks; earlier versions did worse.
 
-Other tools also
-[pass all seven](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv).
-The three multi-app tasks, and working while someone else uses the Mac, have
-not been tested.
+[Published results](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv)
+of other tools come from other machines. The three multi-app tasks have not been
+tested.
 
 ## Tools
 
@@ -77,7 +85,7 @@ stops at the first problem and says which step failed.
 | Step | Example |
 |---|---|
 | Press controls by name | `{"press": ["Bold", "Save#2"]}` |
-| Fill text fields and check the result | `{"fill": {"Full name": "Ada", "Seats": "4"}}` |
+| Fill text fields, choose pop-up items, check the result | `{"fill": {"Full name": "Ada", "Seats": "4"}}` |
 | Rest the pointer | `{"hover": "Actions"}` `{"hover": [120, 80]}` |
 | Click, double-click | `{"click": [120, 80]}` `{"double_click": [120, 80]}` |
 | Drag one stroke | `{"drag": [[10, 10], [200, 90]]}` |
@@ -155,6 +163,8 @@ every build, and macOS will ask for the permission again after each one.
 - Some applications, Pinta among them, do not describe their controls to macOS.
   There the agent has to work with points, and needs window pictures to find
   them.
+- Background input uses functions that Apple does not document. A macOS update
+  can break them; Cursorious then refuses instead of disturbing you.
 - Only tested on one Mac so far. Windows and Linux are not supported.
 
 ## Development
@@ -167,6 +177,7 @@ cargo clippy --all-targets -- -D warnings
 | File | Purpose |
 |---|---|
 | `src/ax.rs` | Reads windows and presses controls through Accessibility |
+| `src/background.rs` | Input for a window behind the user's own |
 | `src/hands.rs` | Runs the steps of a call |
 | `src/image.rs` | Optional window pictures |
 | `src/mouse.rs` | Pointer events |
@@ -177,8 +188,10 @@ cargo clippy --all-targets -- -D warnings
 
 ## License
 
-[MIT](LICENSE). Parts are derived from OpenDive, copyright its contributors,
-also under MIT.
+[MIT](LICENSE). Parts are derived from OpenDive, copyright its contributors, and
+the way background input is delivered follows
+[Cua Driver](https://github.com/trycua/cua/tree/main/libs/cua-driver), copyright
+Cua AI, Inc. Both are also under MIT.
 
-Cursorious is an independent project. It is not affiliated with OpenDive, the
+Cursorious is an independent project. It is not affiliated with OpenDive, Cua, the
 Cursor editor, Anthropic, Apple or any film.

@@ -109,6 +109,52 @@ pub fn to_enigo(key: Named) -> Result<Key, String> {
     })
 }
 
+/// The key code and modifier flags, for events sent to one process.
+pub fn to_code(keys: &[Named]) -> Result<(u16, u64), String> {
+    let mut flags = 0;
+    let mut code = None;
+    for key in keys {
+        code = Some(match key {
+            Named::Shift => {
+                flags |= 1 << 17;
+                continue;
+            }
+            Named::Control => {
+                flags |= 1 << 18;
+                continue;
+            }
+            Named::Option => {
+                flags |= 1 << 19;
+                continue;
+            }
+            Named::Command => {
+                flags |= 1 << 20;
+                continue;
+            }
+            Named::Return => 36,
+            Named::Tab => 48,
+            Named::Space => 49,
+            Named::Backspace => 51,
+            Named::Escape => 53,
+            Named::Delete => 117,
+            Named::Home => 115,
+            Named::End => 119,
+            Named::PageUp => 116,
+            Named::PageDown => 121,
+            Named::Left => 123,
+            Named::Right => 124,
+            Named::Down => 125,
+            Named::Up => 126,
+            Named::Char(c) => LAYOUT
+                .get()
+                .and_then(|map| map.get(c))
+                .copied()
+                .ok_or_else(|| format!("No key for \"{c}\" in this keyboard layout."))?,
+        });
+    }
+    Ok((code.ok_or("No key.")?, flags))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +162,8 @@ mod tests {
     fn combos_need_modifiers_then_one_key() {
         assert_eq!(parse("Cmd+Shift+Z").unwrap().len(), 3);
         assert_eq!(parse("escape").unwrap(), [Named::Escape]);
+        let combo = parse("cmd+shift+left").unwrap();
+        assert_eq!(to_code(&combo).unwrap(), (123, 1 << 20 | 1 << 17));
         for bad in ["", "cmd", "a+b", "cmd+nope", "z+cmd", "cmd+"] {
             assert!(parse(bad).is_err(), "{bad}");
         }

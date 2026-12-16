@@ -44,6 +44,7 @@ codesign --verify --strict "$APP"
 pkill -f "$DEST/Contents/MacOS/cursorious$" && sleep 1 || true
 rm -rf "$DEST"
 ditto "$APP" "$DEST"
-open -g "$DEST"
+# macOS may need a moment to notice the replaced application.
+open -g "$DEST" 2>/dev/null || { sleep 2; open -g "$DEST"; }
 echo "Installed Cursorious $VERSION. Add it to Claude Code with:"
 echo "  claude mcp add --scope user cursorious -- $DEST/Contents/MacOS/cursorious --mcp"

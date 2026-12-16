@@ -46,6 +46,8 @@ struct DoArgs {
     positions: bool,
     #[serde(default)]
     image: bool,
+    #[serde(default)]
+    front: bool,
 }
 
 fn tools() -> Value {
@@ -56,8 +58,8 @@ fn tools() -> Value {
         {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, and named areas. Fast, takes no screenshot and does not bring the window forward.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"positions":positions,"image":image}},
          "annotations":{"readOnlyHint":true}},
-        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Stops at the first problem and says which step.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also in the background and while they move. Add #2 to a name for the second control with that name.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name and checks the result. Prefer it to click and type.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} {\"drag\":[[x,y],...]} one continuous stroke.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} {\"key\":\"cmd+z\"} {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. Everything except press and the waits brings the window to the front.",
-         "inputSchema":{"type":"object","additionalProperties":false,"required":["app","steps"],"properties":{"app":app,"positions":positions,"image":image,"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
+        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Stops at the first problem and says which step.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also in the background and while they move. Add #2 to a name for the second control with that name.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button, and checks the result. Prefer it to click and type.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} {\"drag\":[[x,y],...]} one continuous stroke.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} {\"key\":\"cmd+z\"} {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The application stays where it is: if it is behind other windows, the steps reach it there and the user can keep working in front.",
+         "inputSchema":{"type":"object","additionalProperties":false,"required":["app","steps"],"properties":{"app":app,"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the application to the front and use the real pointer and keyboard. This interrupts the user, so only for hover, or when background input had no effect."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
     ]})
 }
 
@@ -113,15 +115,15 @@ async fn ask(header: String, message: String, ticket: u64) -> bool {
 
 async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
     let invalid = |e: serde_json::Error| format!("Invalid arguments: {e}");
-    let (app, steps, positions, with_image) = match name {
+    let (app, steps, positions, with_image, front) = match name {
         "look" => {
             let a: LookArgs = serde_json::from_value(args).map_err(invalid)?;
-            (a.app, None, a.positions, a.image)
+            (a.app, None, a.positions, a.image, false)
         }
         "do" => {
             let a: DoArgs = serde_json::from_value(args).map_err(invalid)?;
             hands::validate(&a.steps)?;
-            (a.app, Some(a.steps), a.positions, a.image)
+            (a.app, Some(a.steps), a.positions, a.image, a.front)
         }
         _ => return Err("Unknown tool.".into()),
     };
@@ -184,7 +186,7 @@ async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
     let result = tokio::task::spawn_blocking(move || {
         let mut result = match steps {
             None => hands::look(pid, positions, Instant::now()),
-            Some(steps) => hands::run(pid, &steps, positions, ticket),
+            Some(steps) => hands::run(pid, &steps, positions, front, ticket),
         }?;
         if with_image {
             // The steps have already run, so a missing picture is no failure.

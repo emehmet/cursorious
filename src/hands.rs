@@ -1,6 +1,7 @@
 //! The steps of one call: press, draw, type and wait in one application.
 use crate::{
     ax::{self, Control, Focus, Press, Rect, Window},
+    background::{Guard, Target},
     consent, keys, mouse, policy, stop,
 };
 use enigo::{Axis, Direction, Enigo, Keyboard, Mouse, Settings};
@@ -119,10 +120,16 @@ pub fn validate(steps: &[Step]) -> Result<(), String> {
 
 pub fn look(pid: i32, positions: bool, started: Instant) -> Result<Value, String> {
     let mut window = ax::read_window(pid, READ_LIMIT)?;
-    // Web content describes itself only after the first question.
-    if window.controls.iter().all(|c| c.name.is_empty()) && first_visit(pid) {
-        sleep(ms(700));
-        window = ax::read_window(pid, READ_LIMIT)?;
+    // Web content describes itself only some time after the first question.
+    let silent = |w: &Window| w.controls.iter().all(|c| c.name.is_empty());
+    if silent(&window) && first_visit(pid) {
+        for _ in 0..8 {
+            sleep(ms(250));
+            window = ax::read_window(pid, READ_LIMIT)?;
+            if !silent(&window) {
+                break;
+            }
+        }
     }
     let origin = window.rect;
     let place = |rect: Option<Rect>| {
@@ -297,11 +304,27 @@ fn pick_index(names: &[&str], query: &str) -> Result<usize, String> {
     Err(format!("No control is named \"{query}\"."))
 }
 
+/// An unnamed click must not get around the approval a risky control needs.
+fn allowed(name: &str) -> Result<(), String> {
+    if policy::is_risky_name(name) && !consent::allow_all() {
+        return Err(format!(
+            "That point is on \"{name}\". Press it by name so the user can approve it."
+        ));
+    }
+    Ok(())
+}
+
+fn menu_needs_front(name: &str) -> String {
+    format!("An open menu would take the keyboard from the user. Choose an item with {{\"fill\":{{\"{name}\":\"item\"}}}}, or send \"front\": true if that does not disturb the user.")
+}
+
 struct Hands {
     pid: i32,
     rect: Rect,
     /// The stop counter this call started with.
     ticket: u64,
+    /// The client may bring the application forward.
+    may_front: bool,
     enigo: Option<Enigo>,
 }
 
@@ -342,6 +365,21 @@ impl Hands {
         self.enigo.as_mut().ok_or_else(|| "No input device.".into())
     }
 
+    /// The window, when the input has to reach it behind the user's own.
+    fn behind(&self) -> Result<Option<Target>, String> {
+        self.check()?;
+        if self.may_front || ax::has_focus(self.pid) {
+            return Ok(None);
+        }
+        let window = ax::window_number(self.pid).ok_or("The application has no open window.")?;
+        let rect = ax::window_rect(self.pid).ok_or("The window has no position.")?;
+        Ok(Some(Target {
+            pid: self.pid,
+            window,
+            origin: (rect.x, rect.y),
+        }))
+    }
+
     fn point(&self, p: [f64; 2]) -> Result<(f64, f64), String> {
         if p[0] < 0.0 || p[1] < 0.0 || p[0] >= self.rect.w || p[1] >= self.rect.h {
             return Err(format!("Point {p:?} is outside the window."));
@@ -359,11 +397,7 @@ impl Hands {
             found.is_some_and(|(_, n)| name.set(n).is_ok())
         })?;
         match name.into_inner() {
-            Some(name) if clicking && policy::is_risky_name(&name) && !consent::allow_all() => {
-                Err(format!(
-                    "That point is on \"{name}\". Press it by name so the user can approve it."
-                ))
-            }
+            Some(name) if clicking => allowed(&name),
             Some(_) => Ok(()),
             None => Err("Another window covers that point. No input was sent.".into()),
         }
@@ -375,6 +409,23 @@ impl Hands {
     }
 
     fn click(&mut self, at: (f64, f64), count: i64, checked: bool) -> Result<(), String> {
+        if let Some(target) = self.behind()? {
+            let found = ax::inside(self.pid, at.0, at.1);
+            if let Some(control) = found.filter(|_| !checked) {
+                allowed(&control.name)?;
+                if matches!(control.role, "PopUpButton" | "MenuButton") {
+                    return Err(menu_needs_front(&control.name));
+                }
+                let button = matches!(
+                    control.role,
+                    "Button" | "CheckBox" | "RadioButton" | "Link" | "MenuItem"
+                );
+                if button && count == 1 && control.press() == Press::Done {
+                    return Ok(());
+                }
+            }
+            return target.click(at, count);
+        }
         self.front()?;
         self.uncovered(at, !checked)?;
         self.go(at)?;
@@ -391,6 +442,9 @@ impl Hands {
 
     /// Applications notice a pointer that travels, not one that jumps.
     fn hover(&mut self, at: (f64, f64)) -> Result<(), String> {
+        if self.behind()?.is_some() {
+            return Err("Hover needs the real pointer and the window in front. Send \"front\": true if that does not disturb the user.".into());
+        }
         self.front()?;
         self.uncovered(at, false)?;
         let (w, h) = (self.rect.x + self.rect.w, self.rect.y + self.rect.h);
@@ -410,6 +464,18 @@ impl Hands {
             .iter()
             .map(|p| self.point(*p))
             .collect::<Result<Vec<_>, _>>()?;
+        if let Some(target) = self.behind()? {
+            let mut fine = vec![path[0]];
+            for pair in path.windows(2) {
+                let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
+                let parts = ((bx - ax).abs().max((by - ay).abs()) / 8.0).ceil().max(1.0);
+                fine.extend((1..=parts as usize).map(|i| {
+                    let t = i as f64 / parts;
+                    (ax + (bx - ax) * t, ay + (by - ay) * t)
+                }));
+            }
+            return target.drag(&fine, || self.check());
+        }
         self.front()?;
         for at in &path {
             self.uncovered(*at, false)?;
@@ -449,11 +515,16 @@ impl Hands {
 
     /// Replaces what a field holds, then reads it back.
     fn fill(&mut self, window: &mut Window, name: &str, text: &str) -> Result<(), String> {
-        self.front()?;
+        if self.behind()?.is_none() {
+            self.front()?;
+        }
         if pick(&window.controls, name).is_err() {
             *window = ax::read_window(self.pid, READ_LIMIT)?;
         }
         let field = pick(&window.controls, name)?;
+        if field.role == "PopUpButton" {
+            return self.choose(window, name, text);
+        }
         if !matches!(field.role, "TextField" | "TextArea" | "ComboBox") {
             return Err(format!("\"{name}\" is a {}, not a text field.", field.role));
         }
@@ -477,7 +548,56 @@ impl Hands {
         if self.wait_for(|| holds().trim() == text.trim())? {
             return Ok(());
         }
+        if self.behind()?.is_some() {
+            field.set_value(text);
+            if self.wait_for(|| holds().trim() == text.trim())? {
+                return Ok(());
+            }
+        }
         Err(format!("\"{name}\" now holds \"{}\".", shorten(&holds())))
+    }
+
+    /// Picks an item of a pop-up button.
+    fn choose(&mut self, window: &mut Window, name: &str, text: &str) -> Result<(), String> {
+        let wanted = text.trim().to_lowercase();
+        let shows =
+            |c: &Control| c.read_value().unwrap_or_default().trim().to_lowercase() == wanted;
+        let Some(target) = self.behind()? else {
+            self.press(window, &[name.to_string()])?;
+            self.pause(ms(150))?;
+            if let Err(e) = self.press(window, &[text.to_string()]) {
+                let _ = self.key("escape");
+                return Err(e);
+            }
+            let shown = self.wait_for(|| pick(&window.controls, name).is_ok_and(shows))?;
+            return shown
+                .then_some(())
+                .ok_or(format!("\"{name}\" does not show \"{text}\"."));
+        };
+        // An open menu would take the keyboard from the user. Typing the name
+        // of an item into the closed button picks it too.
+        let button = pick(&window.controls, name)?;
+        if shows(button) {
+            return Ok(());
+        }
+        let _active = target.focus()?;
+        button.request_focus();
+        if !self.wait_for(|| button.is_focused(self.pid))? {
+            return Err(format!(
+                "\"{name}\" did not take the focus. Nothing was chosen."
+            ));
+        }
+        // A space would open the menu.
+        let word = text.split_whitespace().next().unwrap_or_default();
+        target.characters(word, || self.check())?;
+        // macOS applies it once the typing has paused for a second.
+        for _ in 0..6 {
+            if self.wait_for(|| shows(button))? {
+                return Ok(());
+            }
+        }
+        let now = shorten(&button.read_value().unwrap_or_default());
+        Err(format!("\"{name}\" now shows \"{now}\". Its items are only listed while the menu is open, which needs \"front\": true."))
     }
 
     /// Waits up to 400 ms.
@@ -505,9 +625,15 @@ impl Hands {
     }
 
     fn write(&mut self, text: &str) -> Result<(), String> {
-        self.front()?;
+        let behind = self.behind()?;
+        if behind.is_none() {
+            self.front()?;
+        }
         if ax::focus_in(self.pid) == Focus::Secret {
             return Err("A password field has focus. The user types passwords.".into());
+        }
+        if let Some(target) = behind {
+            return target.write(text, || self.check());
         }
         self.front()?.text(text).map_err(|e| e.to_string())?;
         sleep(ms(25));
@@ -518,6 +644,10 @@ impl Hands {
         let keys = keys::parse(combo)?;
         if keys.contains(&keys::Named::Escape) {
             stop::sent_escape();
+        }
+        if let Some(target) = self.behind()? {
+            let (code, flags) = keys::to_code(&keys)?;
+            return target.key(code, flags);
         }
         let keys = keys
             .into_iter()
@@ -555,6 +685,9 @@ impl Hands {
             let control = pick(&window.controls, name).map_err(|e| format!("{e} {done}"))?;
             if !control.enabled {
                 return Err(format!("\"{name}\" is disabled. {done}"));
+            }
+            if matches!(control.role, "PopUpButton" | "MenuButton") && self.behind()?.is_some() {
+                return Err(format!("{} {done}", menu_needs_front(name)));
             }
             match control.press() {
                 Press::Done => {}
@@ -595,15 +728,23 @@ impl Hands {
     }
 }
 
-pub fn run(pid: i32, steps: &[Step], positions: bool, ticket: u64) -> Result<Value, String> {
+pub fn run(
+    pid: i32,
+    steps: &[Step],
+    positions: bool,
+    may_front: bool,
+    ticket: u64,
+) -> Result<Value, String> {
     let started = Instant::now();
     let mut window = ax::read_window(pid, READ_LIMIT)?;
     let mut hands = Hands {
         pid,
         rect: window.rect,
         ticket,
+        may_front,
         enigo: None,
     };
+    let _guard = hands.behind()?.map(|_| Guard::start(pid));
     for (i, step) in steps.iter().enumerate() {
         let result = match step {
             Step::Press(Names::One(n)) => hands.press(&mut window, std::slice::from_ref(n)),
@@ -630,6 +771,9 @@ pub fn run(pid: i32, steps: &[Step], positions: bool, ticket: u64) -> Result<Val
             Step::Type(text) => hands.write(text),
             Step::Key(combo) => hands.key(combo),
             Step::Scroll([x, y, lines]) => hands.point([*x, *y]).and_then(|at| {
+                if let Some(target) = hands.behind()? {
+                    return target.scroll(at, lines.round() as i32);
+                }
                 hands.front()?;
                 hands.uncovered(at, false)?;
                 hands.go(at)?;

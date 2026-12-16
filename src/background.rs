@@ -1,0 +1,378 @@
+//! Input for a window that stays behind the user's own. Events go to one window
+//! of one process: the real pointer, the keyboard focus and the window order do
+//! not change.
+//!
+//! macOS has no public way to do this completely. The event fields and the
+//! focus record follow the open source Cua Driver (MIT, Cua AI, Inc.).
+use crate::ax;
+use std::{
+    ffi::{c_char, c_int, c_void, CString},
+    sync::{
+        atomic::{AtomicBool, AtomicI64, Ordering::Relaxed},
+        Arc, OnceLock,
+    },
+    thread::sleep,
+    time::{Duration, Instant},
+};
+
+type Ref = *const c_void;
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn CGEventSourceCreate(state: i32) -> Ref;
+    fn CGEventCreateMouseEvent(source: Ref, kind: u32, at: Point, button: u32) -> Ref;
+    fn CGEventCreateKeyboardEvent(source: Ref, code: u16, down: bool) -> Ref;
+    fn CGEventCreateScrollWheelEvent2(
+        source: Ref,
+        unit: u32,
+        count: u32,
+        y: i32,
+        x: i32,
+        z: i32,
+    ) -> Ref;
+    fn CGEventKeyboardSetUnicodeString(event: Ref, length: usize, text: *const u16);
+    fn CGEventSetLocation(event: Ref, at: Point);
+    fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
+    fn CGEventSetFlags(event: Ref, flags: u64);
+    fn GetProcessForPID(pid: c_int, psn: *mut c_void) -> i32;
+}
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(value: Ref);
+}
+extern "C" {
+    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+/// Functions without a public declaration. Any of them may be missing in
+/// another macOS version, and then background input is refused.
+struct Private {
+    post: unsafe extern "C" fn(c_int, Ref),
+    set_window_location: unsafe extern "C" fn(Ref, f64, f64),
+    post_record: unsafe extern "C" fn(Ref, *const u8) -> i32,
+}
+
+fn private() -> Result<&'static Private, String> {
+    static FUNCTIONS: OnceLock<Option<Private>> = OnceLock::new();
+    FUNCTIONS
+        .get_or_init(|| unsafe {
+            let path = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
+            let library = dlopen(path.as_ptr(), 1);
+            if library.is_null() {
+                return None;
+            }
+            let find = |name: &str| {
+                let name = CString::new(name).ok()?;
+                let found = dlsym(library, name.as_ptr());
+                // RTLD_DEFAULT, for functions that live in another library.
+                let found = if found.is_null() {
+                    dlsym(-2isize as *mut c_void, name.as_ptr())
+                } else {
+                    found
+                };
+                (!found.is_null()).then_some(found)
+            };
+            Some(Private {
+                post: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int, Ref)>(find(
+                    "SLEventPostToPid",
+                )?),
+                set_window_location: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Ref, f64, f64),
+                >(find("CGEventSetWindowLocation")?),
+                post_record: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Ref, *const u8) -> i32,
+                >(find("SLPSPostEventRecordTo")?),
+            })
+        })
+        .as_ref()
+        .ok_or_else(|| "This macOS version does not support background input. Send \"front\": true if the user agrees.".into())
+}
+
+struct Event(Ref);
+impl Event {
+    fn new(event: Ref) -> Result<Self, String> {
+        if event.is_null() {
+            return Err("The input event could not be created.".into());
+        }
+        Ok(Self(event))
+    }
+    fn set(&self, field: u32, value: i64) {
+        unsafe { CGEventSetIntegerValueField(self.0, field, value) }
+    }
+}
+impl Drop for Event {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) }
+    }
+}
+
+fn source() -> Ref {
+    // 1: the state of the real input devices. It lives as long as the process.
+    static SOURCE: OnceLock<usize> = OnceLock::new();
+    *SOURCE.get_or_init(|| unsafe { CGEventSourceCreate(1) } as usize) as Ref
+}
+
+/// One window, and where it is on the screen.
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub pid: i32,
+    pub window: u32,
+    pub origin: (f64, f64),
+}
+
+const NEEDS_POINTER: &str = "This item is moved by drag and drop, which needs the real pointer and the window in front. Nothing was moved. Send \"front\": true if that does not disturb the user.";
+const DOWN: u32 = 1;
+const UP: u32 = 2;
+const MOVED: u32 = 5;
+const DRAGGED: u32 = 6;
+const OFF_WINDOW: (f64, f64) = (-1.0, -1.0);
+
+fn pause(ms: u64) {
+    sleep(Duration::from_millis(ms));
+}
+
+/// An application that counts itself active while it stays in the background.
+pub struct Active {
+    psn: [u8; 8],
+    window: u32,
+}
+impl Active {
+    /// Kind 0x0D is an event of AppKit itself: 1 activated, 2 deactivated.
+    fn tell(&self, kind: u8, subtype: u8) -> bool {
+        let mut record = [0u8; 0xF8];
+        record[0x04] = 0xF8;
+        record[0x08] = kind;
+        record[0x3C..0x40].copy_from_slice(&self.window.to_le_bytes());
+        if kind == 0x0D {
+            record[0x8A] = subtype;
+        } else {
+            record[0x3A] = 0x10;
+            record[0x20..0x30].fill(0xFF);
+        }
+        private().is_ok_and(
+            |p| unsafe { (p.post_record)(self.psn.as_ptr().cast(), record.as_ptr()) } == 0,
+        )
+    }
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.tell(0x0D, 2);
+    }
+}
+
+impl Target {
+    /// Tells the application that it is active and this window has the focus.
+    /// The user's window is not told anything and keeps it.
+    ///
+    /// An application that believes it is active would bring its next dialog
+    /// to the front, so this is taken back when the returned value is dropped.
+    pub fn focus(&self) -> Result<Active, String> {
+        let mut psn = [0u8; 8];
+        if unsafe { GetProcessForPID(self.pid, psn.as_mut_ptr().cast()) } != 0 {
+            return Err("The application is not running.".into());
+        }
+        let active = Active {
+            psn,
+            window: self.window,
+        };
+        if !active.tell(0x0D, 1) {
+            return Err("The window could not be prepared for background input.".into());
+        }
+        pause(30);
+        // The pair that makes a window the key window.
+        active.tell(1, 0);
+        active.tell(2, 0);
+        pause(20);
+        Ok(active)
+    }
+
+    /// `phase` is 2 for a move, 1 and 2 for the priming click, 3 for the real one.
+    fn mouse(
+        &self,
+        kind: u32,
+        at: (f64, f64),
+        clicks: i64,
+        phase: i64,
+        gesture: i64,
+    ) -> Result<(), String> {
+        let functions = private()?;
+        let point = Point { x: at.0, y: at.1 };
+        let event = Event::new(unsafe { CGEventCreateMouseEvent(source(), kind, point, 0) })?;
+        event.set(0, phase);
+        event.set(1, clicks);
+        event.set(3, 0);
+        event.set(40, i64::from(self.pid));
+        for field in [51, 91, 92] {
+            event.set(field, i64::from(self.window));
+        }
+        event.set(58, gesture);
+        let local = if at == OFF_WINDOW {
+            at
+        } else {
+            (at.0 - self.origin.0, at.1 - self.origin.1)
+        };
+        unsafe {
+            CGEventSetFlags(event.0, 0);
+            (functions.set_window_location)(event.0, local.0, local.1);
+            (functions.post)(self.pid, event.0);
+        }
+        Ok(())
+    }
+
+    /// Chromium accepts input only after a click, so one is sent outside the
+    /// window first. It hits nothing.
+    fn prime(&self, at: (f64, f64)) -> Result<(Active, i64), String> {
+        static GESTURE: AtomicI64 = AtomicI64::new(1);
+        let gesture = GESTURE.fetch_add(1, Relaxed);
+        let active = self.focus()?;
+        self.mouse(MOVED, at, 0, 2, gesture)?;
+        pause(15);
+        self.mouse(DOWN, OFF_WINDOW, 1, 1, gesture)?;
+        pause(1);
+        self.mouse(UP, OFF_WINDOW, 1, 2, gesture)?;
+        pause(100);
+        Ok((active, gesture))
+    }
+
+    pub fn click(&self, at: (f64, f64), count: i64) -> Result<(), String> {
+        let (_active, gesture) = self.prime(at)?;
+        for n in 1..=count {
+            self.mouse(DOWN, at, n, 3, gesture)?;
+            pause(12);
+            self.mouse(UP, at, n, 3, gesture)?;
+            pause(if n < count { 80 } else { 40 });
+        }
+        Ok(())
+    }
+
+    /// `go_on` is asked before every movement. The button is always released.
+    pub fn drag(
+        &self,
+        path: &[(f64, f64)],
+        go_on: impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (first, rest) = path.split_first().ok_or("An empty drag.")?;
+        if ax::is_list_item(self.pid, first.0, first.1) {
+            return Err(NEEDS_POINTER.into());
+        }
+        let (_active, gesture) = self.prime(*first)?;
+        self.mouse(DOWN, *first, 1, 3, gesture)?;
+        pause(30);
+        let mut last = *first;
+        let moved = rest.iter().try_for_each(|point| {
+            go_on()?;
+            last = *point;
+            self.mouse(DRAGGED, last, 1, 3, gesture)?;
+            pause(8);
+            // Such a session follows the real pointer and takes the keyboard.
+            if ax::is_dragging(self.pid) {
+                return Err(NEEDS_POINTER.into());
+            }
+            Ok::<(), String>(())
+        });
+        pause(60);
+        let released = self.mouse(UP, last, 1, 3, gesture);
+        pause(100);
+        moved.and(released)
+    }
+
+    pub fn scroll(&self, at: (f64, f64), lines: i32) -> Result<(), String> {
+        let functions = private()?;
+        // 1: lines.
+        let event =
+            Event::new(unsafe { CGEventCreateScrollWheelEvent2(source(), 1, 1, -lines, 0, 0) })?;
+        for field in [51, 91, 92] {
+            event.set(field, i64::from(self.window));
+        }
+        event.set(40, i64::from(self.pid));
+        unsafe {
+            CGEventSetLocation(event.0, Point { x: at.0, y: at.1 });
+            (functions.set_window_location)(event.0, at.0 - self.origin.0, at.1 - self.origin.1);
+            (functions.post)(self.pid, event.0);
+        }
+        pause(60);
+        Ok(())
+    }
+
+    fn keyboard(&self, code: u16, down: bool, flags: u64, text: &[u16]) -> Result<(), String> {
+        let functions = private()?;
+        let event = Event::new(unsafe { CGEventCreateKeyboardEvent(source(), code, down) })?;
+        event.set(40, i64::from(self.pid));
+        unsafe {
+            CGEventSetFlags(event.0, flags);
+            if !text.is_empty() {
+                CGEventKeyboardSetUnicodeString(event.0, text.len(), text.as_ptr());
+            }
+            (functions.post)(self.pid, event.0);
+        }
+        Ok(())
+    }
+
+    pub fn key(&self, code: u16, flags: u64) -> Result<(), String> {
+        let _active = self.focus()?;
+        self.keyboard(code, true, flags, &[])?;
+        pause(8);
+        self.keyboard(code, false, flags, &[])?;
+        pause(40);
+        Ok(())
+    }
+
+    pub fn write(&self, text: &str, go_on: impl Fn() -> Result<(), String>) -> Result<(), String> {
+        let _active = self.focus()?;
+        self.characters(text, go_on)
+    }
+
+    /// For a caller that holds the focus itself.
+    pub fn characters(
+        &self,
+        text: &str,
+        go_on: impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        for c in text.chars() {
+            go_on()?;
+            let units: Vec<u16> = c.encode_utf16(&mut [0; 2]).to_vec();
+            self.keyboard(0, true, 0, &units)?;
+            self.keyboard(0, false, 0, &units)?;
+            pause(2);
+        }
+        pause(30);
+        Ok(())
+    }
+}
+
+/// Watches the window order while steps run behind the user's window, and for
+/// a moment longer, because a dialog may open late.
+pub struct Guard(Arc<AtomicBool>);
+impl Guard {
+    pub fn start(pid: i32) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        std::thread::spawn(move || {
+            let Some(order) = ax::Order::of(pid) else {
+                return;
+            };
+            let mut until = None;
+            while until.is_none_or(|end| Instant::now() < end) {
+                order.restore();
+                if until.is_none() && flag.load(Relaxed) {
+                    until = Some(Instant::now() + Duration::from_millis(900));
+                }
+                pause(1);
+            }
+        });
+        Self(done)
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
