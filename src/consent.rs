@@ -1,6 +1,7 @@
 //! The question shown to the user. macOS draws it in a separate process, so
 //! neither these tools nor the application being controlled can answer it.
-use crate::stop;
+use crate::{stop, turkish};
+use objc2_foundation::{ns_string, NSUserDefaults};
 use std::{
     ffi::{c_char, c_void, CString},
     ptr,
@@ -36,6 +37,43 @@ extern "C" {
     fn CFUserNotificationCancel(n: Ref) -> i32;
     fn CFRelease(value: Ref);
 }
+/// True when the user has switched the questions off in the menu. Only the menu
+/// can turn this on; there is no tool for it. Stopping turns it off again.
+pub fn allow_all() -> bool {
+    NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("allowAll"))
+}
+pub fn set_allow_all(on: bool) {
+    NSUserDefaults::standardUserDefaults().setBool_forKey(on, ns_string!("allowAll"));
+}
+
+/// The menu item. Switching the questions off is itself a question.
+pub fn toggle_allow_all() {
+    if allow_all() {
+        return set_allow_all(false);
+    }
+    let (header, message, allow, deny) = if turkish() {
+        (
+            "Bundan sonra hiç sorulmasın mı?",
+            "Yapay zekâ izinli olan bütün uygulamaları okuyabilir; silme, gönderme ve ödeme düğmelerine de sormadan basabilir. Terminal, parola yöneticileri ve Sistem Ayarları yine kapalı kalır. Esc’e iki kez basınca sorular geri gelir.",
+            "Sorma",
+            "Vazgeç",
+        )
+    } else {
+        (
+            "Stop asking from now on?",
+            "The AI agent can read every available application and press delete, send and pay buttons without asking. Terminals, password managers and System Settings stay off limits. Pressing Esc twice brings the questions back.",
+            "Stop Asking",
+            "Cancel",
+        )
+    };
+    // The answer takes a while and the main thread has to stay free for Escape.
+    std::thread::spawn(move || {
+        if ask(header, message, allow, deny, stop::count()) {
+            set_allow_all(true);
+        }
+    });
+}
+
 const ALTERNATE: usize = 1;
 const WAIT: Duration = Duration::from_secs(45);
 

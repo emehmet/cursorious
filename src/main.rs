@@ -44,6 +44,18 @@ define_class!(
         fn stop_now(&self, _sender: Option<&AnyObject>) {
             stop::stop();
         }
+        #[unsafe(method(toggleAllowAll:))]
+        fn toggle_allow_all(&self, _sender: Option<&AnyObject>) {
+            consent::toggle_allow_all();
+        }
+        /// Called for each item right before the menu opens.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate(&self, item: &NSMenuItem) -> bool {
+            if item.action() == Some(sel!(toggleAllowAll:)) {
+                item.setState(consent::allow_all() as isize);
+            }
+            true
+        }
     }
 );
 
@@ -92,10 +104,18 @@ fn main() {
         ns_string!("Answering an MCP client"),
     );
 
-    let (stop_title, quit_title) = if turkish() {
-        ("Durdur ve izinleri geri al (Esc Esc)", "Cursorious’tan Çık")
+    let (stop_title, allow_title, quit_title) = if turkish() {
+        (
+            "Durdur ve izinleri geri al (Esc Esc)",
+            "Hepsine izin ver, sorma",
+            "Cursorious’tan Çık",
+        )
     } else {
-        ("Stop and withdraw approvals (Esc Esc)", "Quit Cursorious")
+        (
+            "Stop and withdraw approvals (Esc Esc)",
+            "Allow everything, don’t ask",
+            "Quit Cursorious",
+        )
     };
     let target = Menu::new(mtm);
     let menu = NSMenu::new(mtm);
@@ -110,6 +130,9 @@ fn main() {
     let stop_item = item(stop_title, sel!(stopNow:));
     unsafe { stop_item.setTarget(Some(&target)) };
     menu.addItem(&stop_item);
+    let allow_item = item(allow_title, sel!(toggleAllowAll:));
+    unsafe { allow_item.setTarget(Some(&target)) };
+    menu.addItem(&allow_item);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&item(quit_title, sel!(terminate:)));
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(-1.0);

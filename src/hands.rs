@@ -1,7 +1,7 @@
 //! The steps of one call: press, draw, type and wait in one application.
 use crate::{
     ax::{self, Control, Focus, Press, Rect, Window},
-    keys, mouse, policy, stop,
+    consent, keys, mouse, policy, stop,
 };
 use enigo::{Axis, Direction, Enigo, Keyboard, Mouse, Settings};
 use serde::Deserialize;
@@ -359,9 +359,11 @@ impl Hands {
             found.is_some_and(|(_, n)| name.set(n).is_ok())
         })?;
         match name.into_inner() {
-            Some(name) if clicking && policy::is_risky_name(&name) => Err(format!(
-                "That point is on \"{name}\". Press it by name so the user can approve it."
-            )),
+            Some(name) if clicking && policy::is_risky_name(&name) && !consent::allow_all() => {
+                Err(format!(
+                    "That point is on \"{name}\". Press it by name so the user can approve it."
+                ))
+            }
             Some(_) => Ok(()),
             None => Err("Another window covers that point. No input was sent.".into()),
         }

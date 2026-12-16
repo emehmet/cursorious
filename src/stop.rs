@@ -29,6 +29,7 @@ pub fn count() -> u64 {
 }
 pub fn stop() {
     STOPS.fetch_add(1, SeqCst);
+    crate::consent::set_allow_all(false);
     LAST_USE.store(0, SeqCst);
 }
 pub fn keep_awake() {

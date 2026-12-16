@@ -118,6 +118,10 @@ every build, and macOS will ask for the permission again after each one.
   words in English and Turkish, Cmd+Q, and Return after typing.
 - **Press Esc twice to stop.** The running call ends and all approvals are
   withdrawn. The menu bar icon can do the same.
+- **You can switch the questions off** with "Allow everything, don't ask" in the
+  menu. It is off by default, an agent has no tool to turn it on, and pressing
+  Esc twice turns it off again. The agent can then press delete, send and pay
+  buttons without asking you.
 - **Some applications are never available,** including common terminals, code
   editors, password managers, System Settings and Cursorious itself.
 - **Password fields** are not read, and typing into one is refused.
