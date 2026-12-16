@@ -4,7 +4,7 @@
 //!
 //! macOS has no public way to do this completely. The event fields and the
 //! focus record follow the open source Cua Driver (MIT, Cua AI, Inc.).
-use crate::ax;
+use crate::{ax, focus_guard::FocusGuard};
 use std::{
     ffi::{c_char, c_int, c_void, CString},
     sync::{
@@ -56,40 +56,44 @@ struct Private {
     post: unsafe extern "C" fn(c_int, Ref),
     set_window_location: unsafe extern "C" fn(Ref, f64, f64),
     post_record: unsafe extern "C" fn(Ref, *const u8) -> i32,
+    set_field: unsafe extern "C" fn(Ref, u32, i64),
+}
+
+pub fn find_private(name: &str) -> Option<*mut c_void> {
+    static LOADED: OnceLock<()> = OnceLock::new();
+    let name = CString::new(name).ok()?;
+    let found = unsafe {
+        LOADED.get_or_init(|| {
+            let path = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
+            // 9: RTLD_LAZY and RTLD_GLOBAL.
+            dlopen(path.as_ptr(), 9);
+        });
+        // RTLD_DEFAULT: every loaded library.
+        dlsym(-2isize as *mut c_void, name.as_ptr())
+    };
+    (!found.is_null()).then_some(found)
 }
 
 fn private() -> Result<&'static Private, String> {
     static FUNCTIONS: OnceLock<Option<Private>> = OnceLock::new();
     FUNCTIONS
         .get_or_init(|| unsafe {
-            let path = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
-            let library = dlopen(path.as_ptr(), 1);
-            if library.is_null() {
-                return None;
-            }
-            let find = |name: &str| {
-                let name = CString::new(name).ok()?;
-                let found = dlsym(library, name.as_ptr());
-                // RTLD_DEFAULT, for functions that live in another library.
-                let found = if found.is_null() {
-                    dlsym(-2isize as *mut c_void, name.as_ptr())
-                } else {
-                    found
-                };
-                (!found.is_null()).then_some(found)
-            };
             Some(Private {
-                post: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int, Ref)>(find(
-                    "SLEventPostToPid",
-                )?),
+                post: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int, Ref)>(
+                    find_private("SLEventPostToPid")?,
+                ),
                 set_window_location: std::mem::transmute::<
                     *mut c_void,
                     unsafe extern "C" fn(Ref, f64, f64),
-                >(find("CGEventSetWindowLocation")?),
+                >(find_private("CGEventSetWindowLocation")?),
                 post_record: std::mem::transmute::<
                     *mut c_void,
                     unsafe extern "C" fn(Ref, *const u8) -> i32,
-                >(find("SLPSPostEventRecordTo")?),
+                >(find_private("SLPSPostEventRecordTo")?),
+                set_field: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Ref, u32, i64),
+                >(find_private("SLEventSetIntegerValueField")?),
             })
         })
         .as_ref()
@@ -105,7 +109,10 @@ impl Event {
         Ok(Self(event))
     }
     fn set(&self, field: u32, value: i64) {
-        unsafe { CGEventSetIntegerValueField(self.0, field, value) }
+        match private() {
+            Ok(p) => unsafe { (p.set_field)(self.0, field, value) },
+            Err(_) => unsafe { CGEventSetIntegerValueField(self.0, field, value) },
+        }
     }
 }
 impl Drop for Event {
@@ -128,7 +135,7 @@ pub struct Target {
     pub origin: (f64, f64),
 }
 
-const NEEDS_POINTER: &str = "This item is moved by drag and drop, which needs the real pointer and the window in front. Nothing was moved. Send \"front\": true if that does not disturb the user.";
+const NEEDS_SIGHT: &str = "In the background, drag and drop only works where both points are visible on the screen. Other windows may cover one of them. Send \"front\": true if that does not disturb the user.";
 const DOWN: u32 = 1;
 const UP: u32 = 2;
 const MOVED: u32 = 5;
@@ -175,6 +182,10 @@ impl Target {
     /// An application that believes it is active would bring its next dialog
     /// to the front, so this is taken back when the returned value is dropped.
     pub fn focus(&self) -> Result<Active, String> {
+        self.activate(true)
+    }
+
+    fn activate(&self, key: bool) -> Result<Active, String> {
         let mut psn = [0u8; 8];
         if unsafe { GetProcessForPID(self.pid, psn.as_mut_ptr().cast()) } != 0 {
             return Err("The application is not running.".into());
@@ -186,11 +197,13 @@ impl Target {
         if !active.tell(0x0D, 1) {
             return Err("The window could not be prepared for background input.".into());
         }
-        pause(30);
-        // The pair that makes a window the key window.
-        active.tell(1, 0);
-        active.tell(2, 0);
-        pause(20);
+        pause(50);
+        if key {
+            // The pair that makes a window the key window.
+            active.tell(1, 0);
+            active.tell(2, 0);
+            pause(20);
+        }
         Ok(active)
     }
 
@@ -209,6 +222,8 @@ impl Target {
         event.set(0, phase);
         event.set(1, clicks);
         event.set(3, 0);
+        // The priming events look like a tap, as Chromium expects.
+        event.set(7, if phase == 3 { 0 } else { 3 });
         event.set(40, i64::from(self.pid));
         for field in [51, 91, 92] {
             event.set(field, i64::from(self.window));
@@ -230,9 +245,9 @@ impl Target {
     /// Chromium accepts input only after a click, so one is sent outside the
     /// window first. It hits nothing.
     fn prime(&self, at: (f64, f64)) -> Result<(Active, i64), String> {
-        static GESTURE: AtomicI64 = AtomicI64::new(1);
+        static GESTURE: AtomicI64 = AtomicI64::new(400_000_000);
         let gesture = GESTURE.fetch_add(1, Relaxed);
-        let active = self.focus()?;
+        let active = self.activate(false)?;
         self.mouse(MOVED, at, 0, 2, gesture)?;
         pause(15);
         self.mouse(DOWN, OFF_WINDOW, 1, 1, gesture)?;
@@ -260,28 +275,67 @@ impl Target {
         go_on: impl Fn() -> Result<(), String>,
     ) -> Result<(), String> {
         let (first, rest) = path.split_first().ok_or("An empty drag.")?;
-        if ax::is_list_item(self.pid, first.0, first.1) {
-            return Err(NEEDS_POINTER.into());
+        let end = rest.last().copied().unwrap_or(*first);
+        // macOS drops on the topmost window at that point, whatever it is told.
+        let visible = || {
+            [*first, end]
+                .iter()
+                .all(|p| ax::at(p.0, p.1).is_some_and(|(pid, _)| pid == self.pid))
+        };
+        // A drag and drop session takes the keyboard from the user.
+        let guard = ax::focused_pid().and_then(|user| FocusGuard::start(self.pid, user));
+        let ready = guard.is_some() && visible();
+        if !ready && ax::is_list_item(self.pid, first.0, first.1) {
+            return Err(format!("Nothing was moved. {NEEDS_SIGHT}"));
         }
         let (_active, gesture) = self.prime(*first)?;
         self.mouse(DOWN, *first, 1, 3, gesture)?;
         pause(30);
+        let wait = (500 / rest.len().max(1) as u64).clamp(8, 25);
         let mut last = *first;
+        let mut session = false;
         let moved = rest.iter().try_for_each(|point| {
+            if session {
+                return Ok(());
+            }
             go_on()?;
             last = *point;
             self.mouse(DRAGGED, last, 1, 3, gesture)?;
-            pause(8);
-            // Such a session follows the real pointer and takes the keyboard.
-            if ax::is_dragging(self.pid) {
-                return Err(NEEDS_POINTER.into());
+            let until = Instant::now() + Duration::from_millis(wait);
+            while !session && Instant::now() < until {
+                session = ax::is_dragging(self.pid);
+                pause(3);
             }
             Ok::<(), String>(())
         });
-        pause(60);
+        // The application first handles the start of the session and the return
+        // of the keyboard. It needs to hear the final point until then.
+        let until = Instant::now() + Duration::from_millis(600);
+        while session && ready && moved.is_ok() && Instant::now() < until {
+            if go_on().is_err() {
+                break;
+            }
+            last = end;
+            self.mouse(DRAGGED, last, 1, 3, gesture)?;
+            pause(16);
+            session = ax::is_dragging(self.pid);
+        }
+        pause(50);
         let released = self.mouse(UP, last, 1, 3, gesture);
         pause(100);
-        moved.and(released)
+        moved.and(released).and_then(|()| go_on())?;
+        if session && (!ready || self.still_dragging()) {
+            return Err(format!(
+                "The drop did not finish, so look before repeating it. {NEEDS_SIGHT}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// A refused item slides back for a moment, a dropped one is gone.
+    fn still_dragging(&self) -> bool {
+        pause(150);
+        ax::is_dragging(self.pid)
     }
 
     pub fn scroll(&self, at: (f64, f64), lines: i32) -> Result<(), String> {

@@ -448,6 +448,13 @@ pub fn is_dragging(pid: i32) -> bool {
     windows_on_screen().contains(&(i64::from(pid), 500))
 }
 
+/// The application that has the keyboard focus.
+pub fn focused_pid() -> Option<i32> {
+    Cf::owned(unsafe { AXUIElementCreateSystemWide() })?
+        .get("AXFocusedApplication")?
+        .pid()
+}
+
 /// Puts the user's window back on top if a window of another application has
 /// come above it. Applications raise themselves when they open a dialog, even
 /// in the background. The keyboard focus has not moved, so only the order is
@@ -460,10 +467,7 @@ pub struct Order {
 }
 impl Order {
     pub fn of(target: i32) -> Option<Self> {
-        let user = Cf::owned(unsafe { AXUIElementCreateSystemWide() })?
-            .get("AXFocusedApplication")?
-            .pid()
-            .filter(|user| *user != target)?;
+        let user = focused_pid().filter(|user| *user != target)?;
         Some(Self {
             target: (i64::from(target), 0),
             user,

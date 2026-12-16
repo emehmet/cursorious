@@ -30,11 +30,17 @@ If the application is not in front, Cursorious leaves it there. Fields are
 filled, items chosen and buttons pressed in the background: your pointer does
 not move, your keyboard focus stays where it is and your clipboard is not
 touched. When an application raises itself to show a dialog, your window is put
-back on top at once.
+back on top at once, so at most you see a flicker.
 
-Two things need the window in front, and the agent is told so: hovering, and
-dragging items of a list or files. It can then ask for it with `"front": true`.
-Some toolkits, such as GTK, ignore background input and need it too.
+Some things have limits there, and the agent is told so:
+
+- **Drag and drop** works while both points are visible on the screen. macOS
+  drops on the topmost window at that point, so nothing may cover it. While an
+  item is dragged, Cursorious listens for the notice that the keyboard was taken
+  from your application, and gives it back. It does not see what you type.
+- **Hovering** needs the real pointer and the window in front. The agent can ask
+  for that with `"front": true`.
+- Some toolkits, such as GTK, ignore background input and need the front too.
 
 ## How reliable
 
@@ -48,18 +54,20 @@ so this is not an official result.
 
 | Task | In the background | Median time | In front |
 |---|---|---|---|
-| Two-step form with a permission prompt (IR-01) | 3 of 3 | 15 s | 1 of 1 |
+| Two-step form with a permission prompt (IR-01) | 3 of 3 | 16 s | 1 of 1 |
 | Reorder form with a notification (IR-02) | 3 of 3 | 8 s | 1 of 1 |
-| Two edits with "save changes?" prompts (IR-03) | 3 of 3 | 20 s | 1 of 1 |
-| Web sign-up with a cookie banner (IR-04) | 3 of 3 | 17 s | 1 of 1 |
-| Reorder a list by dragging (MB-09) | 0 of 3 | | 1 of 1 |
+| Two edits with "save changes?" prompts (IR-03) | 2 of 3 | 26 s | 1 of 1 |
+| Web sign-up with a cookie banner (IR-04) | 3 of 3 | 18 s | 1 of 1 |
+| Reorder a list by dragging (MB-09) | 3 of 3 | 18 s | 1 of 1 |
 | Button that only appears on hover (MB-10) | not possible | | 1 of 1 |
 | Read a tooltip of a drawn icon (MB-11) | not possible | | 1 of 1 |
 
-The user was not disturbed in any of the 15 background runs, including the
-three where the agent stopped because the list needs a real drag. The witness
-looks 20 times a second, so a shorter flicker would go unnoticed. These numbers
-are from the version that was tuned on these tasks; earlier versions did worse.
+The work itself was finished in all 15 background runs. In the one that does not
+count, a dialog came above the user's window for less than a tenth of a second.
+The witness looks 20 times a second, so a shorter flicker would go unnoticed.
+The test app was opened on an otherwise uncovered part of the screen. Two of the
+runs in front (IR-01, MB-09) are from version 0.4, the others from 0.3. These numbers are
+from the version that was tuned on these tasks; earlier versions did worse.
 
 [Published results](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv)
 of other tools come from other machines. The three multi-app tasks have not been
@@ -178,6 +186,7 @@ cargo clippy --all-targets -- -D warnings
 |---|---|
 | `src/ax.rs` | Reads windows and presses controls through Accessibility |
 | `src/background.rs` | Input for a window behind the user's own |
+| `src/focus_guard.rs` | Gives the keyboard back during a background drag |
 | `src/hands.rs` | Runs the steps of a call |
 | `src/image.rs` | Optional window pictures |
 | `src/mouse.rs` | Pointer events |
