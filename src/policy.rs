@@ -110,7 +110,15 @@ const RISKY_PHRASES: &[&str] = &[
 ];
 
 pub fn is_risky_name(name: &str) -> bool {
-    let name = name.replace('İ', "i").to_lowercase().replace('\u{307}', "");
+    let name = name
+        .replace('İ', "i")
+        .replace('’', "'")
+        .to_lowercase()
+        .replace('\u{307}', "");
+    // Refusing a request is never the risky answer.
+    if ["don't allow", "izin verme"].contains(&name.trim()) {
+        return false;
+    }
     name.split(|c: char| !c.is_alphanumeric())
         .any(|w| RISKY_WORDS.contains(&w))
         || RISKY_PHRASES.iter().any(|p| name.contains(p))
@@ -149,7 +157,7 @@ pub fn risky_steps(steps: &[Step], text_focused: bool) -> Vec<String> {
                         .map(|n| format!("press “{n}”")),
                 );
             }
-            Step::Type(_) | Step::TypeRing(_) => typed = true,
+            Step::Type(_) | Step::TypeRing(_) | Step::Fill(_) => typed = true,
             Step::Key(k) if is_risky_key(k, text_focused, typed) => {
                 found.push(format!("press {k}"));
             }
@@ -200,6 +208,13 @@ mod tests {
         assert!(risky(json!([{"press":["1","Gönder"]}]), false));
         assert!(risky(json!([{"press":"SİL"}]), false));
         assert!(!risky(json!([{"press":"Silhouette"}]), false));
+        assert!(risky(json!([{"press":"Don’t Save"}]), false));
+        assert!(risky(json!([{"press":"Allow"}]), false));
+        assert!(!risky(json!([{"press":"Don’t Allow"}]), false));
+        assert!(risky(
+            json!([{"fill":{"Message":"hi"}},{"key":"return"}]),
+            false
+        ));
         assert!(risky(json!([{"key":"cmd+q"}]), false));
         assert!(risky(json!([{"key":"cmd+space"}]), false));
         assert!(!risky(json!([{"key":"cmd+z"}]), true));

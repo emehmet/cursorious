@@ -56,6 +56,9 @@ extern "C" {
     fn CFBooleanGetValue(value: Ref) -> u8;
     fn CFBooleanGetTypeID() -> usize;
     fn CFGetTypeID(value: Ref) -> usize;
+    fn CFEqual(a: Ref, b: Ref) -> u8;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(number: Ref, kind: isize, out: *mut c_void) -> u8;
     fn CFRetain(value: Ref) -> Ref;
     fn CFRelease(value: Ref);
 }
@@ -113,6 +116,28 @@ impl Cf {
                 .is(CFBooleanGetTypeID())
                 .then(|| CFBooleanGetValue(value.0) != 0)
         }
+    }
+    /// What a field or switch currently holds.
+    fn value(&self, role: &str) -> Option<String> {
+        if matches!(role, "CheckBox" | "RadioButton") {
+            let value = self.get("AXValue")?;
+            let mut n = 0i64;
+            let on = unsafe {
+                if value.is(CFBooleanGetTypeID()) {
+                    CFBooleanGetValue(value.0) != 0
+                } else if value.is(CFNumberGetTypeID()) {
+                    // 4: a signed 64-bit integer.
+                    CFNumberGetValue(value.0, 4, (&mut n as *mut i64).cast()) != 0 && n != 0
+                } else {
+                    return None;
+                }
+            };
+            return Some(if on { "on" } else { "off" }.into());
+        }
+        matches!(role, "TextField" | "TextArea" | "ComboBox" | "PopUpButton")
+            .then(|| self.string("AXValue"))
+            .flatten()
+            .map(|v| visible(&v))
     }
     fn rect(&self) -> Option<Rect> {
         let read = |attribute, kind| {
@@ -285,6 +310,7 @@ pub struct Control {
     pub role: &'static str,
     pub name: String,
     pub enabled: bool,
+    pub value: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -310,6 +336,31 @@ impl Control {
     pub fn rect(&self) -> Option<Rect> {
         self.element.rect()
     }
+    pub fn read_value(&self) -> Option<String> {
+        self.element.value(self.role)
+    }
+    pub fn request_focus(&self) {
+        if let Some(key) = Cf::text("AXFocused") {
+            unsafe { AXUIElementSetAttributeValue(self.element.0, key.0, kCFBooleanTrue) };
+        }
+    }
+    /// Some controls give the focus to an element inside them.
+    pub fn is_focused(&self, pid: i32) -> bool {
+        let Some(focus) = application(pid).and_then(|a| a.get("AXFocusedUIElement")) else {
+            return false;
+        };
+        if unsafe { CFEqual(focus.0, self.element.0) } != 0 {
+            return true;
+        }
+        let (Some(outer), Some(inner)) = (self.rect(), focus.rect()) else {
+            return false;
+        };
+        let (x, y) = inner.center();
+        inner.w <= outer.w + 8.0
+            && inner.h <= outer.h + 8.0
+            && (outer.x..=outer.x + outer.w).contains(&x)
+            && (outer.y..=outer.y + outer.h).contains(&y)
+    }
 }
 
 pub struct Window {
@@ -317,6 +368,8 @@ pub struct Window {
     pub rect: Rect,
     pub controls: Vec<Control>,
     pub texts: Vec<(String, Option<Rect>)>,
+    /// Named areas. They cannot be pressed, but the pointer can rest on them.
+    pub areas: Vec<(String, Option<Rect>)>,
 }
 
 fn role_name(role: &str) -> Option<&'static str> {
@@ -350,7 +403,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
     let rect = window.rect().ok_or("The window has no position.")?;
     let title = window.string("AXTitle").unwrap_or_default();
     let started = Instant::now();
-    let (mut controls, mut texts) = (Vec::new(), Vec::new());
+    let (mut controls, mut texts, mut areas) = (Vec::new(), Vec::new(), Vec::new());
     let mut queue = VecDeque::from([(window, 0)]);
     let mut visited = 0;
     while let Some((node, depth)) = queue.pop_front() {
@@ -371,6 +424,12 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
                 texts.push((text, node.rect()));
             }
         }
+        if role == "AXGroup" && areas.len() < 40 {
+            let name = node.name();
+            if !name.is_empty() {
+                areas.push((name, node.rect()));
+            }
+        }
         if depth < 45 {
             queue.extend(node.children().into_iter().map(|c| (c, depth + 1)));
         }
@@ -379,6 +438,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
                 role,
                 name: node.name(),
                 enabled: node.flag("AXEnabled").unwrap_or(true),
+                value: node.value(role),
                 element: node,
             });
         }
@@ -388,6 +448,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         rect,
         controls,
         texts,
+        areas,
     })
 }
 

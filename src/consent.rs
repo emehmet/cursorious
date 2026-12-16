@@ -44,6 +44,8 @@ const WAIT: Duration = Duration::from_secs(45);
 /// this dialog, so it is watched here: one press refuses and closes it.
 pub fn ask(header: &str, message: &str, allow: &str, deny: &str, ticket: u64) -> bool {
     let escapes = stop::escapes();
+    // The application may be showing a question of its own at the same time.
+    let header = &format!("Cursorious: {header}");
     let texts = [header, message, deny, allow];
     unsafe {
         let keys = [

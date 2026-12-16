@@ -1,12 +1,14 @@
 //! The steps of one call: press, draw, type and wait in one application.
 use crate::{
     ax::{self, Control, Focus, Press, Rect, Window},
-    keys, policy, stop,
+    keys, mouse, policy, stop,
 };
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
+use enigo::{Axis, Direction, Enigo, Keyboard, Mouse, Settings};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Mutex,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -26,6 +28,13 @@ pub enum Names {
 }
 
 #[derive(Deserialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum Place {
+    Point([f64; 2]),
+    Name(String),
+}
+
+#[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Ring {
     center: [f64; 2],
@@ -37,6 +46,8 @@ pub struct Ring {
 #[serde(rename_all = "snake_case")]
 pub enum Step {
     Press(Names),
+    Fill(BTreeMap<String, String>),
+    Hover(Place),
     Click([f64; 2]),
     DoubleClick([f64; 2]),
     Drag(Vec<[f64; 2]>),
@@ -71,7 +82,17 @@ pub fn validate(steps: &[Step]) -> Result<(), String> {
             Step::Press(Names::Many(n)) if n.is_empty() || n.len() > 60 => {
                 return Err("Press 1 to 60 controls per step.".into())
             }
-            Step::Press(_) | Step::WaitText(_) => {}
+            Step::Press(_) | Step::WaitText(_) | Step::Hover(Place::Name(_)) => {}
+            Step::Hover(Place::Point(p)) => finite(p)?,
+            Step::Fill(fields) => {
+                if fields.is_empty() || fields.len() > 40 {
+                    return Err("Fill 1 to 40 fields per step.".into());
+                }
+                fields
+                    .values()
+                    .filter(|t| !t.is_empty())
+                    .try_for_each(|t| plain(t, 2000))?
+            }
             Step::Click(p) | Step::DoubleClick(p) => finite(p)?,
             Step::Scroll(p) => finite(p)?,
             Step::Drag(points) => {
@@ -97,7 +118,12 @@ pub fn validate(steps: &[Step]) -> Result<(), String> {
 }
 
 pub fn look(pid: i32, positions: bool, started: Instant) -> Result<Value, String> {
-    let window = ax::read_window(pid, READ_LIMIT)?;
+    let mut window = ax::read_window(pid, READ_LIMIT)?;
+    // Web content describes itself only after the first question.
+    if window.controls.iter().all(|c| c.name.is_empty()) && first_visit(pid) {
+        sleep(ms(700));
+        window = ax::read_window(pid, READ_LIMIT)?;
+    }
     let origin = window.rect;
     let place = |rect: Option<Rect>| {
         let (x, y) = rect?.center();
@@ -119,6 +145,9 @@ pub fn look(pid: i32, positions: bool, started: Instant) -> Result<Value, String
             if !c.enabled {
                 label.push_str(" (disabled)");
             }
+            if let Some(value) = &c.value {
+                label.push_str(&format!(" = \"{}\"", shorten(value)));
+            }
             if positions {
                 entry(label, c.rect())
             } else {
@@ -137,7 +166,18 @@ pub fn look(pid: i32, positions: bool, started: Instant) -> Result<Value, String
             }
         })
         .collect();
+    let areas: Vec<Value> = window
+        .areas
+        .iter()
+        .map(|(name, rect)| match (positions, place(*rect), rect) {
+            (true, Some(at), Some(r)) => {
+                json!([shorten(name), at[0], at[1], r.w as i64, r.h as i64])
+            }
+            _ => json!(shorten(name)),
+        })
+        .collect();
     Ok(json!({
+        "areas": areas,
         "title": shorten(&window.title),
         "size": [origin.w as i64, origin.h as i64],
         "texts": texts,
@@ -205,10 +245,29 @@ fn shorten(text: &str) -> String {
     }
 }
 
+/// True once per process.
+fn first_visit(pid: i32) -> bool {
+    static SEEN: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.get_or_insert_with(HashSet::new).insert(pid)
+}
+
 /// Exact name, ignoring case. `Name#2` picks the second of several.
 fn pick<'a>(controls: &'a [Control], query: &str) -> Result<&'a Control, String> {
     let names: Vec<&str> = controls.iter().map(|c| c.name.as_str()).collect();
-    pick_index(&names, query).map(|i| &controls[i])
+    let error = match pick_index(&names, query) {
+        Ok(i) => return Ok(&controls[i]),
+        Err(e) => e,
+    };
+    // Clients often send the label exactly as look shows it.
+    for role in controls.iter().map(|c| c.role).collect::<HashSet<_>>() {
+        if let Some(name) = query.trim().strip_suffix(&format!(" [{role}]")) {
+            let same: Vec<_> = controls.iter().filter(|c| c.role == role).collect();
+            let names: Vec<&str> = same.iter().map(|c| c.name.as_str()).collect();
+            return pick_index(&names, name).map(|i| same[i]);
+        }
+    }
+    Err(error)
 }
 
 fn pick_index(names: &[&str], query: &str) -> Result<usize, String> {
@@ -293,39 +352,55 @@ impl Hands {
     /// The point must belong to this application, and an unnamed click must not
     /// get around the approval a risky control needs.
     fn uncovered(&self, at: (f64, f64), clicking: bool) -> Result<(), String> {
-        match ax::at(at.0, at.1) {
-            Some((pid, name)) if pid == self.pid => {
-                if clicking && policy::is_risky_name(&name) {
-                    return Err(format!(
-                        "That point is on \"{name}\". Press it by name so the user can approve it."
-                    ));
-                }
-                Ok(())
-            }
-            _ => Err("Another window covers that point. No input was sent.".into()),
+        let name = std::cell::OnceCell::new();
+        // A window that was just activated needs a moment to come out on top.
+        self.wait_for(|| {
+            let found = ax::at(at.0, at.1).filter(|(pid, _)| *pid == self.pid);
+            found.is_some_and(|(_, n)| name.set(n).is_ok())
+        })?;
+        match name.into_inner() {
+            Some(name) if clicking && policy::is_risky_name(&name) => Err(format!(
+                "That point is on \"{name}\". Press it by name so the user can approve it."
+            )),
+            Some(_) => Ok(()),
+            None => Err("Another window covers that point. No input was sent.".into()),
         }
     }
 
-    fn go(&mut self, at: (f64, f64)) -> Result<&mut Enigo, String> {
-        let enigo = self.front()?;
-        enigo
-            .move_mouse(at.0.round() as i32, at.1.round() as i32, Coordinate::Abs)
-            .map_err(|e| e.to_string())?;
-        Ok(enigo)
+    fn go(&mut self, at: (f64, f64)) -> Result<(), String> {
+        self.front()?;
+        mouse::move_to(at)
     }
 
-    fn click(&mut self, at: (f64, f64), count: usize, checked: bool) -> Result<(), String> {
+    fn click(&mut self, at: (f64, f64), count: i64, checked: bool) -> Result<(), String> {
         self.front()?;
         self.uncovered(at, !checked)?;
         self.go(at)?;
         sleep(ms(12));
-        for _ in 0..count {
-            self.front()?
-                .button(Button::Left, Direction::Click)
-                .map_err(|e| e.to_string())?;
+        for n in 1..=count {
+            self.front()?;
+            mouse::press(at, n)?;
+            sleep(ms(12));
+            mouse::release(at, n)?;
             sleep(ms(30));
         }
         Ok(())
+    }
+
+    /// Applications notice a pointer that travels, not one that jumps.
+    fn hover(&mut self, at: (f64, f64)) -> Result<(), String> {
+        self.front()?;
+        self.uncovered(at, false)?;
+        let (w, h) = (self.rect.x + self.rect.w, self.rect.y + self.rect.h);
+        for d in [6.0, 4.0, 2.0, 0.0] {
+            let near = (
+                (at.0 - d).clamp(self.rect.x, w),
+                (at.1 - d).clamp(self.rect.y, h),
+            );
+            self.go(near)?;
+            sleep(ms(15));
+        }
+        self.pause(ms(250))
     }
 
     fn drag(&mut self, points: &[[f64; 2]]) -> Result<(), String> {
@@ -339,10 +414,10 @@ impl Hands {
         }
         self.go(path[0])?;
         sleep(ms(15));
-        self.front()?
-            .button(Button::Left, Direction::Press)
-            .map_err(|e| e.to_string())?;
+        self.front()?;
+        mouse::press(path[0], 1)?;
         sleep(ms(15));
+        let mut last = path[0];
         let moved = path.windows(2).try_for_each(|pair| {
             let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
             let parts = ((bx - ax).abs().max((by - ay).abs()) / 14.0)
@@ -350,21 +425,75 @@ impl Hands {
                 .max(1.0);
             (1..=parts as usize).try_for_each(|i| {
                 let t = i as f64 / parts;
-                self.go((ax + (bx - ax) * t, ay + (by - ay) * t))?;
+                self.front()?;
+                last = (ax + (bx - ax) * t, ay + (by - ay) * t);
+                mouse::drag_to(last)?;
                 sleep(ms(4));
                 Ok::<(), String>(())
             })
         });
         sleep(ms(15));
         // The button is released whatever happened on the way.
-        let released = match self.enigo.as_mut() {
-            Some(e) => e
-                .button(Button::Left, Direction::Release)
-                .map_err(|e| e.to_string()),
-            None => Ok(()),
-        };
+        let released = mouse::release(last, 1);
         sleep(ms(30));
         moved.and(released)
+    }
+
+    /// Replaces what a field holds, then reads it back.
+    fn fill(&mut self, window: &mut Window, name: &str, text: &str) -> Result<(), String> {
+        self.front()?;
+        if pick(&window.controls, name).is_err() {
+            *window = ax::read_window(self.pid, READ_LIMIT)?;
+        }
+        let field = pick(&window.controls, name)?;
+        if !matches!(field.role, "TextField" | "TextArea" | "ComboBox") {
+            return Err(format!("\"{name}\" is a {}, not a text field.", field.role));
+        }
+        field.request_focus();
+        if !self.wait_for(|| field.is_focused(self.pid))? {
+            let at = field.rect().ok_or(format!("\"{name}\" has no position."))?;
+            self.click(at.center(), 1, true)?;
+            if !self.wait_for(|| field.is_focused(self.pid))? {
+                return Err(format!(
+                    "\"{name}\" did not take the focus. Nothing was typed."
+                ));
+            }
+        }
+        self.key("cmd+a")?;
+        if text.is_empty() {
+            self.key("backspace")?;
+        } else {
+            self.write(text)?;
+        }
+        let holds = || field.read_value().unwrap_or_default();
+        if self.wait_for(|| holds().trim() == text.trim())? {
+            return Ok(());
+        }
+        Err(format!("\"{name}\" now holds \"{}\".", shorten(&holds())))
+    }
+
+    /// Waits up to 400 ms.
+    fn wait_for(&self, done: impl Fn() -> bool) -> Result<bool, String> {
+        for _ in 0..20 {
+            self.check()?;
+            if done() {
+                return Ok(true);
+            }
+            sleep(ms(20));
+        }
+        Ok(false)
+    }
+
+    fn find(&self, window: &mut Window, name: &str) -> Result<(f64, f64), String> {
+        *window = ax::read_window(self.pid, READ_LIMIT)?;
+        let rect = match pick(&window.controls, name) {
+            Ok(control) => control.rect(),
+            Err(e) => {
+                let names: Vec<&str> = window.areas.iter().map(|a| a.0.as_str()).collect();
+                window.areas[pick_index(&names, name).map_err(|_| e)?].1
+            }
+        };
+        Ok(rect.ok_or(format!("\"{name}\" has no position."))?.center())
     }
 
     fn write(&mut self, text: &str) -> Result<(), String> {
@@ -471,6 +600,13 @@ pub fn run(pid: i32, steps: &[Step], positions: bool, ticket: u64) -> Result<Val
         let result = match step {
             Step::Press(Names::One(n)) => hands.press(&mut window, std::slice::from_ref(n)),
             Step::Press(Names::Many(names)) => hands.press(&mut window, names),
+            Step::Fill(fields) => fields
+                .iter()
+                .try_for_each(|(name, text)| hands.fill(&mut window, name, text)),
+            Step::Hover(Place::Point(p)) => hands.point(*p).and_then(|at| hands.hover(at)),
+            Step::Hover(Place::Name(name)) => {
+                hands.find(&mut window, name).and_then(|at| hands.hover(at))
+            }
             Step::Click(p) => hands.point(*p).and_then(|at| hands.click(at, 1, false)),
             Step::DoubleClick(p) => hands.point(*p).and_then(|at| hands.click(at, 2, false)),
             Step::Drag(points) => hands.drag(points),
@@ -488,8 +624,9 @@ pub fn run(pid: i32, steps: &[Step], positions: bool, ticket: u64) -> Result<Val
             Step::Scroll([x, y, lines]) => hands.point([*x, *y]).and_then(|at| {
                 hands.front()?;
                 hands.uncovered(at, false)?;
+                hands.go(at)?;
                 hands
-                    .go(at)?
+                    .front()?
                     .scroll(lines.round() as i32, Axis::Vertical)
                     .map_err(|e| e.to_string())
             }),
@@ -515,6 +652,7 @@ mod tests {
         assert!(steps(json!([
             {"press":["All Clear","4"]},{"press":"Equals"},{"drag":[[1,2],[3,4]]},
             {"type_ring":{"center":[10,10],"radius":5,"items":["12","1"]}},
+            {"fill":{"Name":"A","Note":""}},{"hover":"Actions"},{"hover":[1,2]},
             {"key":"cmd+z"},{"scroll":[1,1,3]},{"wait_ms":10}
         ]))
         .is_ok());
@@ -525,6 +663,8 @@ mod tests {
             json!([{"drag":[[1,2]]}]),
             json!([{"key":"cmd+nope"}]),
             json!([{"wait_ms":60000}]),
+            json!([{"fill":{}}]),
+            json!([{"fill":{"Name":"two\nlines"}}]),
             json!([{"click":[1e9,2]}]),
             json!([{"press":"A","type":"B"}]),
         ] {

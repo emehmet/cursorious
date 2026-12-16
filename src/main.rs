@@ -6,6 +6,7 @@ mod ax;
 mod consent;
 mod hands;
 mod keys;
+mod mouse;
 mod policy;
 mod server;
 mod stop;

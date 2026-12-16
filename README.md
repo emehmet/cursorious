@@ -16,7 +16,7 @@ It contains no AI model and needs no API key. Your agent does the thinking.
 
 ## How fast
 
-Measured on one Apple silicon Mac with macOS 27. These are the times of the
+Measured with version 0.1.0 on one Apple silicon Mac with macOS 27. These are the times of the
 tool calls themselves, without the time your agent needs to think.
 
 | Task | Calls | Time |
@@ -27,10 +27,38 @@ tool calls themselves, without the time your agent needs to think.
 Buttons are pressed by name, so this also works while the window is in the
 background.
 
+## How reliable
+
+We ran seven of the ten tasks of
+[Cua Driver Bench](https://github.com/trycua/cua/tree/main/libs/cua-driver-bench),
+three times each, with its own test app, prompts and checkers, and Claude
+Sonnet 5.5 as the model. The window was in front and a person answered the
+approval questions. We used a small runner of our own, so this is not an
+official result.
+
+| Task | Passed | Median time |
+|---|---|---|
+| Reorder form with a notification (IR-02) | 3 of 3 | 10 s |
+| Two-step form with a permission prompt (IR-01) | 2 of 3 | 19 s |
+| Two edits with "save changes?" prompts (IR-03) | 3 of 3 | 25 s |
+| Web sign-up with a cookie banner (IR-04) | 3 of 3 | 20 s |
+| Reorder a list by dragging (MB-09) | 3 of 3 | 12 s |
+| Button that only appears on hover (MB-10) | 3 of 3 | 12 s |
+| Read a tooltip of a drawn icon (MB-11) | 0 of 3 | 72 s |
+
+In the failed IR-01 run the test app's permission prompt was answered before
+the agent acted, most likely by the person at the Mac. MB-11 cannot pass: the
+icons and the tooltip exist only as pixels, and Cursorious does not look at
+pixels. Other tools
+[pass all seven](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv).
+The three multi-app tasks, and working while someone else uses the Mac, have
+not been tested.
+
 ## Tools
 
 **`look`** returns the front window of an application: title, size, displayed
-text and control names. With `"positions": true` it adds where each one is.
+text, control names with their current values, and named areas. With
+`"positions": true` it adds where each one is.
 
 **`do`** runs up to 60 steps in order, then returns what `look` returns. It
 stops at the first problem and says which step failed.
@@ -45,6 +73,8 @@ stops at the first problem and says which step failed.
 | Step | Example |
 |---|---|
 | Press controls by name | `{"press": ["Bold", "Save#2"]}` |
+| Fill text fields and check the result | `{"fill": {"Full name": "Ada", "Seats": "4"}}` |
+| Rest the pointer | `{"hover": "Actions"}` `{"hover": [120, 80]}` |
 | Click, double-click | `{"click": [120, 80]}` `{"double_click": [120, 80]}` |
 | Drag one stroke | `{"drag": [[10, 10], [200, 90]]}` |
 | Type, press a key | `{"type": "hello"}` `{"key": "cmd+z"}` |
@@ -121,6 +151,7 @@ cargo clippy --all-targets -- -D warnings
 |---|---|
 | `src/ax.rs` | Reads windows and presses controls through Accessibility |
 | `src/hands.rs` | Runs the steps of a call |
+| `src/mouse.rs` | Pointer events |
 | `src/policy.rs` | Blocked applications and risky steps |
 | `src/consent.rs` | The approval dialog |
 | `src/stop.rs` | Double Esc |
