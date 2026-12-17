@@ -246,10 +246,27 @@ pub fn choose_window(pid: i32, name: &str, restore: bool) -> Result<ax::Chosen, 
     })?;
     if windows[index].1 && !restore {
         return Err(format!(
-            "The window \"{name}\" is minimized. Use do with \"front\": true if that does not disturb the user."
+            "The window \"{name}\" is minimized. Use do with \"front\": true to ask the user for that."
         ));
     }
     ax::choose(pid, index).ok_or_else(|| format!("The window \"{name}\" has just closed."))
+}
+
+/// Without a name an application means its front window. That may be the user's
+/// own while they are working elsewhere, so the agent stays with the window it
+/// has used, and has to name one before it acts in theirs.
+pub fn stay(pid: i32, last: Option<u32>, acts: bool) -> Result<Option<ax::Chosen>, String> {
+    if let Some(chosen) = last.and_then(|number| ax::choose_number(pid, number)) {
+        return Ok(Some(chosen));
+    }
+    let windows = ax::windows(pid);
+    if acts && windows.len() > 1 && ax::has_focus(pid) {
+        return Err(format!(
+            "The user is working in this application. Say with \"window\" which one is meant. Open windows: {}.",
+            json!(titles(&windows))
+        ));
+    }
+    Ok(None)
 }
 
 /// The window as clients see it, and which others there are.
@@ -269,7 +286,7 @@ fn report(pid: i32, window: &Window, positions: bool, started: Instant) -> Value
         result["menus"] = json!(ax::menus(pid));
     }
     if is_silent(window, is_browser(&bundle(pid))) && is_chromium(pid) && ax::is_covered(pid) {
-        result["note"] = json!("Other windows have covered this one completely since its page was loaded, and such a page describes nothing. Ask the user to let a part of the window show once, or send \"front\": true if that does not disturb them.");
+        result["note"] = json!("Other windows have covered this one completely since its page was loaded, and such a page describes nothing. Ask the user to let a part of the window show once, or send \"front\": true to ask them for that.");
     }
     result
 }
@@ -809,7 +826,7 @@ fn allowed(name: &str) -> Result<(), String> {
 }
 
 fn menu_needs_front(name: &str) -> String {
-    format!("An open menu would take the keyboard from the user. Choose an item with {{\"fill\":{{\"{name}\":\"item\"}}}}, or send \"front\": true if that does not disturb the user.")
+    format!("An open menu would take the keyboard from the user. Choose an item with {{\"fill\":{{\"{name}\":\"item\"}}}}, or send \"front\": true to ask the user for that.")
 }
 
 struct Hands {
@@ -817,8 +834,10 @@ struct Hands {
     rect: Rect,
     /// The stop counter this call started with.
     ticket: u64,
-    /// The client may bring the application forward.
+    /// The client needs the front, and the user is there.
     may_front: bool,
+    /// Real input of the current step has been sent.
+    sent: bool,
     /// Approved applications that something may be dropped on.
     receivers: HashMap<String, i32>,
     enigo: Option<Enigo>,
@@ -829,7 +848,12 @@ struct Hands {
     blind: bool,
 }
 
-const DEAF: &str = "LibreOffice ignores clicks while it is behind other windows. Nothing was sent. Press a cell or a sheet by its name, fill cells by name, use a menu step, or send \"front\": true if that does not disturb the user.";
+const DEAF: &str = "LibreOffice ignores clicks while it is behind other windows. Nothing was sent. Press a cell or a sheet by its name, fill cells by name, use a menu step, or send \"front\": true to ask the user for that.";
+
+/// The user has gone to another window at just that moment.
+const LEFT: &str =
+    "The user has gone to another window meanwhile. The rest of this step was not sent.";
+const SHARED: &str = "The user is working in another window of this application, which would lose the keyboard. Nothing was sent. Press controls and fill fields by name, or send \"front\": true to ask the user for that.";
 
 impl Hands {
     fn check(&self) -> Result<(), String> {
@@ -852,21 +876,21 @@ impl Hands {
         }
     }
 
-    /// Brings the application forward once. If the user then switches away, the
-    /// next input is refused instead of landing in the wrong window.
+    /// The real pointer and keyboard. If the user switches away, the next input
+    /// is refused instead of landing in the wrong window.
     fn front(&mut self) -> Result<&mut Enigo, String> {
         self.check()?;
         if self.enigo.is_none() {
-            if !ax::bring_to_front(self.pid) {
+            if self.may_front && !ax::bring_to_front(self.pid) {
                 return Err("The application could not be brought to the front.".into());
             }
-            if !ax::raise_chosen(self.pid) {
+            if self.may_front && !ax::raise_chosen(self.pid) {
                 return Err("The chosen window could not be brought to the front.".into());
             }
             self.enigo = Some(Enigo::new(&Settings::default()).map_err(|e| e.to_string())?);
         }
-        if !ax::has_focus(self.pid) {
-            return Err("Another application is in front now. No input was sent.".into());
+        if !ax::has_focus(self.pid) || !ax::has_keys(self.pid) {
+            return Err(LEFT.into());
         }
         self.enigo.as_mut().ok_or_else(|| "No input device.".into())
     }
@@ -876,25 +900,35 @@ impl Hands {
         if ax::is_clear(self.pid, at.0, at.1) {
             return Ok(());
         }
-        Err("Another window of the same application covers that point of the chosen window. No input was sent. Press controls by name, or send \"front\": true if that does not disturb the user.".into())
+        Err("Another window of the same application covers that point of the chosen window. No input was sent. Press controls by name, or send \"front\": true to ask the user for that.".into())
     }
 
     /// Gives the window the keyboard inside its application.
     fn keyboard(&self, target: &Target) -> Result<Active, String> {
+        self.not_shared()?;
         let active = target.focus()?;
         if self.wait_for(|| ax::has_keys(self.pid))? {
             return Ok(active);
         }
         Err(match ax::focused_title(self.pid) {
             Some(title) => format!("The window {title:?} of this application has the keyboard and does not give it away. Nothing was typed. Finish or close that one first, for example with \"window\": {title:?} and the step {{\"key\":\"escape\"}}. Then send these steps again."),
-            None => "The chosen window did not take the keyboard. Nothing was typed. Use fill, or send \"front\": true if that does not disturb the user.".into(),
+            None => "The chosen window did not take the keyboard. Nothing was typed. Use fill, or send \"front\": true to ask the user for that.".into(),
         })
     }
 
-    /// The window, when the input has to reach it behind the user's own.
+    /// An application has one keyboard for all its windows.
+    fn not_shared(&self) -> Result<(), String> {
+        match ax::has_focus(self.pid) {
+            true => Err(SHARED.into()),
+            false => Ok(()),
+        }
+    }
+
+    /// The window, when the input has to reach it behind the user's own. Asked
+    /// before every step, as the user may come and go at any time.
     fn behind(&self) -> Result<Option<Target>, String> {
         self.check()?;
-        if self.may_front || ax::has_focus(self.pid) {
+        if self.may_front || (ax::has_focus(self.pid) && ax::has_keys(self.pid)) {
             return Ok(None);
         }
         let window = ax::window_number(self.pid).ok_or_else(|| ax::no_window(self.pid))?;
@@ -962,6 +996,7 @@ impl Hands {
                     return Ok(());
                 }
             }
+            self.not_shared()?;
             return target.click(at, count, self.blind);
         }
         self.front()?;
@@ -970,6 +1005,7 @@ impl Hands {
         sleep(ms(12));
         for n in 1..=count {
             self.front()?;
+            self.sent = true;
             mouse::press(at, n)?;
             sleep(ms(12));
             mouse::release(at, n)?;
@@ -981,7 +1017,7 @@ impl Hands {
     /// Applications notice a pointer that travels, not one that jumps.
     fn hover(&mut self, at: (f64, f64)) -> Result<(), String> {
         if self.behind()?.is_some() {
-            return Err("Hover needs the real pointer and the window in front. Send \"front\": true if that does not disturb the user.".into());
+            return Err("Hover needs the real pointer and the window in front. Send \"front\": true to ask the user for that.".into());
         }
         self.front()?;
         self.uncovered(at, false)?;
@@ -1028,6 +1064,7 @@ impl Hands {
                     (ax + (bx - ax) * t, ay + (by - ay) * t)
                 }));
             }
+            self.not_shared()?;
             show::path(&fine);
             return target.drag(&fine, receiver, || self.check());
         }
@@ -1040,6 +1077,7 @@ impl Hands {
         self.go(path[0])?;
         sleep(ms(15));
         self.front()?;
+        self.sent = true;
         mouse::press(path[0], 1)?;
         sleep(ms(15));
         let mut last = path[0];
@@ -1074,8 +1112,10 @@ impl Hands {
     /// user's window too.
     fn menu(&mut self, path: &[String]) -> Result<(), String> {
         let behind = self.behind()?;
-        if behind.is_none() {
-            self.front()?;
+        match &behind {
+            None => self.front().map(|_| ())?,
+            // The menu bar belongs to the window the user is in.
+            Some(_) => self.not_shared()?,
         }
         let _cover = behind.as_ref().map(|_| Cover::over(self.pid));
         let mut item = ax::menu_item(self.pid, path)?;
@@ -1505,7 +1545,26 @@ impl Hands {
         self.drag(&[(x, from), (x, row.y + row.h * share)], self.pid)
     }
 
+    /// In parts, so that the rest goes to the right window if the user leaves.
     fn write(&mut self, text: &str) -> Result<(), String> {
+        let mut rest = text;
+        while !rest.is_empty() {
+            if self.behind()?.is_some() {
+                return self.write_part(rest);
+            }
+            let end = rest.char_indices().nth(20).map_or(rest.len(), |(i, _)| i);
+            match self.write_part(&rest[..end]) {
+                // Found out before anything of this part was sent.
+                Err(e) if e == LEFT => continue,
+                result => result?,
+            }
+            rest = &rest[end..];
+        }
+        sleep(ms(25));
+        Ok(())
+    }
+
+    fn write_part(&mut self, text: &str) -> Result<(), String> {
         let behind = self.behind()?;
         let _glimpse = self.glimpse()?;
         let _active = match &behind {
@@ -1518,9 +1577,9 @@ impl Hands {
         if let Some(target) = behind {
             return target.characters(text, || self.check());
         }
-        self.front()?.text(text).map_err(|e| e.to_string())?;
-        sleep(ms(25));
-        Ok(())
+        self.front()?;
+        self.sent = true;
+        self.front()?.text(text).map_err(|e| e.to_string())
     }
 
     fn key(&mut self, combo: &str) -> Result<(), String> {
@@ -1539,6 +1598,8 @@ impl Hands {
             .into_iter()
             .map(keys::to_enigo)
             .collect::<Result<Vec<_>, _>>()?;
+        self.front()?;
+        self.sent = true;
         let enigo = self.front()?;
         let (last, modifiers) = keys.split_last().ok_or("No key.")?;
         let mut held = Vec::new();
@@ -1650,6 +1711,63 @@ impl Hands {
             sleep(ms(60));
         }
     }
+
+    fn step(&mut self, window: &mut Window, step: &Step) -> Result<(), String> {
+        match step {
+            Step::Press(Names::One(n)) => self.press(window, std::slice::from_ref(n)),
+            Step::Press(Names::Many(names)) => self.press(window, names),
+            Step::Fill(Fields(fields))
+                if !window.cells.is_empty()
+                    && fields.iter().all(|(n, _)| ax::cell_address(n).is_some()) =>
+            {
+                self.fill_cells(window, fields)
+            }
+            Step::Fill(Fields(fields)) => fields
+                .iter()
+                .try_for_each(|(name, text)| self.fill(window, name, text)),
+            Step::Hover(place) => self.place(window, place).and_then(|at| self.hover(at)),
+            Step::Click(place) => self
+                .place(window, place)
+                .and_then(|at| self.click(at, 1, false)),
+            Step::DoubleClick(place) => self
+                .place(window, place)
+                .and_then(|at| self.click(at, 2, false)),
+            Step::Menu(path) => self.menu(path),
+            Step::Drag(points) => points
+                .iter()
+                .map(|p| self.place(window, p))
+                .collect::<Result<Vec<_>, _>>()
+                .and_then(|path| self.drag(&path, self.pid)),
+            Step::Move(step) => self.reorder(window, step),
+            Step::DragTo(step) => self.drag_to(step),
+            Step::TypeRing(ring) => ring.items.iter().enumerate().try_for_each(|(n, item)| {
+                let angle = std::f64::consts::TAU * n as f64 / ring.items.len() as f64;
+                let at = self.point([
+                    ring.center[0] + ring.radius * angle.sin(),
+                    ring.center[1] - ring.radius * angle.cos(),
+                ])?;
+                self.click(at, 1, false)?;
+                self.write(item)
+            }),
+            Step::Type(text) => self.write(text),
+            Step::Key(combo) => self.key(combo),
+            Step::Scroll([x, y, lines]) => self.point([*x, *y]).and_then(|at| {
+                if let Some(target) = self.behind()? {
+                    self.clear(at)?;
+                    self.not_shared()?;
+                    return target.scroll(at, lines.round() as i32);
+                }
+                self.front()?;
+                self.uncovered(at, false)?;
+                self.go(at)?;
+                self.front()?
+                    .scroll(lines.round() as i32, Axis::Vertical)
+                    .map_err(|e| e.to_string())
+            }),
+            Step::WaitText(text) => self.wait_text(window, text),
+            Step::WaitMs(n) => self.pause(ms(*n)),
+        }
+    }
 }
 
 pub fn run(
@@ -1657,6 +1775,7 @@ pub fn run(
     steps: &[Step],
     positions: bool,
     may_front: bool,
+    watched: bool,
     receivers: HashMap<String, i32>,
     ticket: u64,
 ) -> Result<Value, String> {
@@ -1676,6 +1795,7 @@ pub fn run(
         rect: window.rect,
         ticket,
         may_front,
+        sent: false,
         receivers,
         enigo: None,
         office: bundle(pid).starts_with("org.libreoffice"),
@@ -1683,8 +1803,11 @@ pub fn run(
     };
     if may_front && !steps.is_empty() {
         hands.front()?;
+    } else if watched {
+        // Some applications say only now that they have the focus.
+        hands.wait_for(|| ax::has_focus(pid) && ax::has_keys(pid))?;
     }
-    let _guard = hands.behind()?.map(|_| Guard::start(pid));
+    let mut guard = hands.behind()?.map(|_| Guard::start(pid));
     let before = (window.title.clone(), contents(&window));
     for (i, step) in steps.iter().enumerate() {
         // The step before may have replaced controls that keep their names.
@@ -1694,62 +1817,16 @@ pub fn run(
         } else {
             Ok(())
         };
-        let result = fresh.and_then(|()| match step {
-            Step::Press(Names::One(n)) => hands.press(&mut window, std::slice::from_ref(n)),
-            Step::Press(Names::Many(names)) => hands.press(&mut window, names),
-            Step::Fill(Fields(fields))
-                if !window.cells.is_empty()
-                    && fields.iter().all(|(n, _)| ax::cell_address(n).is_some()) =>
-            {
-                hands.fill_cells(&mut window, fields)
-            }
-            Step::Fill(Fields(fields)) => fields
-                .iter()
-                .try_for_each(|(name, text)| hands.fill(&mut window, name, text)),
-            Step::Hover(place) => hands
-                .place(&mut window, place)
-                .and_then(|at| hands.hover(at)),
-            Step::Click(place) => hands
-                .place(&mut window, place)
-                .and_then(|at| hands.click(at, 1, false)),
-            Step::DoubleClick(place) => hands
-                .place(&mut window, place)
-                .and_then(|at| hands.click(at, 2, false)),
-            Step::Menu(path) => hands.menu(path),
-            Step::Drag(points) => points
-                .iter()
-                .map(|p| hands.place(&mut window, p))
-                .collect::<Result<Vec<_>, _>>()
-                .and_then(|path| hands.drag(&path, pid)),
-            Step::Move(step) => hands.reorder(&mut window, step),
-            Step::DragTo(step) => hands.drag_to(step),
-            Step::TypeRing(ring) => ring.items.iter().enumerate().try_for_each(|(n, item)| {
-                let angle = std::f64::consts::TAU * n as f64 / ring.items.len() as f64;
-                let at = hands.point([
-                    ring.center[0] + ring.radius * angle.sin(),
-                    ring.center[1] - ring.radius * angle.cos(),
-                ])?;
-                hands.click(at, 1, false)?;
-                hands.write(item)
-            }),
-            Step::Type(text) => hands.write(text),
-            Step::Key(combo) => hands.key(combo),
-            Step::Scroll([x, y, lines]) => hands.point([*x, *y]).and_then(|at| {
-                if let Some(target) = hands.behind()? {
-                    hands.clear(at)?;
-                    return target.scroll(at, lines.round() as i32);
-                }
-                hands.front()?;
-                hands.uncovered(at, false)?;
-                hands.go(at)?;
-                hands
-                    .front()?
-                    .scroll(lines.round() as i32, Axis::Vertical)
-                    .map_err(|e| e.to_string())
-            }),
-            Step::WaitText(text) => hands.wait_text(&mut window, text),
-            Step::WaitMs(n) => hands.pause(ms(*n)),
-        });
+        // The user may have left since the last step.
+        if guard.is_none() && matches!(hands.behind(), Ok(Some(_))) {
+            guard = Some(Guard::start(pid));
+        }
+        hands.sent = false;
+        let mut result = fresh.and_then(|()| hands.step(&mut window, step));
+        if !hands.sent && result.as_ref().is_err_and(|e| e == LEFT) {
+            // Nothing has happened yet, so the step goes the other way.
+            result = hands.step(&mut window, step);
+        }
         if let Err(e) = result {
             let e = format!("Step {} of {} failed: {e}", i + 1, steps.len());
             if stop::count() != ticket {

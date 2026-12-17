@@ -109,7 +109,7 @@ fn private() -> Result<&'static Private, String> {
             })
         })
         .as_ref()
-        .ok_or_else(|| "This macOS version does not support background input. Send \"front\": true if the user agrees.".into())
+        .ok_or_else(|| "This macOS version does not support background input. Send \"front\": true to ask the user for that.".into())
 }
 
 struct Event(Ref);
@@ -147,7 +147,7 @@ pub struct Target {
     pub origin: (f64, f64),
 }
 
-const NEEDS_SIGHT: &str = "In the background, drag and drop only works where both points are visible on the screen. Other windows may cover one of them. Send \"front\": true if that does not disturb the user.";
+const NEEDS_SIGHT: &str = "In the background, drag and drop only works where both points are visible on the screen. Other windows may cover one of them. Send \"front\": true to ask the user for that.";
 const DOWN: u32 = 1;
 const UP: u32 = 2;
 const MOVED: u32 = 5;

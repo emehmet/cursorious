@@ -42,6 +42,9 @@ extern "C" {
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
 }
 
+extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFBooleanTrue: Ref;
@@ -628,6 +631,39 @@ fn open_windows(app: &Cf) -> Vec<(u32, Cf)> {
         .collect();
     list.sort_by_key(|(number, _)| *number);
     list
+}
+
+/// The numbers of all windows of the application, the focused one included.
+pub fn window_numbers(pid: i32) -> Vec<u32> {
+    let Some(app) = application(pid) else {
+        return vec![];
+    };
+    let focused = focused_window(&app).and_then(|w| w.window());
+    let listed = open_windows(&app).into_iter().map(|(number, _)| number);
+    listed.chain(focused).collect()
+}
+
+/// The window the user would type into, whichever one was chosen.
+pub fn focused_number(pid: i32) -> Option<u32> {
+    focused_window(&application(pid)?)?.window()
+}
+
+/// Like `choose`, by the number of the window.
+pub fn choose_number(pid: i32, number: u32) -> Option<Chosen> {
+    let list = open_windows(&application(pid)?);
+    choose(pid, list.iter().position(|(n, _)| *n == number)?)
+}
+
+/// Takes the user to a window, also when it is minimized.
+pub fn show_window(pid: i32, number: Option<u32>) {
+    activate(pid);
+    let _chosen = number.and_then(|number| choose_number(pid, number));
+    raise_chosen(pid);
+}
+
+pub fn is_running(pid: i32) -> bool {
+    // Signal 0 only asks.
+    unsafe { kill(pid, 0) == 0 }
 }
 
 /// Title and whether it is minimized, for every window of the application.

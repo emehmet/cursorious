@@ -24,26 +24,33 @@ tool calls themselves, without the time your agent needs to think.
 | Press 7 Calculator keys and read the result | 1 | about 0.2 s |
 | Draw a clock with 12 numbers in Pinta | 1 | 1.8 s |
 
-## Behind your window or in front
+## Watch it, or do something else
 
-Before its first steps Cursorious asks you once how the agent should work. "Work
-in the background" in the menu shows your choice and changes it.
+Work begins in front, so you see what the agent does. While you watch, every
+window it goes to comes to the front as well.
 
-- **In the background** you keep using your Mac, as described below.
-- **In front** the agent uses the real pointer and keyboard, so the screen is
-  reserved for it. A sign at the bottom of the screen says so. Your clicks and
-  keys reach no application, and a click brings a warning. **Press Esc twice or
-  click Stop** to end it at once. This also withdraws all approvals.
+Go to another window at any time, also in the middle of a call. The agent then
+goes on behind it and nothing comes forward. This includes another window of the
+same application: if the agent works in one document and you write in a second
+one, it stays with its own.
 
-The screen stays reserved between two calls, while the agent thinks, and becomes
-yours again eight seconds after the last one. Your pointer still moves, so you
-can reach the button. The window for forcing an application to quit still opens
-with Command, Option and Escape. Cursorious holds your input back itself, so if
-it quits, macOS gives the input back.
+While you are elsewhere, a small button shows that the agent is still working:
+
+- **Click it** to go to the window the agent is using at that moment.
+- **Drag it** to wherever it does not bother you. It remembers the place.
+- **The red part stops** the agent, like pressing Esc twice.
+- If a step needs the front, the button turns orange and waits up to 30 seconds
+  for you. Without you, the step is not done and the agent is told so.
+
+Calls within two minutes of each other count as one piece of work. The button
+stays as long, and the next work begins in front again. An MCP server is not told
+when an agent has finished, so this is a guess.
+
+Nothing is locked. What you click or type while you watch reaches the window too.
 
 ## Works behind your window
 
-If the application is not in front, Cursorious leaves it there. Fields are
+If you are in another window, Cursorious leaves the application where it is. Fields are
 filled, items chosen and buttons pressed in the background: your pointer does
 not move, your keyboard focus stays where it is and your clipboard is not
 touched. An application may still raise itself. Then your window is put back on
@@ -65,7 +72,10 @@ Some things have limits there, and the agent is told so:
 - **Free strokes in web pages**, also in Electron applications, have no effect in
   the background. Forms, lists and drag and drop work there.
 - **Hovering** needs the real pointer and the window in front. The agent can ask
-  for that with `"front": true`.
+  you to come with `"front": true`.
+- **Two windows of one application** share its keyboard. If you are in one of
+  them, the agent can press controls and fill fields by name in the other, but it
+  does not type, click a point, scroll or use the menu bar there.
 - **LibreOffice** ignores the pointer in the background. Cells, sheets and menus
   still work there by name, because Cursorious uses the keyboard for them.
 - Some applications, Pinta among them, ignore background input and need the front
@@ -335,7 +345,7 @@ cargo clippy --all-targets -- -D warnings
 | `src/ax.rs` | Reads windows and presses controls through Accessibility |
 | `src/background.rs` | Input for a window behind the user's own |
 | `src/show.rs` | The frame and the pointer of the agent |
-| `src/lock.rs` | The question how to work, and the reserved screen with its sign |
+| `src/watch.rs` | Whether the user is watching, and the button for when they are not |
 | `src/cover.rs` | Keeps an application in the background when it opens a dialog |
 | `src/focus_guard.rs` | Gives the keyboard back during a background drag |
 | `src/hands.rs` | Runs the steps of a call |
