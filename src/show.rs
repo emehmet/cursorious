@@ -124,14 +124,19 @@ pub fn stop() {
     }
 }
 
-fn draw(work: impl FnOnce(&Drawing) + Send + 'static) {
+pub fn on_main(work: impl FnOnce(MainThreadMarker) + Send + 'static) {
     DispatchQueue::main().exec_async(move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            work(mtm);
+        }
+    });
+}
+
+fn draw(work: impl FnOnce(&Drawing) + Send + 'static) {
+    on_main(move |mtm| {
         thread_local! {
             static DRAWING: OnceCell<Drawing> = const { OnceCell::new() };
         }
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
         DRAWING.with(|d| work(d.get_or_init(|| Drawing::new(mtm))));
     });
 }
@@ -194,7 +199,7 @@ fn follow(news: &Receiver<News>) {
 define_class!(
     #[unsafe(super(NSPanel))]
     #[thread_kind = MainThreadOnly]
-    struct Panel;
+    pub struct Panel;
 
     impl Panel {
         /// macOS would push a panel that reaches beyond the screen back inside,
@@ -234,12 +239,12 @@ struct Drawing {
     placed: Cell<bool>,
 }
 
-fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
+pub fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
 }
 
 /// Changes layers at once or within `seconds`.
-fn change(seconds: f64, work: impl FnOnce()) {
+pub fn change(seconds: f64, work: impl FnOnce()) {
     CATransaction::begin();
     CATransaction::setDisableActions(seconds <= 0.0);
     CATransaction::setAnimationDuration(seconds);
@@ -247,8 +252,41 @@ fn change(seconds: f64, work: impl FnOnce()) {
     CATransaction::commit();
 }
 
+/// A panel that nobody can click, and the layer to draw on.
+pub fn clear_panel(mtm: MainThreadMarker, size: NSSize) -> (Retained<Panel>, Retained<CALayer>) {
+    let area = NSRect::new(NSPoint::new(0.0, 0.0), size);
+    let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+    let panel: Retained<Panel> = unsafe {
+        msg_send![
+            Panel::alloc(mtm),
+            initWithContentRect: area,
+            styleMask: style,
+            backing: NSBackingStoreType::Buffered,
+            defer: false,
+        ]
+    };
+    // Otherwise closing it would free it a second time.
+    unsafe { panel.setReleasedWhenClosed(false) };
+    panel.setOpaque(false);
+    panel.setHasShadow(false);
+    panel.setHidesOnDeactivate(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setIgnoresMouseEvents(true);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::IgnoresCycle
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    let root = CALayer::layer();
+    let view: Retained<Canvas> = unsafe { msg_send![Canvas::alloc(mtm), initWithFrame: area] };
+    view.setLayer(Some(&root));
+    view.setWantsLayer(true);
+    panel.setContentView(Some(&view));
+    (panel, root)
+}
+
 /// The usual shape of a pointer, with its tip at 0, 0.
-fn arrow() -> Retained<CAShapeLayer> {
+pub fn arrow() -> Retained<CAShapeLayer> {
     const CORNERS: [(f64, f64); 4] = [(0.0, 0.0), (19.0, 8.0), (10.6, 11.0), (7.4, 19.5)];
     let path = CGMutablePath::new();
     for (i, (x, y)) in CORNERS.into_iter().enumerate() {
@@ -267,32 +305,11 @@ fn arrow() -> Retained<CAShapeLayer> {
 
 impl Drawing {
     fn new(mtm: MainThreadMarker) -> Self {
-        let empty = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(10.0, 10.0));
-        let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
-        let panel: Retained<Panel> = unsafe {
-            msg_send![
-                Panel::alloc(mtm),
-                initWithContentRect: empty,
-                styleMask: style,
-                backing: NSBackingStoreType::Buffered,
-                defer: false,
-            ]
-        };
-        panel.setOpaque(false);
-        panel.setHasShadow(false);
-        panel.setHidesOnDeactivate(false);
-        panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        panel.setIgnoresMouseEvents(true);
-        panel.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::IgnoresCycle
-                | NSWindowCollectionBehavior::FullScreenAuxiliary,
-        );
+        let (panel, root) = clear_panel(mtm, NSSize::new(10.0, 10.0));
         let color = CGColor::new_srgb(1.0, 0.36, 0.08, 1.0);
         let white = CGColor::new_srgb(1.0, 1.0, 1.0, 1.0);
         let black = CGColor::new_srgb(0.0, 0.0, 0.0, 1.0);
 
-        let root = CALayer::layer();
         let frame = CALayer::layer();
         frame.setBorderColor(Some(&color));
         frame.setBorderWidth(3.0);
@@ -342,10 +359,6 @@ impl Drawing {
         pointer.addSublayer(&tag);
         root.addSublayer(&pointer);
 
-        let view: Retained<Canvas> = unsafe { msg_send![Canvas::alloc(mtm), initWithFrame: empty] };
-        view.setLayer(Some(&root));
-        view.setWantsLayer(true);
-        panel.setContentView(Some(&view));
         PANEL.store(panel.windowNumber() as i64, SeqCst);
         Self {
             panel,

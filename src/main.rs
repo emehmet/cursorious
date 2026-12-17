@@ -11,6 +11,7 @@ mod hands;
 mod image;
 mod keys;
 mod launch;
+mod lock;
 mod mouse;
 mod notes;
 mod policy;
@@ -63,6 +64,10 @@ define_class!(
         fn toggle_show(&self, _sender: Option<&AnyObject>) {
             show::toggle();
         }
+        #[unsafe(method(toggleBackground:))]
+        fn toggle_background(&self, _sender: Option<&AnyObject>) {
+            lock::toggle();
+        }
         #[unsafe(method(editNotes:))]
         fn edit_notes(&self, _sender: Option<&AnyObject>) {
             std::thread::spawn(notes::edit);
@@ -78,6 +83,9 @@ define_class!(
             }
             if item.action() == Some(sel!(toggleShow:)) {
                 item.setState(show::enabled() as isize);
+            }
+            if item.action() == Some(sel!(toggleBackground:)) {
+                item.setState(lock::in_background() as isize);
             }
             true
         }
@@ -129,25 +137,28 @@ fn main() {
         ns_string!("Answering an MCP client"),
     );
 
-    let (stop_title, allow_title, image_title, show_title, notes_title, quit_title) = if turkish() {
-        (
-            "Durdur ve izinleri geri al (Esc Esc)",
-            "Hepsine izin ver, sorma",
-            "Pencere görüntüsüne izin ver",
-            "Çalıştığı pencereyi ve imlecini göster",
-            "Uygulama notlarını düzenle…",
-            "Cursorious’tan Çık",
-        )
-    } else {
-        (
-            "Stop and withdraw approvals (Esc Esc)",
-            "Allow everything, don’t ask",
-            "Allow window pictures",
-            "Show its window and pointer",
-            "Edit app notes…",
-            "Quit Cursorious",
-        )
-    };
+    let (stop_title, back_title, allow_title, image_title, show_title, notes_title, quit_title) =
+        if turkish() {
+            (
+                "Durdur ve izinleri geri al (Esc Esc)",
+                "Arkada çalış, ekranı bana bırak",
+                "Hepsine izin ver, sorma",
+                "Pencere görüntüsüne izin ver",
+                "Çalıştığı pencereyi ve imlecini göster",
+                "Uygulama notlarını düzenle…",
+                "Cursorious’tan Çık",
+            )
+        } else {
+            (
+                "Stop and withdraw approvals (Esc Esc)",
+                "Work in the background",
+                "Allow everything, don’t ask",
+                "Allow window pictures",
+                "Show its window and pointer",
+                "Edit app notes…",
+                "Quit Cursorious",
+            )
+        };
     let target = Menu::new(mtm);
     let menu = NSMenu::new(mtm);
     let item = |title: &str, action| unsafe {
@@ -161,6 +172,9 @@ fn main() {
     let stop_item = item(stop_title, sel!(stopNow:));
     unsafe { stop_item.setTarget(Some(&target)) };
     menu.addItem(&stop_item);
+    let back_item = item(back_title, sel!(toggleBackground:));
+    unsafe { back_item.setTarget(Some(&target)) };
+    menu.addItem(&back_item);
     let allow_item = item(allow_title, sel!(toggleAllowAll:));
     unsafe { allow_item.setTarget(Some(&target)) };
     menu.addItem(&allow_item);

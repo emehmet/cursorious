@@ -81,6 +81,13 @@ const WAIT: Duration = Duration::from_secs(45);
 /// Return presses the default button, which refuses. macOS ignores Escape in
 /// this dialog, so it is watched here: one press refuses and closes it.
 pub fn ask(header: &str, message: &str, allow: &str, deny: &str, ticket: u64) -> bool {
+    answer(header, message, allow, deny, ticket) == Some(true)
+}
+
+/// The same for a question with two good answers: `None` when there was none.
+pub fn answer(header: &str, message: &str, allow: &str, deny: &str, ticket: u64) -> Option<bool> {
+    // Nobody could click the answer.
+    crate::lock::release();
     let escapes = stop::escapes();
     // The application may be showing a question of its own at the same time.
     let header = &format!("Cursorious: {header}");
@@ -98,7 +105,7 @@ pub fn ask(header: &str, message: &str, allow: &str, deny: &str, ticket: u64) ->
             *slot = CFStringCreateWithCString(ptr::null(), text.as_ptr(), 0x0800_0100);
         }
         if values.iter().any(|v| v.is_null()) {
-            return false;
+            return None;
         }
         let dictionary = CFDictionaryCreate(
             ptr::null(),
@@ -119,15 +126,19 @@ pub fn ask(header: &str, message: &str, allow: &str, deny: &str, ticket: u64) ->
             CFRelease(dictionary);
         }
         if dialog.is_null() || error != 0 {
-            return false;
+            return None;
         }
         let until = Instant::now() + WAIT;
-        let mut allowed = false;
+        let mut answer = None;
         loop {
             stop::keep_awake();
             let mut flags = 0;
             if CFUserNotificationReceiveResponse(dialog, 0.1, &mut flags) == 0 {
-                allowed = flags & 3 == ALTERNATE;
+                answer = match flags & 3 {
+                    ALTERNATE => Some(true),
+                    0 => Some(false),
+                    _ => None,
+                };
                 break;
             }
             if stop::escapes() != escapes || stop::count() != ticket || Instant::now() > until {
@@ -136,10 +147,10 @@ pub fn ask(header: &str, message: &str, allow: &str, deny: &str, ticket: u64) ->
             }
         }
         CFRelease(dialog);
-        if allowed {
+        if answer.is_some() {
             // The key press is reported separately and may arrive a little later.
             std::thread::sleep(Duration::from_millis(150));
         }
-        allowed && stop::count() == ticket && stop::escapes() == escapes
+        answer.filter(|_| stop::count() == ticket && stop::escapes() == escapes)
     }
 }

@@ -17,6 +17,9 @@ static LAST_USE: AtomicU64 = AtomicU64::new(0);
 static LAST_ESCAPE: AtomicU64 = AtomicU64::new(0);
 static OWN_ESCAPE: AtomicU64 = AtomicU64::new(0);
 static ESCAPES: AtomicU64 = AtomicU64::new(0);
+static LAST_STOP: AtomicU64 = AtomicU64::new(0);
+/// An agent that was thinking when the user stopped it learns it this long.
+const NEWS_MS: u64 = 60_000;
 
 fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -31,6 +34,8 @@ pub fn stop() {
     STOPS.fetch_add(1, SeqCst);
     crate::consent::set_allow_all(false);
     crate::show::stop();
+    crate::lock::release();
+    LAST_STOP.store(now(), SeqCst);
     LAST_USE.store(0, SeqCst);
 }
 pub fn keep_awake() {
@@ -66,9 +71,33 @@ pub fn escape_pressed() -> bool {
     is_stop
 }
 
+/// The same while the screen is reserved. There the user's own presses are told
+/// apart from those of the client, so nothing else has to be considered.
+pub fn escape_of_user() -> bool {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    ESCAPES.fetch_add(1, SeqCst);
+    let time = now();
+    let before = LAST.swap(time, SeqCst);
+    let is_stop = is_double(before, time);
+    if is_stop {
+        LAST.store(0, SeqCst);
+        stop();
+    }
+    is_stop
+}
+
+/// Whether the user has stopped everything a short while ago.
+pub fn was_recent() -> bool {
+    let last = LAST_STOP.load(SeqCst);
+    last != 0 && now().saturating_sub(last) <= NEWS_MS
+}
+
+fn is_double(before: u64, time: u64) -> bool {
+    before != 0 && time.saturating_sub(before) <= DOUBLE_MS
+}
+
 fn is_gesture(before: u64, time: u64, last_use: u64, own: u64) -> bool {
-    before != 0
-        && time.saturating_sub(before) <= DOUBLE_MS
+    is_double(before, time)
         && last_use != 0
         && time.saturating_sub(last_use) <= WINDOW_MS
         && (own == 0 || time.saturating_sub(own) > DOUBLE_MS)
@@ -77,6 +106,12 @@ fn is_gesture(before: u64, time: u64, last_use: u64, own: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_quick_double_escape_stops_while_the_screen_is_reserved() {
+        assert!(is_double(1000, 1400));
+        assert!(!is_double(0, 1400), "a single press");
+        assert!(!is_double(1000, 2000), "too slow");
+    }
     #[test]
     fn only_a_quick_double_escape_during_use_stops() {
         assert!(is_gesture(1000, 1400, 1200, 0));

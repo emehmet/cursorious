@@ -45,15 +45,21 @@ fn post(kind: u32, at: (f64, f64), clicks: i64) -> Result<(), String> {
     Ok(())
 }
 
+/// Where an event happened. It has to be a valid event.
+pub unsafe fn place(event: Ref) -> (f64, f64) {
+    let at = CGEventGetLocation(event);
+    (at.x, at.y)
+}
+
 pub fn location() -> Option<(f64, f64)> {
     unsafe {
         let event = CGEventCreate(ptr::null());
         if event.is_null() {
             return None;
         }
-        let at = CGEventGetLocation(event);
+        let at = place(event);
         CFRelease(event);
-        Some((at.x, at.y))
+        Some(at)
     }
 }
 

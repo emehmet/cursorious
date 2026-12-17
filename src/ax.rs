@@ -318,15 +318,33 @@ pub fn has_focus(pid: i32) -> bool {
         .is_some_and(|front| front == pid)
 }
 
+fn activate(pid: i32) -> bool {
+    let (Some(app), Some(key)) = (application(pid), Cf::text("AXFrontmost")) else {
+        return false;
+    };
+    unsafe { AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue) == OK }
+}
+
+/// Asks for the front and gives the window a moment to come out.
+pub fn come_forward(pid: i32) {
+    if has_focus(pid) || !activate(pid) {
+        return;
+    }
+    let until = Instant::now() + Duration::from_millis(400);
+    while Instant::now() < until && !has_focus(pid) {
+        if window_number(pid).is_some() && !is_covered(pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Activation is asynchronous, so this waits until the application has focus.
 pub fn bring_to_front(pid: i32) -> bool {
     if has_focus(pid) {
         return true;
     }
-    let (Some(app), Some(key)) = (application(pid), Cf::text("AXFrontmost")) else {
-        return false;
-    };
-    if unsafe { AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue) } != OK {
+    if !activate(pid) {
         return false;
     }
     let until = Instant::now() + Duration::from_millis(700);

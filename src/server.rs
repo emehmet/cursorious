@@ -3,7 +3,7 @@
 use crate::{
     ax, consent,
     hands::{self, Step},
-    image, launch, notes, policy, show, stop, turkish,
+    image, launch, lock, notes, policy, show, stop, turkish,
 };
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use serde::Deserialize;
@@ -240,6 +240,9 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     };
     if allowed.0 != ticket {
         *allowed = (ticket, HashSet::new());
+        if stop::was_recent() {
+            return Err("Stopped by the user.".into());
+        }
     }
     // Something may be dropped on another application, which needs a yes too.
     let mut receivers = Vec::new();
@@ -272,6 +275,11 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         }
         allowed.1.insert(app.bundle.clone());
     }
+    let in_front = steps.is_some()
+        && !tokio::task::spawn_blocking(move || lock::ask_for_mode(ticket))
+            .await
+            .unwrap_or(true);
+    let front = front || in_front;
     if let Some(found) = starting {
         app.pid = tokio::task::spawn_blocking(move || launch::open(&found, ticket))
             .await
@@ -310,6 +318,12 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     let always = steps.is_none();
     let client = told.name.get().cloned().unwrap_or_else(|| "AI".into());
     let mut result: Result<Value, String> = tokio::task::spawn_blocking(move || {
+        let _hold = in_front.then(|| lock::Hold::start(&client)).transpose()?;
+        if in_front {
+            // Before the window is read, as Electron applications say that they
+            // have the focus only after that. The steps check it.
+            ax::come_forward(pid);
+        }
         let _chosen = window
             .map(|name| hands::choose_window(pid, &name, front))
             .transpose()?;
@@ -333,6 +347,10 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     .await
     .map_err(|_| "The call failed unexpectedly.".to_string())?;
     stop::keep_awake_unless_stopped(ticket);
+    if stop::count() != ticket {
+        // This answer tells it, the next one need not.
+        *allowed = (stop::count(), HashSet::new());
+    }
     // With every look, and otherwise only when this client does not have it yet.
     let mut told = told.notes.lock().await;
     match notes::read(&app.name, &app.bundle) {

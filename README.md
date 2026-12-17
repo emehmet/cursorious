@@ -24,6 +24,23 @@ tool calls themselves, without the time your agent needs to think.
 | Press 7 Calculator keys and read the result | 1 | about 0.2 s |
 | Draw a clock with 12 numbers in Pinta | 1 | 1.8 s |
 
+## Behind your window or in front
+
+Before its first steps Cursorious asks you once how the agent should work. "Work
+in the background" in the menu shows your choice and changes it.
+
+- **In the background** you keep using your Mac, as described below.
+- **In front** the agent uses the real pointer and keyboard, so the screen is
+  reserved for it. A sign at the bottom of the screen says so. Your clicks and
+  keys reach no application, and a click brings a warning. **Press Esc twice or
+  click Stop** to end it at once. This also withdraws all approvals.
+
+The screen stays reserved between two calls, while the agent thinks, and becomes
+yours again eight seconds after the last one. Your pointer still moves, so you
+can reach the button. The window for forcing an application to quit still opens
+with Command, Option and Escape. Cursorious holds your input back itself, so if
+it quits, macOS gives the input back.
+
 ## Works behind your window
 
 If the application is not in front, Cursorious leaves it there. Fields are
@@ -318,6 +335,7 @@ cargo clippy --all-targets -- -D warnings
 | `src/ax.rs` | Reads windows and presses controls through Accessibility |
 | `src/background.rs` | Input for a window behind the user's own |
 | `src/show.rs` | The frame and the pointer of the agent |
+| `src/lock.rs` | The question how to work, and the reserved screen with its sign |
 | `src/cover.rs` | Keeps an application in the background when it opens a dialog |
 | `src/focus_guard.rs` | Gives the keyboard back during a background drag |
 | `src/hands.rs` | Runs the steps of a call |

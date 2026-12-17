@@ -1681,6 +1681,9 @@ pub fn run(
         office: bundle(pid).starts_with("org.libreoffice"),
         blind: window.seen,
     };
+    if may_front && !steps.is_empty() {
+        hands.front()?;
+    }
     let _guard = hands.behind()?.map(|_| Guard::start(pid));
     let before = (window.title.clone(), contents(&window));
     for (i, step) in steps.iter().enumerate() {
