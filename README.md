@@ -35,7 +35,7 @@ goes on behind it and nothing comes forward. This includes another window of the
 same application: if the agent works in one document and you write in a second
 one, it stays with its own.
 
-The button stays on the screen meanwhile:
+The button stays on the screen until the work is done:
 
 - **Click it** to go to the window the agent is using at that moment.
 - **Drag it** to wherever it does not bother you. It remembers the place.
@@ -43,9 +43,10 @@ The button stays on the screen meanwhile:
 - If a step needs the front, the button turns orange and waits up to 30 seconds
   for you. Without you, the step is not done and the agent is told so.
 
-Calls within two minutes of each other count as one piece of work. The button
-stays as long, and the next work begins in front again. An MCP server is not told
-when an agent has finished, so this is a guess.
+The agent can say which call is its last, and the button goes away at once.
+Otherwise it goes after 12 seconds without a call, and comes back if the agent
+was only thinking. If you have left, calls within the next two minutes still stay
+behind your window. After that, new work begins in front again.
 
 Nothing is locked. What you click or type while you watch reaches the window too.
 

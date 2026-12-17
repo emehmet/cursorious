@@ -21,10 +21,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Calls that follow each other within this time are one piece of work. The
-/// button stays as long, and the next work begins in front again.
+/// Calls that follow each other within this time are one piece of work, so a
+/// user who has left it is not disturbed by the next one.
 const TOGETHER: Duration = Duration::from_secs(120);
-/// The agent thinks between two calls. After this it looks idle.
+/// The agent thinks between two calls. After this the button goes away, and it
+/// comes back with the next call.
 const THINKING: Duration = Duration::from_secs(12);
 const TICK: Duration = Duration::from_millis(200);
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -45,6 +46,8 @@ struct Work {
     watched: bool,
     /// The agent cannot go on before the user comes.
     waits: bool,
+    /// The agent has said that this was its last call.
+    finished: bool,
 }
 static WORK: Mutex<Option<Work>> = Mutex::new(None);
 /// Whether the thread that looks after the button runs.
@@ -92,9 +95,12 @@ pub fn window_in(pid: i32) -> Option<u32> {
 }
 
 /// A call runs until this is dropped.
-pub struct Call(i32);
+pub struct Call {
+    pid: i32,
+    is_last: bool,
+}
 impl Call {
-    pub fn start(pid: i32, app: &str, who: &str, watched: bool) -> Self {
+    pub fn start(pid: i32, app: &str, who: &str, watched: bool, is_last: bool) -> Self {
         let window = ax::window_number(pid);
         *guard(&WORK) = Some(Work {
             pid,
@@ -106,23 +112,25 @@ impl Call {
             last: Instant::now(),
             watched,
             waits: false,
+            finished: false,
         });
         let mut followed = guard(&FOLLOWED);
         if !*followed {
             *followed = true;
             spawn(follow);
         }
-        Self(pid)
+        Self { pid, is_last }
     }
 }
 impl Drop for Call {
     fn drop(&mut self) {
-        let (window, known) = (ax::window_number(self.0), ax::window_numbers(self.0));
+        let (window, known) = (ax::window_number(self.pid), ax::window_numbers(self.pid));
         // Nothing is left of it after a stop.
         if let Some(work) = guard(&WORK).as_mut() {
             work.window = window.or(work.window);
             work.known = known;
             work.busy = false;
+            work.finished = self.is_last;
             work.last = Instant::now();
         }
     }
@@ -177,18 +185,18 @@ pub fn call_user(ticket: u64) -> Result<(), String> {
     result
 }
 
-/// Shows the button as long as there is work.
+/// Shows the button while the agent works.
 fn follow() {
     let mut shown: Option<Face> = None;
     loop {
         let work = current();
-        let face = work.as_ref().map(|work| Face {
+        let shows = |w: &&Work| w.busy || !w.finished && w.last.elapsed() < THINKING;
+        let face = work.as_ref().filter(shows).map(|work| Face {
             title: match turkish() {
                 _ if !work.waits => format!("{} · {}", work.who, work.app),
                 true => format!("{} seni bekliyor, tıkla", work.who),
                 false => format!("{} needs you, click", work.who),
             },
-            active: work.busy || work.last.elapsed() < THINKING,
             waits: work.waits,
         });
         if face != shown {
@@ -214,7 +222,6 @@ fn follow() {
 #[derive(Clone, PartialEq)]
 struct Face {
     title: String,
-    active: bool,
     waits: bool,
 }
 
@@ -428,10 +435,7 @@ fn appear(mtm: MainThreadMarker, face: &Face) {
     pill.setBorderWidth(1.0);
     pill.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.16)));
     pill.setFrame(show::rect(0.0, 0.0, width, HEIGHT));
-    let logo = logo(
-        if face.waits { &white } else { &orange },
-        face.active && !still,
-    );
+    let logo = logo(if face.waits { &white } else { &orange }, !still);
     logo.setPosition(CGPoint::new(14.0 + 17.0, HEIGHT / 2.0));
     text.setFrame(show::rect(
         56.0,
@@ -439,10 +443,6 @@ fn appear(mtm: MainThreadMarker, face: &Face) {
         text_size.width,
         text_size.height,
     ));
-    if !face.active {
-        logo.setOpacity(0.55);
-        text.setOpacity(0.6);
-    }
     pill.addSublayer(&logo);
     pill.addSublayer(&text);
     let stop = CALayer::layer();
