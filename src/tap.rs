@@ -61,7 +61,7 @@ pub fn is_of_user(kind: u32, event: Ref, info: Ref) -> bool {
     }
 }
 /// The pointer moves, with or without a button.
-fn is_move(kind: u32) -> bool {
+pub fn is_move(kind: u32) -> bool {
     kind == MOVED || BUTTON_EVENTS.iter().any(|[.., drag]| *drag == kind)
 }
 pub fn is_press(kind: u32) -> bool {

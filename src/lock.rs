@@ -116,7 +116,11 @@ fn free() {
 }
 
 extern "C" fn on_event(_proxy: Ref, kind: u32, event: Ref, info: Ref) -> Ref {
-    if !tap::is_of_user(kind, event, info) {
+    let of_user = tap::is_of_user(kind, event, info);
+    if tap::is_move(kind) {
+        mouse::seen(unsafe { mouse::place(event) }, of_user);
+    }
+    if !of_user {
         return event;
     }
     // The pointer still moves, so that the user can reach the stop button, and
@@ -139,7 +143,7 @@ extern "C" fn on_event(_proxy: Ref, kind: u32, event: Ref, info: Ref) -> Ref {
             return nothing;
         }
     } else if tap::is_press(kind) {
-        let (x, y) = unsafe { mouse::place(event) };
+        let (x, y) = mouse::of_user(unsafe { mouse::place(event) });
         let on_stop = guard(&BUTTONS)
             .iter()
             .any(|[l, t, r, b]| x >= *l && x < *r && y >= *t && y < *b);

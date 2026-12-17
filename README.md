@@ -43,8 +43,9 @@ In applications of Apple, Chromium browsers, Electron applications and Pinta, cl
 and scrolling go right to the window. Everywhere else they need the real pointer,
 because some applications, LibreOffice among them, would take such a click for one
 at the place where your pointer is. Dragging, hovering and opening a menu button at
-a point always need it. A step borrows the pointer then and puts it back, with
-whatever your hand has added meanwhile.
+a point always need it. A step borrows the pointer then and puts it back. You do
+not see that: the real pointer is hidden meanwhile, and a drawing of yours stays
+where it is and follows your hand.
 
 Up to version 0.14 the agent could also work behind your window. That is gone.
 `look` still reads a window without bringing it forward.
@@ -301,6 +302,7 @@ cargo clippy --all-targets -- -D warnings
 | File | Purpose |
 |---|---|
 | `src/ax.rs` | Reads windows and presses controls through Accessibility |
+| `src/cursor.rs` | Hiding the real pointer while a step uses it |
 | `src/direct.rs` | Input for one window, without the real pointer |
 | `src/show.rs` | The frame and the pointer of the agent |
 | `src/lock.rs` | Reserves the screen while the agent works |

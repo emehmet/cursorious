@@ -1612,9 +1612,8 @@ pub fn run(
             result = hands.step(&mut window, step);
         }
         // What hovering has brought up stays only as long as the pointer does.
-        match step {
-            Step::Hover(_) | Step::WaitMs(_) | Step::WaitText(_) => mouse::rest(),
-            _ => mouse::give_back(),
+        if !passive(step) && !matches!(step, Step::Hover(_)) {
+            mouse::give_back();
         }
         if let Err(e) = result {
             let e = format!("Step {} of {} failed: {e}", i + 1, steps.len());

@@ -4,6 +4,7 @@ compile_error!("Cursorious runs on macOS only.");
 
 mod ax;
 mod consent;
+mod cursor;
 mod direct;
 mod hands;
 mod image;
