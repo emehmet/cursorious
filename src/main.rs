@@ -10,6 +10,7 @@ mod focus_guard;
 mod hands;
 mod image;
 mod keys;
+mod launch;
 mod mouse;
 mod policy;
 mod server;

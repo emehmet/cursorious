@@ -426,11 +426,6 @@ impl Target {
         Ok(())
     }
 
-    pub fn key(&self, code: u16, flags: u64) -> Result<(), String> {
-        let _active = self.focus()?;
-        self.stroke(code, flags)
-    }
-
     /// For a caller that holds the focus itself.
     pub fn stroke(&self, code: u16, flags: u64) -> Result<(), String> {
         self.keyboard(code, true, flags, &[])?;
@@ -438,11 +433,6 @@ impl Target {
         self.keyboard(code, false, flags, &[])?;
         pause(40);
         Ok(())
-    }
-
-    pub fn write(&self, text: &str, go_on: impl Fn() -> Result<(), String>) -> Result<(), String> {
-        let _active = self.focus()?;
-        self.characters(text, go_on)
     }
 
     /// For a caller that holds the focus itself.

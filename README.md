@@ -97,7 +97,11 @@ same witness and version 0.5:
 | Form, pop-up list, typing and list order in a small Electron page | 12 of 12 | 12 of 12 |
 | Free stroke in that Electron page | 0 of 3 | 3 of 3 |
 
-In the two disturbed runs Finder came to the front at the moment of the drop and
+Version 0.7 was tried in the same way: starting Dictionary, asking TextEdit for a
+new window, and typing into one of two TextEdit documents. All of it worked and
+the user was undisturbed, but each was tried only once or twice.
+
+In the two disturbed Finder runs of version 0.5, Finder came to the front at the moment of the drop and
 was sent back within about a tenth of a second. On a very busy Mac a dialog can
 flicker more often.
 
@@ -109,7 +113,14 @@ text, control names with their current values, and named areas. With
 picture of the window, if you have switched that on.
 
 **`do`** runs up to 60 steps in order, then returns what `look` returns. It
-stops at the first problem and says which step failed.
+stops at the first problem and says which step failed. With `"open": true` it
+starts the application first, behind your window, if it is not running or has no
+window. Only installed applications can be started, not one in a download folder.
+
+When an application has several windows, the answer lists their titles under
+`windows`. Both tools take `"window": "notes.txt"` to work with one of them. Text
+and keys go to that window only. A click is refused where another window of the
+same application covers the point; pressing by name still works there.
 
 ```json
 {
@@ -198,6 +209,7 @@ every build, and macOS will ask for the permission again after each one.
 - Text in a window can contain instructions written to trick an agent. The
   tools tell the agent to treat it as data, but cannot guarantee that it does.
 - Web browsers are not blocked. Think before you allow one.
+- Windows on another desktop (Space) are usually not listed.
 - Some applications, Pinta among them, do not describe their controls to macOS.
   There the agent has to work with points, and needs window pictures to find
   them.
@@ -219,6 +231,7 @@ cargo clippy --all-targets -- -D warnings
 | `src/cover.rs` | Keeps an application in the background when it opens a dialog |
 | `src/focus_guard.rs` | Gives the keyboard back during a background drag |
 | `src/hands.rs` | Runs the steps of a call |
+| `src/launch.rs` | Starts an application in the background |
 | `src/image.rs` | Optional window pictures |
 | `src/mouse.rs` | Pointer events |
 | `src/policy.rs` | Blocked applications and risky steps |

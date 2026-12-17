@@ -51,12 +51,13 @@ pub fn take(pid: i32, ticket: u64) -> Result<Picture, String> {
     if !CGPreflightScreenCaptureAccess() {
         return Err("Cursorious has no Screen Recording permission. The user can allow it in System Settings > Privacy & Security, then restart Cursorious.".into());
     }
-    let rect = ax::window_rect(pid).ok_or("The application has no open window.")?;
+    let rect = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
+    let others = ax::others(pid);
     let scale = (MAX_SIDE / rect.w.max(rect.h)).min(1.0);
     let (send, receive) = channel();
     let found = RcBlock::new(move |content: *mut SCShareableContent, _: *mut NSError| {
         let started = match unsafe { Retained::retain(content) } {
-            Some(content) => capture(&content, pid, rect, scale, send.clone()),
+            Some(content) => capture(&content, pid, &others, rect, scale, send.clone()),
             None => Err("macOS did not allow the picture.".to_string()),
         };
         if let Err(e) = started {
@@ -76,6 +77,7 @@ pub fn take(pid: i32, ticket: u64) -> Result<Picture, String> {
 fn capture(
     content: &SCShareableContent,
     pid: i32,
+    others: &[u32],
     rect: ax::Rect,
     scale: f64,
     send: Sender<Result<String, String>>,
@@ -96,11 +98,17 @@ fn capture(
             .iter()
             .find(|a| a.processID() == pid)
             .ok_or("The window is not on the screen.")?;
+        // Another window of the same application may lie over the chosen one.
+        let hidden: Vec<_> = content
+            .windows()
+            .iter()
+            .filter(|w| others.contains(&w.windowID()))
+            .collect();
         let filter = SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
             SCContentFilter::alloc(),
             &display,
             &NSArray::from_retained_slice(&[app]),
-            &NSArray::new(),
+            &NSArray::from_retained_slice(&hidden),
         );
         let origin = display.frame().origin;
         let config = SCStreamConfiguration::new();

@@ -3,7 +3,7 @@
 use crate::{
     ax, consent,
     hands::{self, Step},
-    image, policy, stop, turkish,
+    image, launch, policy, stop, turkish,
 };
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use serde::Deserialize;
@@ -31,6 +31,7 @@ struct State(Mutex<(u64, HashSet<String>)>);
 #[serde(deny_unknown_fields)]
 struct LookArgs {
     app: String,
+    window: Option<String>,
     #[serde(default)]
     positions: bool,
     #[serde(default)]
@@ -41,6 +42,10 @@ struct LookArgs {
 #[serde(deny_unknown_fields)]
 struct DoArgs {
     app: String,
+    window: Option<String>,
+    #[serde(default)]
+    open: bool,
+    #[serde(default)]
     steps: Vec<Step>,
     #[serde(default)]
     positions: bool,
@@ -51,15 +56,17 @@ struct DoArgs {
 }
 
 fn tools() -> Value {
-    let app = json!({"type":"string","description":"Name of a running application, for example Calculator"});
+    let app =
+        json!({"type":"string","description":"Name of the application, for example Calculator"});
+    let window = json!({"type":"string","description":"Title of the window to work with, as listed under windows when there are several, in the order they were opened. Add #2 for the second with the same title. Without it, the front window of the application. Send it with every call."});
     let positions = json!({"type":"boolean","description":"Also return the center of every text and control as [label, x, y], and of every area as [name, x, y, width, height]"});
     let image = json!({"type":"boolean","description":"Also return a picture of the window. Only for applications that list no useful controls, or for something drawn such as an icon or a tooltip. The user has to switch this on. Picture pixels divided by image_scale are window points."});
     json!({"tools":[
-        {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, and named areas. Fast, takes no screenshot and does not bring the window forward.",
-         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"positions":positions,"image":image}},
+        {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, and named areas. Fast, takes no screenshot and does not bring the window forward. The application has to be running.",
+         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"positions":positions,"image":image}},
          "annotations":{"readOnlyHint":true}},
         {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also in the background and while they move. A displayed text works too; in a list this selects its row. Add #2 to a name for the second control with that name.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button, and checks the result. Prefer it to click and type.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work in place of points: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. Behind another window, a web page may ignore a stroke; look at the result. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} {\"key\":\"cmd+z\"} {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The application stays where it is: if it is behind other windows, the steps reach it there and the user can keep working in front.",
-         "inputSchema":{"type":"object","additionalProperties":false,"required":["app","steps"],"properties":{"app":app,"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the application to the front and use the real pointer and keyboard. This interrupts the user, so only for hover, or when background input had no effect."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
+         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. It opens behind the user's window. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the application to the front and use the real pointer and keyboard. This interrupts the user, so only for hover, or when background input had no effect."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
     ]})
 }
 
@@ -69,7 +76,8 @@ struct App {
     bundle: String,
 }
 
-fn find_app(query: &str) -> Result<App, String> {
+/// `None` when no such application is running.
+fn find_app(query: &str) -> Result<Option<App>, String> {
     let wanted = query.trim().to_lowercase();
     let mut found: Vec<App> = NSWorkspace::sharedWorkspace()
         .runningApplications()
@@ -88,18 +96,34 @@ fn find_app(query: &str) -> Result<App, String> {
         .filter(|a| a.name.to_lowercase() == wanted || a.bundle.to_lowercase() == wanted)
         .collect();
     match found.len() {
-        0 => Err(format!("No running application is named \"{query}\".")),
+        0 => Ok(None),
         1 => {
             let app = found.remove(0);
             if policy::is_blocked(&app.bundle) {
                 return Err(format!("{} is not available to these tools.", app.name));
             }
-            Ok(app)
+            Ok(Some(app))
         }
         _ => Err(format!(
             "Several running applications are named \"{query}\". Use the bundle identifier."
         )),
     }
+}
+
+fn find_running(query: &str) -> Result<App, String> {
+    find_app(query)?.ok_or_else(|| {
+        format!(
+            "No running application is named \"{query}\". To start it, use do with \"open\": true."
+        )
+    })
+}
+
+fn find_installed(query: &str) -> Result<launch::Installed, String> {
+    let app = launch::find(query)?;
+    if policy::is_blocked(&app.bundle) {
+        return Err(format!("{} is not available to these tools.", app.name));
+    }
+    Ok(app)
 }
 
 async fn ask(header: String, message: String, ticket: u64) -> bool {
@@ -115,15 +139,24 @@ async fn ask(header: String, message: String, ticket: u64) -> bool {
 
 async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
     let invalid = |e: serde_json::Error| format!("Invalid arguments: {e}");
-    let (app, steps, positions, with_image, front) = match name {
+    let (app, window, open, steps, positions, with_image, front) = match name {
         "look" => {
             let a: LookArgs = serde_json::from_value(args).map_err(invalid)?;
-            (a.app, None, a.positions, a.image, false)
+            (a.app, a.window, false, None, a.positions, a.image, false)
         }
         "do" => {
             let a: DoArgs = serde_json::from_value(args).map_err(invalid)?;
-            hands::validate(&a.steps)?;
-            (a.app, Some(a.steps), a.positions, a.image, a.front)
+            hands::validate(&a.steps, a.open)?;
+            let steps = Some(a.steps);
+            (
+                a.app,
+                a.window,
+                a.open,
+                steps,
+                a.positions,
+                a.image,
+                a.front,
+            )
         }
         _ => return Err("Unknown tool.".into()),
     };
@@ -134,14 +167,36 @@ async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
         .map_err(|_| "Another call is still running.")?;
     let ticket = stop::count();
     stop::keep_awake();
-    let app = find_app(&app)?;
+    let mut starting = None;
+    let mut app = if open {
+        let running = find_app(&app)?;
+        let query = running.as_ref().map_or(app.clone(), |a| a.bundle.clone());
+        let has_window = running
+            .as_ref()
+            .is_some_and(|a| ax::window_number(a.pid).is_some());
+        match running {
+            Some(running) if has_window => running,
+            _ => {
+                let found = find_installed(&query)?;
+                let app = App {
+                    pid: 0,
+                    name: found.name.clone(),
+                    bundle: found.bundle.clone(),
+                };
+                starting = Some(found);
+                app
+            }
+        }
+    } else {
+        find_running(&app)?
+    };
     if allowed.0 != ticket {
         *allowed = (ticket, HashSet::new());
     }
     // Something may be dropped on another application, which needs a yes too.
     let mut receivers = Vec::new();
     for name in steps.iter().flat_map(|s| hands::receivers(s)) {
-        receivers.push((name.clone(), find_app(&name)?));
+        receivers.push((name.clone(), find_running(&name)?));
     }
     let allow_all = consent::allow_all();
     for app in std::iter::once(&app).chain(receivers.iter().map(|(_, app)| app)) {
@@ -159,10 +214,20 @@ async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
                 "It can read the window's text, press its controls and type. This lasts until Cursorious quits or you press Esc twice.".to_string(),
             )
         };
+        let message = match (app.pid, turkish()) {
+            (0, true) => format!("Uygulama şimdi açılacak. {message}"),
+            (0, false) => format!("It will be opened now. {message}"),
+            _ => message,
+        };
         if !ask(header, message, ticket).await {
             return Err(format!("The user did not allow {}.", app.name));
         }
         allowed.1.insert(app.bundle.clone());
+    }
+    if let Some(found) = starting {
+        app.pid = tokio::task::spawn_blocking(move || launch::open(&found, ticket))
+            .await
+            .map_err(|_| "The application could not be started.".to_string())??;
     }
     let receivers = receivers.into_iter().map(|(n, a)| (n, a.pid)).collect();
     if let Some(steps) = &steps {
@@ -171,6 +236,8 @@ async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
             tokio::task::spawn_blocking(move || ax::focus_in(pid) == ax::Focus::Text)
                 .await
                 .unwrap_or(true)
+                // That window may have its focus elsewhere.
+                || window.is_some()
         };
         let risky = policy::risky_steps(steps, text_focused);
         if !allow_all && !risky.is_empty() {
@@ -193,6 +260,9 @@ async fn call(state: &State, name: &str, args: Value) -> Result<Value, String> {
     }
     let pid = app.pid;
     let result = tokio::task::spawn_blocking(move || {
+        let _chosen = window
+            .map(|name| hands::choose_window(pid, &name, front))
+            .transpose()?;
         let mut result = match steps {
             None => hands::look(pid, positions, Instant::now()),
             Some(steps) => hands::run(pid, &steps, positions, front, receivers, ticket),
@@ -395,6 +465,9 @@ mod tests {
             ("look", json!({})),
             ("look", json!({"app":"No Such Application 4711"})),
             ("do", json!({"app":"Calculator","steps":[]})),
+            ("do", json!({"app":"No Such Application 4711","open":true})),
+            ("do", json!({"app":"Terminal","open":true})),
+            ("look", json!({"app":"Calculator","open":true})),
             (
                 "do",
                 json!({"app":"Calculator","steps":[{"press":"1"}],"approved":true}),

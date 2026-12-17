@@ -1,7 +1,7 @@
 //! The steps of one call: press, draw, type and wait in one application.
 use crate::{
     ax::{self, Control, Focus, Press, Rect, Window},
-    background::{Guard, Target},
+    background::{Active, Guard, Target},
     consent,
     cover::Cover,
     keys, mouse, policy, stop,
@@ -83,7 +83,11 @@ pub enum Step {
     WaitMs(u64),
 }
 
-pub fn validate(steps: &[Step]) -> Result<(), String> {
+/// `opening`: the application may be started without any further step.
+pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
+    if steps.is_empty() && opening {
+        return Ok(());
+    }
     if steps.is_empty() || steps.len() > MAX_STEPS {
         return Err(format!("Send 1 to {MAX_STEPS} steps."));
     }
@@ -163,7 +167,60 @@ pub fn receivers(steps: &[Step]) -> Vec<String> {
 }
 
 pub fn look(pid: i32, positions: bool, started: Instant) -> Result<Value, String> {
-    Ok(describe(&read(pid)?, positions, started))
+    Ok(report(pid, &read(pid)?, positions, started))
+}
+
+const UNTITLED: &str = "(no title)";
+
+/// The titles as clients see and send them.
+fn titles(windows: &[(String, bool)]) -> Vec<String> {
+    windows
+        .iter()
+        .map(|(title, _)| match title.trim() {
+            "" => UNTITLED.to_string(),
+            title => shorten(title),
+        })
+        .collect()
+}
+
+/// Makes one window the one that this call works with. `restore`: a minimized
+/// window may be brought back, which the user will see.
+pub fn choose_window(pid: i32, name: &str, restore: bool) -> Result<ax::Chosen, String> {
+    let windows = ax::windows(pid);
+    let titles = titles(&windows);
+    let names: Vec<&str> = titles.iter().map(String::as_str).collect();
+    let index = pick_index(&names, name).map_err(|e| {
+        if is_missing(&e) {
+            format!(
+                "No window is named \"{name}\". Open windows: {}.",
+                json!(titles)
+            )
+        } else {
+            e.replace("controls", "windows")
+        }
+    })?;
+    if windows[index].1 && !restore {
+        return Err(format!(
+            "The window \"{name}\" is minimized. Use do with \"front\": true if that does not disturb the user."
+        ));
+    }
+    ax::choose(pid, index).ok_or_else(|| format!("The window \"{name}\" has just closed."))
+}
+
+/// The window as clients see it, and which others there are.
+fn report(pid: i32, window: &Window, positions: bool, started: Instant) -> Value {
+    let mut result = describe(window, positions, started);
+    let windows = ax::windows(pid);
+    if windows.len() > 1 {
+        let list = titles(&windows).into_iter().zip(&windows);
+        result["windows"] = list
+            .map(|(title, (_, minimized))| match minimized {
+                true => format!("{title} (minimized)"),
+                false => title,
+            })
+            .collect();
+    }
+    result
 }
 
 fn describe(window: &Window, positions: bool, started: Instant) -> Value {
@@ -497,6 +554,9 @@ impl Hands {
             if !ax::bring_to_front(self.pid) {
                 return Err("The application could not be brought to the front.".into());
             }
+            if !ax::raise_chosen(self.pid) {
+                return Err("The chosen window could not be brought to the front.".into());
+            }
             self.enigo = Some(Enigo::new(&Settings::default()).map_err(|e| e.to_string())?);
         }
         if !ax::has_focus(self.pid) {
@@ -505,13 +565,30 @@ impl Hands {
         self.enigo.as_mut().ok_or_else(|| "No input device.".into())
     }
 
+    /// Input at a point reaches whatever window of the application is on top.
+    fn clear(&self, at: (f64, f64)) -> Result<(), String> {
+        if ax::is_clear(self.pid, at.0, at.1) {
+            return Ok(());
+        }
+        Err("Another window of the same application covers that point of the chosen window. No input was sent. Press controls by name, or send \"front\": true if that does not disturb the user.".into())
+    }
+
+    /// Gives the window the keyboard inside its application.
+    fn keyboard(&self, target: &Target) -> Result<Active, String> {
+        let active = target.focus()?;
+        if self.wait_for(|| ax::has_keys(self.pid))? {
+            return Ok(active);
+        }
+        Err("The chosen window did not take the keyboard. Nothing was typed. Use fill, or send \"front\": true if that does not disturb the user.".into())
+    }
+
     /// The window, when the input has to reach it behind the user's own.
     fn behind(&self) -> Result<Option<Target>, String> {
         self.check()?;
         if self.may_front || ax::has_focus(self.pid) {
             return Ok(None);
         }
-        let window = ax::window_number(self.pid).ok_or("The application has no open window.")?;
+        let window = ax::window_number(self.pid).ok_or_else(|| ax::no_window(self.pid))?;
         let rect = ax::window_rect(self.pid).ok_or("The window has no position.")?;
         Ok(Some(Target {
             pid: self.pid,
@@ -556,6 +633,7 @@ impl Hands {
 
     fn click(&mut self, at: (f64, f64), count: i64, checked: bool) -> Result<(), String> {
         if let Some(target) = self.behind()? {
+            self.clear(at)?;
             let _cover = Cover::over(self.pid);
             let found = ax::inside(self.pid, at.0, at.1);
             if let Some(control) = found.filter(|_| !checked) {
@@ -624,6 +702,10 @@ impl Hands {
 
     fn drag(&mut self, path: &[(f64, f64)], receiver: i32) -> Result<(), String> {
         if let Some(target) = self.behind()? {
+            self.clear(path[0])?;
+            if receiver == self.pid {
+                path.iter().try_for_each(|at| self.clear(*at))?;
+            }
             let mut fine = vec![path[0]];
             for pair in path.windows(2) {
                 let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
@@ -833,14 +915,15 @@ impl Hands {
 
     fn write(&mut self, text: &str) -> Result<(), String> {
         let behind = self.behind()?;
-        if behind.is_none() {
-            self.front()?;
-        }
+        let _active = match &behind {
+            Some(target) => Some(self.keyboard(target)?),
+            None => self.front().map(|_| None)?,
+        };
         if ax::focus_in(self.pid) == Focus::Secret {
             return Err("A password field has focus. The user types passwords.".into());
         }
         if let Some(target) = behind {
-            return target.write(text, || self.check());
+            return target.characters(text, || self.check());
         }
         self.front()?.text(text).map_err(|e| e.to_string())?;
         sleep(ms(25));
@@ -855,7 +938,8 @@ impl Hands {
         if let Some(target) = self.behind()? {
             let (code, flags) = keys::to_code(&keys)?;
             let _cover = Cover::over(self.pid);
-            return target.key(code, flags);
+            let _active = self.keyboard(&target)?;
+            return target.stroke(code, flags);
         }
         let keys = keys
             .into_iter()
@@ -979,10 +1063,12 @@ pub fn run(
     for (i, step) in steps.iter().enumerate() {
         // The step before may have replaced controls that keep their names.
         let passive = |s: &Step| matches!(s, Step::WaitMs(_) | Step::WaitText(_));
-        if i > 0 && !passive(step) && quick {
-            window = ax::read_window(pid, READ_LIMIT)?;
-        }
-        let result = match step {
+        let fresh = if i > 0 && !passive(step) && quick {
+            ax::read_window(pid, READ_LIMIT).map(|w| window = w)
+        } else {
+            Ok(())
+        };
+        let result = fresh.and_then(|()| match step {
             Step::Press(Names::One(n)) => hands.press(&mut window, std::slice::from_ref(n)),
             Step::Press(Names::Many(names)) => hands.press(&mut window, names),
             Step::Fill(fields) => fields
@@ -1013,6 +1099,7 @@ pub fn run(
             Step::Key(combo) => hands.key(combo),
             Step::Scroll([x, y, lines]) => hands.point([*x, *y]).and_then(|at| {
                 if let Some(target) = hands.behind()? {
+                    hands.clear(at)?;
                     return target.scroll(at, lines.round() as i32);
                 }
                 hands.front()?;
@@ -1025,18 +1112,29 @@ pub fn run(
             }),
             Step::WaitText(text) => hands.wait_text(&mut window, text),
             Step::WaitMs(n) => hands.pause(ms(*n)),
-        };
+        });
         if let Err(e) = result {
             let e = format!("Step {} of {} failed: {e}", i + 1, steps.len());
             if stop::count() != ticket {
                 return Err(e);
             }
             // Often a dialog is in the way. Seeing it saves the client a call.
-            let now = settled(pid).map(|w| describe(&w, positions, started));
+            ax::forget_closed(pid);
+            let now = settled(pid).map(|w| report(pid, &w, positions, started));
             return Err(now.map_or(e.clone(), |now| format!("{e}\nThe window now: {now}")));
         }
     }
-    Ok(describe(&settled(pid)?, positions, started))
+    ax::forget_closed(pid);
+    match settled(pid) {
+        Ok(window) => Ok(report(pid, &window, positions, started)),
+        // The steps may have closed it. That is no failure.
+        Err(_) if ax::is_trusted() && ax::window_number(pid).is_none() => Ok(json!({
+            "note": "All steps ran. The application has no open window now.",
+            "windows": [],
+            "ms": started.elapsed().as_millis() as u64,
+        })),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -1044,7 +1142,7 @@ mod tests {
     use super::*;
     fn steps(v: Value) -> Result<Vec<Step>, String> {
         let s: Vec<Step> = serde_json::from_value(v).map_err(|e| e.to_string())?;
-        validate(&s).map(|_| s)
+        validate(&s, false).map(|_| s)
     }
 
     #[test]
@@ -1093,6 +1191,16 @@ mod tests {
         ] {
             assert_eq!(shorten(plain), plain);
         }
+    }
+
+    #[test]
+    fn windows_are_listed_as_they_can_be_sent_back() {
+        let list = ["notes.txt", " ", "notes.txt"].map(|t| (t.to_string(), false));
+        let titles = titles(&list);
+        assert_eq!(titles, ["notes.txt", UNTITLED, "notes.txt"]);
+        let names: Vec<&str> = titles.iter().map(String::as_str).collect();
+        assert_eq!(pick_index(&names, "notes.txt#2"), Ok(2));
+        assert_eq!(pick_index(&names, UNTITLED), Ok(1));
     }
 
     #[test]

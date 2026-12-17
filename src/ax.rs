@@ -1,6 +1,7 @@
 //! macOS Accessibility: reading a window and pressing its controls without
 //! moving the pointer. Derived from OpenDive.
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     ffi::{c_char, c_void, CStr, CString},
     ptr,
@@ -39,6 +40,7 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFBooleanTrue: Ref;
+    static kCFBooleanFalse: Ref;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFDictionaryCreate(
@@ -72,6 +74,10 @@ struct Cf(Ref);
 impl Cf {
     fn owned(value: Ref) -> Option<Self> {
         (!value.is_null()).then_some(Self(value))
+    }
+    /// A second reference to the same thing.
+    fn again(&self) -> Self {
+        Self(unsafe { CFRetain(self.0) })
     }
     fn text(s: &str) -> Option<Self> {
         let s = CString::new(s).ok()?;
@@ -157,7 +163,10 @@ impl Cf {
         (w > 1.0 && h > 1.0).then_some(Rect { x, y, w, h })
     }
     fn children(&self) -> Vec<Cf> {
-        let Some(list) = self.get("AXChildren") else {
+        self.elements("AXChildren")
+    }
+    fn elements(&self, attribute: &str) -> Vec<Cf> {
+        let Some(list) = self.get(attribute) else {
             return vec![];
         };
         unsafe {
@@ -172,6 +181,24 @@ impl Cf {
                 })
                 .collect()
         }
+    }
+    /// The window server's number of the window this belongs to.
+    fn window(&self) -> Option<u32> {
+        let mut id = 0;
+        (unsafe { _AXUIElementGetWindow(self.0, &mut id) } == OK && id != 0).then_some(id)
+    }
+    fn set(&self, attribute: &str, on: bool) -> bool {
+        let value = unsafe {
+            if on {
+                kCFBooleanTrue
+            } else {
+                kCFBooleanFalse
+            }
+        };
+        Cf::text(attribute).is_some_and(|key| {
+            let code = unsafe { AXUIElementSetAttributeValue(self.0, key.0, value) };
+            code == OK
+        })
     }
     fn pid(&self) -> Option<i32> {
         let mut pid = 0;
@@ -292,11 +319,15 @@ pub fn focus_in(pid: i32) -> Focus {
 }
 
 /// What one application has at a screen point, even if another window covers it.
+/// `None` when that is another window than the chosen one.
 pub fn inside(pid: i32, x: f64, y: f64) -> Option<Control> {
     let app = application(pid)?;
     let mut out = ptr::null();
     let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut out) };
     let element = (err == OK).then(|| Cf::owned(out)).flatten()?;
+    if with_choice(Some(pid), |_| ()).is_some() && element.window() != window_number(pid) {
+        return None;
+    }
     let role = role_name(&element.string("AXRole")?).unwrap_or("Other");
     Some(Control {
         role,
@@ -375,6 +406,9 @@ impl Control {
         let Some(focus) = application(pid).and_then(|a| a.get("AXFocusedUIElement")) else {
             return false;
         };
+        if !has_keys(pid) {
+            return false;
+        }
         if unsafe { CFEqual(focus.0, self.element.0) } != 0 {
             return true;
         }
@@ -416,9 +450,171 @@ fn role_name(role: &str) -> Option<&'static str> {
     })
 }
 
-fn front_window(app: &Cf) -> Option<Cf> {
+/// The window a client has named. A call runs on one thread from beginning to
+/// end, and its choice ends with it.
+struct Choice {
+    pid: i32,
+    window: Cf,
+    number: u32,
+    /// The windows that were there when it was chosen.
+    known: Vec<u32>,
+}
+thread_local! {
+    static CHOICE: RefCell<Option<Choice>> = const { RefCell::new(None) };
+}
+
+/// The choice lasts until this is dropped.
+pub struct Chosen(());
+impl Drop for Chosen {
+    fn drop(&mut self) {
+        CHOICE.take();
+    }
+}
+
+/// Runs `read` with the choice for that application, if there is one.
+fn with_choice<T>(pid: Option<i32>, read: impl FnOnce(&Choice) -> T) -> Option<T> {
+    CHOICE.with_borrow(|c| c.as_ref().filter(|c| Some(c.pid) == pid).map(read))
+}
+
+/// The windows of an application in the order they were opened. Any other order
+/// would change while working with them.
+fn open_windows(app: &Cf) -> Vec<(u32, Cf)> {
+    let mut list: Vec<_> = app
+        .elements("AXWindows")
+        .into_iter()
+        .filter_map(|w| Some((w.window()?, w)))
+        .collect();
+    list.sort_by_key(|(number, _)| *number);
+    list
+}
+
+/// Title and whether it is minimized, for every window of the application.
+pub fn windows(pid: i32) -> Vec<(String, bool)> {
+    let Some(app) = application(pid) else {
+        return vec![];
+    };
+    open_windows(&app)
+        .iter()
+        .map(|(_, w)| {
+            let title = w.string("AXTitle").unwrap_or_default();
+            (title, w.flag("AXMinimized") == Some(true))
+        })
+        .collect()
+}
+
+/// From now on that window counts as the front window of the application.
+/// `index` is its place in `windows`.
+pub fn choose(pid: i32, index: usize) -> Option<Chosen> {
+    let app = application(pid)?;
+    let mut list = open_windows(&app);
+    let mut known: Vec<u32> = list.iter().map(|(number, _)| *number).collect();
+    known.extend(focused_window(&app).and_then(|w| w.window()));
+    if index >= list.len() {
+        return None;
+    }
+    let (number, window) = list.swap_remove(index);
+    CHOICE.set(Some(Choice {
+        pid,
+        window,
+        number,
+        known,
+    }));
+    Some(Chosen(()))
+}
+
+/// Forgets a chosen window that has been closed.
+pub fn forget_closed(pid: i32) {
+    if with_choice(Some(pid), |c| c.window.rect().is_none()) == Some(true) {
+        CHOICE.take();
+    }
+}
+
+/// Brings the chosen window above the others of its application, which has to
+/// be in front already. True when no window was chosen.
+pub fn raise_chosen(pid: i32) -> bool {
+    let raise = |c: &Choice| {
+        if c.window.flag("AXMinimized") == Some(true) {
+            c.window.set("AXMinimized", false);
+        }
+        if let Some(action) = Cf::text("AXRaise") {
+            unsafe { AXUIElementPerformAction(c.window.0, action.0) };
+        }
+        c.window.set("AXMain", true);
+    };
+    if with_choice(Some(pid), raise).is_none() {
+        return true;
+    }
+    let until = Instant::now() + Duration::from_millis(1000);
+    while !has_keys(pid) {
+        if Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Whether keys sent to the application reach the chosen window. Always true
+/// when none was chosen.
+pub fn has_keys(pid: i32) -> bool {
+    if with_choice(Some(pid), |_| ()).is_none() {
+        return true;
+    }
+    let number = application(pid).and_then(|app| {
+        app.get("AXFocusedUIElement")
+            .and_then(|e| e.window())
+            .or_else(|| focused_window(&app)?.window())
+    });
+    number.is_some() && number == window_number(pid)
+}
+
+/// Whether that point of the chosen window is free of other windows of the same
+/// application. Always true when none was chosen.
+pub fn is_clear(pid: i32, x: f64, y: f64) -> bool {
+    with_choice(Some(pid), |_| ()).is_none() || inside(pid, x, y).is_some()
+}
+
+/// The other windows of the application, if one was chosen.
+pub fn others(pid: i32) -> Vec<u32> {
+    let list = |c: &Choice| c.known.iter().copied().filter(|n| *n != c.number).collect();
+    with_choice(Some(pid), list).unwrap_or_default()
+}
+
+/// Why there is no window to work with.
+pub fn no_window(pid: i32) -> String {
+    match with_choice(Some(pid), |_| ()) {
+        Some(()) => "The chosen window is not open any more.".into(),
+        None => "The application has no open window.".into(),
+    }
+}
+
+fn focused_window(app: &Cf) -> Option<Cf> {
     app.get("AXFocusedWindow")
         .or_else(|| app.get("AXMainWindow"))
+}
+
+/// The chosen window, or the one the application itself considers the front.
+fn front_window(app: &Cf) -> Option<Cf> {
+    let focused = focused_window(app);
+    let chosen = with_choice(app.pid(), |choice| {
+        // A dialog that has opened since then comes first.
+        let is_new = |w: &Cf| w.window().is_some_and(|n| !choice.known.contains(&n));
+        if let Some(new) = focused.as_ref().filter(|w| is_new(w)) {
+            return Some(new.again());
+        }
+        choice.window.rect()?;
+        let sheet = choice.window.children().into_iter();
+        let mut sheet = sheet.filter(|c| c.string("AXRole").as_deref() == Some("AXSheet"));
+        Some(sheet.next().unwrap_or_else(|| choice.window.again()))
+    });
+    match chosen {
+        Some(window) => window,
+        // One that was started in the background may not have a focus yet.
+        None => focused.or_else(|| {
+            let mut list = open_windows(app).into_iter().map(|(_, w)| w);
+            list.find(|w| w.flag("AXMinimized") != Some(true))
+        }),
+    }
 }
 
 /// Owner and level of every window on the screen, front to back.
@@ -578,9 +774,7 @@ pub fn ask_for_page(pid: i32) {
 
 /// The window server's number of the front window.
 pub fn window_number(pid: i32) -> Option<u32> {
-    let window = front_window(&application(pid)?)?;
-    let mut id = 0;
-    (unsafe { _AXUIElementGetWindow(window.0, &mut id) } == OK && id != 0).then_some(id)
+    front_window(&application(pid)?)?.window()
 }
 
 pub fn window_rect(pid: i32) -> Option<Rect> {
@@ -593,7 +787,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         return Err("Cursorious has no Accessibility permission. Turn it on in System Settings > Privacy & Security > Accessibility.".into());
     }
     let app = application(pid).ok_or("That application cannot be read.")?;
-    let window = front_window(&app).ok_or("The application has no open window.")?;
+    let window = front_window(&app).ok_or_else(|| no_window(pid))?;
     let rect = window.rect().ok_or("The window has no position.")?;
     let title = window.string("AXTitle").unwrap_or_default();
     let started = Instant::now();
