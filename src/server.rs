@@ -350,6 +350,11 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     if stop::count() != ticket {
         // This answer tells it, the next one need not.
         *allowed = (stop::count(), HashSet::new());
+        // The steps may have been through already, as while a picture is taken.
+        // The agent has to stop all the same.
+        if result.is_ok() {
+            return Err("Stopped by the user. The steps of this call had already run.".into());
+        }
     }
     // With every look, and otherwise only when this client does not have it yet.
     let mut told = told.notes.lock().await;
