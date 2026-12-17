@@ -1,11 +1,15 @@
 //! An optional picture of one application's window, for applications that do
 //! not describe their controls. Only that application's windows are captured,
-//! never what else is on the screen. Nothing is written to disk.
-use crate::{ax, stop};
+//! never what else is on the screen. Nothing is written to disk. The text in it
+//! is recognized by macOS itself, on this Mac.
+use crate::{ax, stop, turkish};
 use block2::RcBlock;
-use objc2::{rc::Retained, AllocAnyThread};
+use objc2::{rc::Retained, AllocAnyThread, ClassType};
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
-use objc2_core_graphics::{CGImage, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
+use objc2_core_foundation::{CFRetained, Type};
+use objc2_core_graphics::{
+    CGDataProvider, CGImage, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
+};
 use objc2_foundation::{
     ns_string, NSArray, NSDataBase64EncodingOptions, NSDictionary, NSError, NSPoint, NSRect,
     NSSize, NSUserDefaults,
@@ -13,9 +17,15 @@ use objc2_foundation::{
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
 };
+use objc2_vision::{VNImageRequestHandler, VNRecognizeTextRequest, VNRequestTextRecognitionLevel};
 use std::{
-    sync::mpsc::{channel, Sender},
-    time::Duration,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        mpsc::{channel, Sender},
+        Mutex,
+    },
+    thread::sleep,
+    time::{Duration, Instant},
 };
 
 /// Models shrink larger pictures, and then their coordinates no longer fit.
@@ -42,6 +52,64 @@ pub struct Picture {
 }
 
 pub fn take(pid: i32, ticket: u64) -> Result<Picture, String> {
+    let (shot, scale) = shoot(pid, 1.0)?;
+    let data = encode(&shot.0).ok_or("The picture could not be encoded.")?;
+    if stop::count() != ticket {
+        return Err("Stopped by the user.".into());
+    }
+    Ok(Picture { data, scale })
+}
+
+/// The texts in the window and where they are on the screen. With `settled` it
+/// first waits until the window looks the same twice, at most 800 ms.
+pub fn read(pid: i32, settled: bool) -> Result<Vec<(String, ax::Rect)>, String> {
+    /// What was recognized last, and in which picture of which process.
+    static LAST: Mutex<Option<(i32, u64, Found)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let rect = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
+    // Small letters are recognized better in a larger picture.
+    let look = || {
+        let (shot, _) = shoot(pid, 2.0)?;
+        Ok::<_, String>((fingerprint(&shot.0), shot))
+    };
+    let (mut print, mut shot) = look()?;
+    let until = Instant::now() + Duration::from_millis(800);
+    while settled && Instant::now() < until {
+        sleep(Duration::from_millis(40));
+        let before = print;
+        (print, shot) = look()?;
+        if print == before {
+            break;
+        }
+    }
+    let known = last
+        .as_ref()
+        .is_some_and(|(p, seen, _)| *p == pid && *seen == print);
+    if !known {
+        let found = recognize(&shot.0).ok_or("The text could not be recognized.")?;
+        *last = Some((pid, print, found));
+    }
+    let place = |[x, y, w, h]: [f64; 4]| ax::Rect {
+        x: rect.x + x * rect.w,
+        // Vision counts from the bottom.
+        y: rect.y + (1.0 - y - h) * rect.h,
+        w: w * rect.w,
+        h: h * rect.h,
+    };
+    let found = last.iter().flat_map(|(_, _, found)| found);
+    let mut found: Vec<_> = found.map(|(t, r)| (t.clone(), place(*r))).collect();
+    // In the order people read: line by line.
+    found.sort_by_key(|(_, r)| ((r.center().1 / 8.0) as i64, r.x as i64));
+    Ok(found)
+}
+
+/// A finished picture does not change any more, so any thread may read it.
+struct Shot(CFRetained<CGImage>);
+unsafe impl Send for Shot {}
+
+/// Takes a picture. With `zoom` 1 it has a pixel per point, unless the window is
+/// large. Also returns the scale that was used.
+fn shoot(pid: i32, zoom: f64) -> Result<(Shot, f64), String> {
     if !enabled() {
         return Err(
             "Window pictures are switched off. The user can allow them in the Cursorious menu."
@@ -53,11 +121,11 @@ pub fn take(pid: i32, ticket: u64) -> Result<Picture, String> {
     }
     let rect = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
     let others = ax::others(pid);
-    let scale = (MAX_SIDE / rect.w.max(rect.h)).min(1.0);
+    let scale = (MAX_SIDE / rect.w.max(rect.h)).min(1.0) * zoom;
     let (send, receive) = channel();
     let found = RcBlock::new(move |content: *mut SCShareableContent, _: *mut NSError| {
         let started = match unsafe { Retained::retain(content) } {
-            Some(content) => capture(&content, pid, &others, rect, scale, send.clone()),
+            Some(content) => capture(&content, pid, &others, (rect, scale), send.clone()),
             None => Err("macOS did not allow the picture.".to_string()),
         };
         if let Err(e) = started {
@@ -65,22 +133,18 @@ pub fn take(pid: i32, ticket: u64) -> Result<Picture, String> {
         }
     });
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&found) };
-    let data = receive
+    let shot = receive
         .recv_timeout(Duration::from_secs(6))
         .map_err(|_| "The picture took too long.")??;
-    if stop::count() != ticket {
-        return Err("Stopped by the user.".into());
-    }
-    Ok(Picture { data, scale })
+    Ok((shot, scale))
 }
 
 fn capture(
     content: &SCShareableContent,
     pid: i32,
     others: &[u32],
-    rect: ax::Rect,
-    scale: f64,
-    send: Sender<Result<String, String>>,
+    (rect, scale): (ax::Rect, f64),
+    send: Sender<Result<Shot, String>>,
 ) -> Result<(), String> {
     unsafe {
         let (x, y) = rect.center();
@@ -122,7 +186,7 @@ fn capture(
         let taken = RcBlock::new(move |image: *mut CGImage, _: *mut NSError| {
             let data = image
                 .as_ref()
-                .and_then(encode)
+                .map(|i| Shot(i.retain()))
                 .ok_or_else(|| "macOS returned no picture.".to_string());
             let _ = send.send(data);
         });
@@ -142,6 +206,47 @@ fn encode(image: &CGImage) -> Option<String> {
     }?;
     let text = png.base64EncodedStringWithOptions(NSDataBase64EncodingOptions::empty());
     Some(text.to_string())
+}
+
+/// Two pictures with the same number show the same thing.
+fn fingerprint(image: &CGImage) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    if let Some(data) = CGDataProvider::data(CGImage::data_provider(Some(image)).as_deref()) {
+        unsafe { data.as_bytes_unchecked() }.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+type Found = Vec<(String, [f64; 4])>;
+
+fn recognize(image: &CGImage) -> Option<Found> {
+    let request = VNRecognizeTextRequest::new();
+    request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
+    // Names and numbers are to be read as they are written.
+    request.setUsesLanguageCorrection(false);
+    let mut languages = vec![ns_string!("en-US")];
+    if turkish() {
+        languages.push(ns_string!("tr-TR"));
+    }
+    request.setRecognitionLanguages(&NSArray::from_slice(&languages));
+    let handler = unsafe {
+        VNImageRequestHandler::initWithCGImage_options(
+            VNImageRequestHandler::alloc(),
+            image,
+            &NSDictionary::new(),
+        )
+    };
+    let requests = NSArray::from_slice(&[request.as_super().as_super()]);
+    handler.performRequests_error(&requests).ok()?;
+    let mut found = Vec::new();
+    for line in request.results()?.iter() {
+        if let Some(text) = line.topCandidates(1).firstObject() {
+            let r = unsafe { line.boundingBox() };
+            let place = [r.origin.x, r.origin.y, r.size.width, r.size.height];
+            found.push((text.string().to_string(), place));
+        }
+    }
+    Some(found)
 }
 
 #[cfg(test)]

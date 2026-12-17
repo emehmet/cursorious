@@ -49,7 +49,10 @@ Some things have limits there, and the agent is told so:
   the background. Forms, lists and drag and drop work there.
 - **Hovering** needs the real pointer and the window in front. The agent can ask
   for that with `"front": true`.
-- Some toolkits, such as GTK, ignore background input and need the front too.
+- **LibreOffice** ignores the pointer in the background. Cells, sheets and menus
+  still work there by name, because Cursorious uses the keyboard for them.
+- Some applications, Pinta among them, ignore background input and need the front
+  too.
 
 ## How reliable
 
@@ -84,8 +87,8 @@ second, so a short flicker of a window can go unnoticed. The numbers are from
 versions that were tuned on these tasks.
 
 [Published results](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv)
-of other tools come from other machines. The three multi-app tasks have not been
-tested.
+of other tools come from other machines. Version 0.8 added what the three
+multi-app tasks need, but those tasks have not been run yet.
 
 We also tried a few things outside the benchmark, in the background, with the
 same witness and version 0.5:
@@ -110,7 +113,9 @@ flicker more often.
 **`look`** returns the front window of an application: title, size, displayed
 text, control names with their current values, and named areas. With
 `"positions": true` it adds where each one is. With `"image": true` it adds a
-picture of the window, if you have switched that on.
+picture of the window, if you have switched that on. A LibreOffice sheet is
+returned row by row (`"A2=GNC-512 | D2=1248.6"`), and a web page in Chrome or a
+related browser with its address.
 
 **`do`** runs up to 60 steps in order, then returns what `look` returns. It
 stops at the first problem and says which step failed. With `"open": true` it
@@ -133,8 +138,10 @@ same application covers the point; pressing by name still works there.
 |---|---|
 | Press controls or displayed text by name | `{"press": ["Bold", "Save#2"]}` |
 | Fill text fields, choose pop-up items, check the result | `{"fill": {"Full name": "Ada", "Seats": "4"}}` |
+| Fill cells in LibreOffice | `{"fill": {"B2": "paid", "C2": "12.50"}}` |
+| Choose from the menu bar, without opening it | `{"menu": ["File", "Save"]}` |
 | Rest the pointer | `{"hover": "Actions"}` `{"hover": [120, 80]}` |
-| Click, double-click | `{"click": [120, 80]}` `{"double_click": [120, 80]}` |
+| Click, double-click | `{"click": [120, 80]}` `{"double_click": "notes.txt"}` |
 | Reorder a list by name | `{"move": {"item": "Milk", "above": "Bread"}}` |
 | Drag one stroke | `{"drag": [[10, 10], [200, 90]]}` |
 | Drag to another application | `{"drag_to": {"from": [80, 120], "app": "TextEdit", "to": [200, 150]}}` |
@@ -168,6 +175,11 @@ picture when it asks for one. It shows the windows of that one application and
 nothing else on your screen, and it is not saved to disk. Hiding keys and card
 numbers does not work in pictures.
 
+With pictures on, an application that describes nothing at all, such as GnuCash,
+can be read as well: Cursorious recognizes the text in its window with Apple's
+Vision framework, on your Mac. The agent gets every text with its position and can
+press it by name. Small or cut-off text can be misread.
+
 Add it to Claude Code:
 
 ```bash
@@ -184,8 +196,8 @@ every build, and macOS will ask for the permission again after each one.
 
 - **Every application needs your yes** before an agent can read or use it. The
   approval ends when Cursorious quits or you stop it.
-- **Risky steps ask every time:** controls named Delete, Send, Pay and similar
-  words in English and Turkish, Cmd+Q, and Return after typing.
+- **Risky steps ask every time:** controls and menu items named Delete, Send, Pay
+  and similar words in English and Turkish, Quit, Cmd+Q, and Return after typing.
 - **Press Esc twice to stop.** The running call ends and all approvals are
   withdrawn. The menu bar icon can do the same.
 - **You can switch the questions off** with "Allow everything, don't ask" in the
@@ -211,8 +223,8 @@ every build, and macOS will ask for the permission again after each one.
 - Web browsers are not blocked. Think before you allow one.
 - Windows on another desktop (Space) are usually not listed.
 - Some applications, Pinta among them, do not describe their controls to macOS.
-  There the agent has to work with points, and needs window pictures to find
-  them.
+  There the agent needs window pictures.
+- The screen has to be unlocked.
 - Background input uses functions that Apple does not document. A macOS update
   can break them; Cursorious then refuses instead of disturbing you.
 - Only tested on one Mac so far. Windows and Linux are not supported.
@@ -232,7 +244,7 @@ cargo clippy --all-targets -- -D warnings
 | `src/focus_guard.rs` | Gives the keyboard back during a background drag |
 | `src/hands.rs` | Runs the steps of a call |
 | `src/launch.rs` | Starts an application in the background |
-| `src/image.rs` | Optional window pictures |
+| `src/image.rs` | Optional window pictures and the text in them |
 | `src/mouse.rs` | Pointer events |
 | `src/policy.rs` | Blocked applications and risky steps |
 | `src/consent.rs` | The approval dialog |

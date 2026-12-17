@@ -33,7 +33,9 @@ extern "C" {
     fn _AXUIElementGetWindow(element: Ref, id: *mut u32) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> Ref;
+    fn CGSessionCopyCurrentDictionary() -> Ref;
     fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
+    fn CGRectMakeWithDictionaryRepresentation(dictionary: Ref, out: *mut [f64; 4]) -> u8;
     fn AXValueGetValue(value: Ref, kind: u32, out: *mut c_void) -> u8;
 }
 
@@ -60,6 +62,8 @@ extern "C" {
     fn CFArrayGetTypeID() -> usize;
     fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
     fn CFBooleanGetValue(value: Ref) -> u8;
+    fn CFURLGetTypeID() -> usize;
+    fn CFURLGetString(url: Ref) -> Ref;
     fn CFBooleanGetTypeID() -> usize;
     fn CFGetTypeID(value: Ref) -> usize;
     fn CFEqual(a: Ref, b: Ref) -> u8;
@@ -97,8 +101,15 @@ impl Cf {
         unsafe { CFGetTypeID(self.0) == kind }
     }
     fn string(&self, attribute: &str) -> Option<String> {
-        let value = self.get(attribute)?;
+        self.get(attribute)?.to_text()
+    }
+    /// What a text or an address holds.
+    fn to_text(&self) -> Option<String> {
+        let value = self;
         unsafe {
+            if value.is(CFURLGetTypeID()) {
+                return Cf::owned(CFRetain(CFURLGetString(value.0)))?.to_text();
+            }
             if !value.is(CFStringGetTypeID()) {
                 return None;
             }
@@ -173,7 +184,7 @@ impl Cf {
             if !list.is(CFArrayGetTypeID()) {
                 return vec![];
             }
-            (0..CFArrayGetCount(list.0).min(400))
+            (0..CFArrayGetCount(list.0).min(4000))
                 .filter_map(|i| {
                     let child = CFArrayGetValueAtIndex(list.0, i);
                     (!child.is_null() && CFGetTypeID(child) == AXUIElementGetTypeID())
@@ -318,6 +329,25 @@ pub fn focus_in(pid: i32) -> Focus {
     }
 }
 
+/// The address of the cell that has the keyboard, if it is one.
+pub fn focused_cell(pid: i32) -> Option<String> {
+    let element = application(pid)?.get("AXFocusedUIElement")?;
+    let name = element.filled("AXTitle")?;
+    let table = element.get("AXParent")?.string("AXRole")? == "AXTable";
+    (table && cell_address(&name).is_some()).then_some(name)
+}
+
+/// The text of the field that has the keyboard. `None` for anything else, a cell
+/// of a spreadsheet too.
+pub fn focused_text(pid: i32) -> Option<String> {
+    let element = application(pid)?.get("AXFocusedUIElement")?;
+    let role = element.string("AXRole")?;
+    let is_text = matches!(role.as_str(), "AXTextArea" | "AXTextField" | "AXComboBox");
+    (is_text && focused_cell(pid).is_none())
+        .then(|| element.string("AXValue"))
+        .flatten()
+}
+
 /// What one application has at a screen point, even if another window covers it.
 /// `None` when that is another window than the chosen one.
 pub fn inside(pid: i32, x: f64, y: f64) -> Option<Control> {
@@ -334,6 +364,7 @@ pub fn inside(pid: i32, x: f64, y: f64) -> Option<Control> {
         name: element.name(),
         enabled: element.flag("AXEnabled").unwrap_or(true),
         value: None,
+        tool: false,
         element,
     })
 }
@@ -362,6 +393,8 @@ pub struct Control {
     pub name: String,
     pub enabled: bool,
     pub value: Option<String>,
+    /// Part of a toolbar.
+    pub tool: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -430,6 +463,40 @@ pub struct Window {
     pub texts: Vec<(String, Option<Rect>)>,
     /// Named areas. They cannot be pressed, but the pointer can rest on them.
     pub areas: Vec<(String, Option<Rect>)>,
+    /// The cells of a spreadsheet, the empty ones too.
+    pub cells: Vec<Cell>,
+    /// The address of a web page.
+    pub url: Option<String>,
+    /// The texts were recognized in a picture.
+    pub seen: bool,
+}
+
+/// One cell of a spreadsheet, named after its address.
+pub struct Cell {
+    element: Cf,
+    /// Row first, so that cells sort the way they are read.
+    pub at: (u32, usize, String),
+    pub value: String,
+}
+impl Cell {
+    pub fn name(&self) -> String {
+        format!("{}{}", self.at.2, self.at.0)
+    }
+    pub fn rect(&self) -> Option<Rect> {
+        self.element.rect()
+    }
+}
+
+/// Splits an address such as `G8`.
+pub fn cell_address(name: &str) -> Option<(u32, usize, String)> {
+    let digits = name.find(|c: char| c.is_ascii_digit())?;
+    let (column, row) = name.split_at(digits);
+    let letters =
+        (1..=3).contains(&column.len()) && column.bytes().all(|b| b.is_ascii_alphabetic());
+    let row: u32 = (letters && !row.starts_with('0'))
+        .then(|| row.parse().ok())
+        .flatten()?;
+    Some((row, column.len(), column.to_ascii_uppercase()))
 }
 
 fn role_name(role: &str) -> Option<&'static str> {
@@ -571,13 +638,27 @@ pub fn has_keys(pid: i32) -> bool {
 /// Whether that point of the chosen window is free of other windows of the same
 /// application. Always true when none was chosen.
 pub fn is_clear(pid: i32, x: f64, y: f64) -> bool {
-    with_choice(Some(pid), |_| ()).is_none() || inside(pid, x, y).is_some()
+    with_choice(Some(pid), |_| ()).is_none() || uppermost(pid, x, y) == window_number(pid)
 }
 
 /// The other windows of the application, if one was chosen.
 pub fn others(pid: i32) -> Vec<u32> {
     let list = |c: &Choice| c.known.iter().copied().filter(|n| *n != c.number).collect();
     with_choice(Some(pid), list).unwrap_or_default()
+}
+
+/// Behind the lock screen macOS describes no windows to other programs.
+pub fn screen_locked() -> bool {
+    let session = Cf::owned(unsafe { CGSessionCopyCurrentDictionary() });
+    let (Some(session), Some(key)) = (session, Cf::text("CGSSessionScreenIsLocked")) else {
+        return false;
+    };
+    unsafe {
+        let found = CFDictionaryGetValue(session.0, key.0);
+        !found.is_null()
+            && CFGetTypeID(found) == CFBooleanGetTypeID()
+            && CFBooleanGetValue(found) != 0
+    }
 }
 
 /// Why there is no window to work with.
@@ -621,17 +702,36 @@ fn front_window(app: &Cf) -> Option<Cf> {
 fn windows_on_screen() -> Vec<(i64, i64)> {
     // 1: on-screen windows only. 16: without the desktop.
     window_list(1 | 16, 0)
+        .into_iter()
+        .map(|w| (w.owner, w.level))
+        .collect()
+}
+
+/// Which window of the application is uppermost at that point.
+fn uppermost(pid: i32, x: f64, y: f64) -> Option<u32> {
+    let holds =
+        |[left, top, w, h]: [f64; 4]| (left..left + w).contains(&x) && (top..top + h).contains(&y);
+    let mut list = window_list(1 | 16, 0).into_iter();
+    let found = list.find(|w| w.owner == i64::from(pid) && w.visible && holds(w.bounds))?;
+    u32::try_from(found.number).ok()
+}
+
+struct Listed {
+    owner: i64,
+    level: i64,
+    number: i64,
+    visible: bool,
+    bounds: [f64; 4],
 }
 
 /// The application that a window belongs to.
 pub fn window_owner(number: isize) -> Option<i32> {
     let number = u32::try_from(number).ok().filter(|n| *n != 0)?;
     // 8: only this window.
-    let (owner, _) = *window_list(8, number).first()?;
-    i32::try_from(owner).ok()
+    i32::try_from(window_list(8, number).first()?.owner).ok()
 }
 
-fn window_list(options: u32, window: u32) -> Vec<(i64, i64)> {
+fn window_list(options: u32, window: u32) -> Vec<Listed> {
     let number = |dictionary: Ref, key: &Cf| unsafe {
         let mut n = 0i64;
         let value = CFDictionaryGetValue(dictionary, key.0);
@@ -639,14 +739,40 @@ fn window_list(options: u32, window: u32) -> Vec<(i64, i64)> {
             .then_some(n)
     };
     let list = Cf::owned(unsafe { CGWindowListCopyWindowInfo(options, window) });
-    let keys = (Cf::text("kCGWindowOwnerPID"), Cf::text("kCGWindowLayer"));
-    let (Some(list), (Some(owner), Some(layer))) = (list, keys) else {
+    let keys = [
+        "kCGWindowOwnerPID",
+        "kCGWindowLayer",
+        "kCGWindowNumber",
+        "kCGWindowBounds",
+        "kCGWindowAlpha",
+    ];
+    let keys: Vec<Cf> = keys.into_iter().filter_map(Cf::text).collect();
+    let (Some(list), [owner, layer, id, bounds, alpha]) = (list, keys.as_slice()) else {
         return vec![];
     };
     (0..unsafe { CFArrayGetCount(list.0) })
         .filter_map(|i| {
             let window = unsafe { CFArrayGetValueAtIndex(list.0, i) };
-            Some((number(window, &owner)?, number(window, &layer)?))
+            let mut place = [0f64; 4];
+            let mut opacity = 1f64;
+            unsafe {
+                let found = CFDictionaryGetValue(window, bounds.0);
+                if !found.is_null() {
+                    CGRectMakeWithDictionaryRepresentation(found, &mut place);
+                }
+                let found = CFDictionaryGetValue(window, alpha.0);
+                if !found.is_null() {
+                    // 6: a 64-bit floating point number.
+                    CFNumberGetValue(found, 6, (&mut opacity as *mut f64).cast());
+                }
+            }
+            Some(Listed {
+                owner: number(window, owner)?,
+                level: number(window, layer)?,
+                number: number(window, id)?,
+                visible: opacity > 0.0,
+                bounds: place,
+            })
         })
         .collect()
 }
@@ -764,12 +890,81 @@ pub fn believes_active(pid: i32) -> Option<bool> {
     application(pid)?.flag("AXFrontmost")
 }
 
-/// Electron applications describe their pages only when they are asked to.
-/// Others do not know this attribute and ignore it.
-pub fn ask_for_page(pid: i32) {
-    if let (Some(app), Some(key)) = (application(pid), Cf::text("AXManualAccessibility")) {
-        unsafe { AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue) };
+/// Electron applications and browsers describe their pages only when they are
+/// asked to. Others do not know the first attribute and ignore it. The second
+/// one changes how windows move, so only browsers get it.
+pub fn ask_for_page(pid: i32, browser: bool) {
+    if let Some(app) = application(pid) {
+        app.set("AXManualAccessibility", true);
+        if browser {
+            app.set("AXEnhancedUserInterface", true);
+        }
     }
+}
+
+/// An item of the menu bar by its path, such as File, Save. No menu opens.
+pub fn menu_item(pid: i32, path: &[String]) -> Result<Control, String> {
+    let plain = |name: &str| {
+        let name = name.trim().trim_end_matches('…').trim_end_matches("...");
+        name.trim().to_lowercase()
+    };
+    let items_of = |item: &Cf| -> Vec<Cf> {
+        let mut inner = item.children().into_iter();
+        let menu = inner.find(|c| c.string("AXRole").as_deref() == Some("AXMenu"));
+        menu.map(|m| m.children()).unwrap_or_default()
+    };
+    let list = |items: &[Cf]| {
+        let names = items.iter().filter_map(|i| {
+            let name = i.filled("AXTitle")?;
+            let off = i.flag("AXEnabled") == Some(false);
+            Some(if off {
+                format!("{name} (disabled)")
+            } else {
+                name
+            })
+        });
+        names.collect::<Vec<_>>().join(", ")
+    };
+    let app = application(pid).ok_or("That application cannot be read.")?;
+    let bar = app
+        .get("AXMenuBar")
+        .ok_or("The application has no menu bar.")?;
+    // The first one is the Apple menu, which does not belong to it.
+    let mut items: Vec<Cf> = bar.children().into_iter().skip(1).collect();
+    let mut found: Option<Cf> = None;
+    for name in path {
+        if found.is_some() && items.is_empty() {
+            return Err(format!("\"{name}\" is not in a submenu."));
+        }
+        let at = items
+            .iter()
+            .position(|i| plain(&i.string("AXTitle").unwrap_or_default()) == plain(name))
+            .ok_or_else(|| {
+                format!(
+                    "No menu item is named \"{name}\". There are: {}.",
+                    list(&items)
+                )
+            })?;
+        let item = items.swap_remove(at);
+        // Services belong to other applications.
+        if ["services", "servisler", "hizmetler"].contains(&plain(name).as_str()) {
+            return Err("Services are not available to these tools.".into());
+        }
+        items = items_of(&item);
+        found = Some(item);
+    }
+    let item = found.ok_or("Name a menu and an item.")?;
+    if !items.is_empty() || path.len() < 2 {
+        return Err(format!("That is a menu. It has: {}.", list(&items)));
+    }
+    Ok(Control {
+        role: "MenuItem",
+        name: item.name(),
+        enabled: item.flag("AXEnabled").unwrap_or(true),
+        value: None,
+        tool: false,
+        element: item,
+    })
 }
 
 /// The window server's number of the front window.
@@ -792,21 +987,36 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
     let title = window.string("AXTitle").unwrap_or_default();
     let started = Instant::now();
     let (mut controls, mut texts, mut areas) = (Vec::new(), Vec::new(), Vec::new());
-    let mut queue = VecDeque::from([(window, 0)]);
+    let (mut cells, mut url) = (Vec::new(), None);
+    let mut queue = VecDeque::from([(window, 0, "", false)]);
     let mut visited = 0;
-    while let Some((node, depth)) = queue.pop_front() {
+    while let Some((node, depth, parent, tool)) = queue.pop_front() {
+        if parent == "table" && cells.len() < 3000 {
+            if let Some(at) = node.filled("AXTitle").and_then(|n| cell_address(&n)) {
+                let value = node.string("AXValue").unwrap_or_default();
+                cells.push(Cell {
+                    element: node,
+                    at,
+                    value: visible(&value),
+                });
+                continue;
+            }
+        }
         visited += 1;
-        if visited > 2500 || controls.len() >= 300 || started.elapsed() > limit {
+        if visited > 4000 || controls.len() >= 400 || started.elapsed() > limit {
             break;
         }
         let role = node.string("AXRole").unwrap_or_default();
+        if role == "AXWebArea" && url.is_none() {
+            url = node.get("AXURL").and_then(|u| u.to_text());
+        }
         if role == "AXSecureTextField"
             || (role == "AXTextField"
                 && node.string("AXSubrole").as_deref() == Some("AXSecureTextField"))
         {
             continue;
         }
-        if role == "AXStaticText" && texts.len() < 120 {
+        if role == "AXStaticText" && texts.len() < 500 {
             let text = node.filled("AXValue").or_else(|| node.filled("AXTitle"));
             if let Some(text) = text.map(|t| visible(&t)).filter(|t| !t.is_empty()) {
                 texts.push((text, node.rect()));
@@ -819,7 +1029,10 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
             }
         }
         if depth < 45 {
-            queue.extend(node.children().into_iter().map(|c| (c, depth + 1)));
+            let parent = if role == "AXTable" { "table" } else { "" };
+            let tool = tool || role == "AXToolbar";
+            let children = node.children().into_iter();
+            queue.extend(children.map(|c| (c, depth + 1, parent, tool)));
         }
         if let Some(role) = role_name(&role) {
             controls.push(Control {
@@ -827,16 +1040,21 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
                 name: node.name(),
                 enabled: node.flag("AXEnabled").unwrap_or(true),
                 value: node.value(role),
+                tool,
                 element: node,
             });
         }
     }
+    cells.sort_by(|a, b| a.at.cmp(&b.at));
     Ok(Window {
         title,
         rect,
         controls,
         texts,
         areas,
+        cells,
+        url,
+        seen: false,
     })
 }
 
@@ -856,6 +1074,14 @@ mod tests {
     fn own_process_is_never_read() {
         assert!(application(std::process::id() as i32).is_none());
         assert!(!own(1) && !own(-1));
+    }
+    #[test]
+    fn cell_addresses_are_told_from_other_names() {
+        assert_eq!(cell_address("g12"), Some((12, 1, "G".into())));
+        assert_eq!(cell_address("AB3"), Some((3, 2, "AB".into())));
+        for other in ["", "A", "7", "A0", "Sheet1", "A1B", "RWC-184", "Ğ1"] {
+            assert_eq!(cell_address(other), None, "{other}");
+        }
     }
     #[test]
     fn direction_marks_are_removed() {

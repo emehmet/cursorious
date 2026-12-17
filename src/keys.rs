@@ -35,6 +35,8 @@ pub enum Named {
     Down,
     Left,
     Right,
+    /// F1 to F12.
+    Function(u8),
     Char(char),
 }
 
@@ -64,6 +66,13 @@ pub fn parse(combo: &str) -> Result<Vec<Named>, String> {
                 "down" => Down,
                 "left" => Left,
                 "right" => Right,
+                f if f.len() > 1
+                    && f.strip_prefix('f')
+                        .and_then(|n| n.parse().ok())
+                        .is_some_and(|n: u8| (1..=12).contains(&n)) =>
+                {
+                    Function(f[1..].parse().unwrap_or(1))
+                }
                 other => {
                     let mut chars = other.chars();
                     match (chars.next(), chars.next()) {
@@ -101,12 +110,18 @@ pub fn to_enigo(key: Named) -> Result<Key, String> {
         Named::Down => Key::DownArrow,
         Named::Left => Key::LeftArrow,
         Named::Right => Key::RightArrow,
+        Named::Function(n) => Key::Other(u32::from(function(n))),
         Named::Char(c) => LAYOUT
             .get()
             .and_then(|map| map.get(&c))
             .map(|code| Key::Other(u32::from(*code)))
             .ok_or_else(|| format!("No key for \"{c}\" in this keyboard layout."))?,
     })
+}
+
+fn function(n: u8) -> u16 {
+    const CODES: [u16; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];
+    CODES[usize::from(n.clamp(1, 12) - 1)]
 }
 
 /// The key code and modifier flags, for events sent to one process.
@@ -145,6 +160,7 @@ pub fn to_code(keys: &[Named]) -> Result<(u16, u64), String> {
             Named::Right => 124,
             Named::Down => 125,
             Named::Up => 126,
+            Named::Function(n) => function(*n),
             Named::Char(c) => LAYOUT
                 .get()
                 .and_then(|map| map.get(c))
@@ -164,6 +180,9 @@ mod tests {
         assert_eq!(parse("escape").unwrap(), [Named::Escape]);
         let combo = parse("cmd+shift+left").unwrap();
         assert_eq!(to_code(&combo).unwrap(), (123, 1 << 20 | 1 << 17));
+        assert_eq!(parse("shift+F5").unwrap()[1], Named::Function(5));
+        assert_eq!(parse("f").unwrap(), [Named::Char('f')]);
+        assert!(parse("f13").is_err());
         for bad in ["", "cmd", "a+b", "cmd+nope", "z+cmd", "cmd+"] {
             assert!(parse(bad).is_err(), "{bad}");
         }

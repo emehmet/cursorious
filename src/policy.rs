@@ -1,6 +1,6 @@
 //! What the tools may never touch, and what needs the user's yes each time.
 use crate::{
-    hands::{Names, Step},
+    hands::{Names, Place, Step},
     keys::{self, Named},
 };
 
@@ -157,7 +157,24 @@ pub fn risky_steps(steps: &[Step], text_focused: bool) -> Vec<String> {
                         .map(|n| format!("press “{n}”")),
                 );
             }
-            Step::Type(_) | Step::TypeRing(_) | Step::Fill(_) => typed = true,
+            Step::Type(text) => {
+                // A line break is typed as Return, which may send a message.
+                if text.contains('\n') {
+                    found.push("press return".into());
+                }
+                typed = true;
+            }
+            Step::TypeRing(_) | Step::Fill(_) => typed = true,
+            Step::Click(Place::Name(n)) | Step::DoubleClick(Place::Name(n)) if is_risky_name(n) => {
+                found.push(format!("click “{n}”"));
+            }
+            Step::Menu(path) => {
+                let item = path.last().map(String::as_str).unwrap_or_default();
+                let leaves = ["quit", "çık"];
+                if is_risky_name(item) || leaves.iter().any(|w| item.to_lowercase().contains(w)) {
+                    found.push(format!("choose “{}”", path.join(" > ")));
+                }
+            }
             Step::Key(k) if is_risky_key(k, text_focused, typed) => {
                 found.push(format!("press {k}"));
             }
@@ -216,6 +233,12 @@ mod tests {
             false
         ));
         assert!(risky(json!([{"key":"cmd+q"}]), false));
+        assert!(risky(json!([{"menu":["TextEdit","Quit TextEdit"]}]), false));
+        assert!(risky(json!([{"menu":["File","Share…"]}]), false));
+        assert!(!risky(json!([{"menu":["File","Save"]}]), true));
+        assert!(risky(json!([{"type":"hi\n"}]), false));
+        assert!(risky(json!([{"click":"Delete"}]), false));
+        assert!(!risky(json!([{"double_click":"notes.txt"}]), false));
         assert!(risky(json!([{"key":"cmd+space"}]), false));
         assert!(!risky(json!([{"key":"cmd+z"}]), true));
         // Return may send a message, but it is harmless without text.

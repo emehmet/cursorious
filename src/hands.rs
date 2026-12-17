@@ -4,9 +4,10 @@ use crate::{
     background::{Active, Guard, Target},
     consent,
     cover::Cover,
-    keys, mouse, policy, stop,
+    image, keys, mouse, policy, stop,
 };
 use enigo::{Axis, Direction, Enigo, Keyboard, Mouse, Settings};
+use objc2_app_kit::NSRunningApplication;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -70,8 +71,10 @@ pub enum Step {
     Press(Names),
     Fill(BTreeMap<String, String>),
     Hover(Place),
-    Click([f64; 2]),
-    DoubleClick([f64; 2]),
+    Click(Place),
+    DoubleClick(Place),
+    /// A path in the menu bar.
+    Menu(Vec<String>),
     Drag(Vec<Place>),
     Move(Move),
     DragTo(Handover),
@@ -91,13 +94,15 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
     if steps.is_empty() || steps.len() > MAX_STEPS {
         return Err(format!("Send 1 to {MAX_STEPS} steps."));
     }
-    let plain = |t: &str, max: usize| {
-        if t.is_empty() || t.chars().count() > max || t.chars().any(char::is_control) {
+    let text = |t: &str, max: usize, allowed: &[char]| {
+        let refused = |c: char| c.is_control() && !allowed.contains(&c);
+        if t.is_empty() || t.chars().count() > max || t.chars().any(refused) {
             Err(format!("Text must be 1 to {max} characters without line breaks. Use a key step for Return."))
         } else {
             Ok(())
         }
     };
+    let plain = |t: &str, max: usize| text(t, max, &[]);
     let finite = |v: &[f64]| {
         if v.iter().all(|n| n.is_finite() && n.abs() < 20_000.0) {
             Ok(())
@@ -110,8 +115,18 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
             Step::Press(Names::Many(n)) if n.is_empty() || n.len() > 60 => {
                 return Err("Press 1 to 60 controls per step.".into())
             }
-            Step::Press(_) | Step::WaitText(_) | Step::Hover(Place::Name(_)) => {}
-            Step::Hover(Place::Point(p)) => finite(p)?,
+            Step::Press(_) | Step::WaitText(_) => {}
+            Step::Hover(place) | Step::Click(place) | Step::DoubleClick(place) => {
+                if let Place::Point(p) = place {
+                    finite(p)?
+                }
+            }
+            Step::Menu(path) if path.is_empty() || path.len() > 6 => {
+                return Err(
+                    "A menu step names the menu and the item, such as [\"File\",\"Save\"].".into(),
+                )
+            }
+            Step::Menu(_) => {}
             Step::Fill(fields) => {
                 if fields.is_empty() || fields.len() > 40 {
                     return Err("Fill 1 to 40 fields per step.".into());
@@ -121,7 +136,6 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
                     .filter(|t| !t.is_empty())
                     .try_for_each(|t| plain(t, 2000))?
             }
-            Step::Click(p) | Step::DoubleClick(p) => finite(p)?,
             Step::Scroll(p) => finite(p)?,
             Step::DragTo(h) => finite(&[h.from[0], h.from[1], h.to[0], h.to[1]])?,
             Step::Drag(points) => {
@@ -144,7 +158,7 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
                 }
                 r.items.iter().try_for_each(|t| plain(t, 20))?
             }
-            Step::Type(t) => plain(t, 2000)?,
+            Step::Type(t) => text(t, 4000, &['\n', '\t'])?,
             Step::Key(k) => keys::parse(k).map(|_| ())?,
             Step::WaitMs(n) if *n > 5000 => return Err("Wait at most 5000 ms.".into()),
             Step::WaitMs(_) => {}
@@ -209,7 +223,7 @@ pub fn choose_window(pid: i32, name: &str, restore: bool) -> Result<ax::Chosen, 
 
 /// The window as clients see it, and which others there are.
 fn report(pid: i32, window: &Window, positions: bool, started: Instant) -> Value {
-    let mut result = describe(window, positions, started);
+    let mut result = describe(window, positions || window.seen, started);
     let windows = ax::windows(pid);
     if windows.len() > 1 {
         let list = titles(&windows).into_iter().zip(&windows);
@@ -236,6 +250,8 @@ fn describe(window: &Window, positions: bool, started: Instant) -> Value {
     let controls: Vec<Value> = window
         .controls
         .iter()
+        // The toolbars of a spreadsheet would hide the sheet.
+        .filter(|c| window.cells.is_empty() || !c.tool)
         .filter(|c| {
             positions || !c.name.is_empty() || c.value.as_ref().is_some_and(|v| !v.is_empty())
         })
@@ -257,15 +273,17 @@ fn describe(window: &Window, positions: bool, started: Instant) -> Value {
             }
         })
         .collect();
+    let mut room = 30_000usize;
     let texts: Vec<Value> = window
         .texts
         .iter()
-        .map(|(t, rect)| {
-            if positions {
-                entry(shorten(t), *rect)
-            } else {
-                json!(shorten(t))
-            }
+        .map_while(|(t, rect)| {
+            let text = clean(t, 4000);
+            room = room.checked_sub(text.len())?;
+            Some(match positions {
+                true => entry(text, *rect),
+                false => json!(text),
+            })
         })
         .collect();
     let areas: Vec<Value> = window
@@ -278,14 +296,43 @@ fn describe(window: &Window, positions: bool, started: Instant) -> Value {
             _ => json!(shorten(name)),
         })
         .collect();
-    json!({
+    let mut result = json!({
         "areas": areas,
         "title": shorten(&window.title),
         "size": [origin.w as i64, origin.h as i64],
         "texts": texts,
         "controls": controls,
         "ms": started.elapsed().as_millis() as u64,
-    })
+    });
+    if texts.len() < window.texts.len() {
+        result["texts_left_out"] = json!(window.texts.len() - texts.len());
+    }
+    if let Some(url) = &window.url {
+        result["url"] = json!(clean(url, 2000));
+    }
+    if !window.cells.is_empty() {
+        result["cells"] = json!(rows(window));
+    }
+    if window.seen {
+        result["note"] = json!("This application describes nothing, so the texts were recognized in a picture: [text, x, y]. Press, click and double_click take these texts as names.");
+    }
+    result
+}
+
+/// The filled cells of a spreadsheet, one text for every row.
+fn rows(window: &Window) -> Vec<String> {
+    let mut rows: Vec<(u32, String)> = Vec::new();
+    for cell in window.cells.iter().filter(|c| !c.value.is_empty()) {
+        let text = format!("{}={}", cell.name(), clean(&cell.value, 1000));
+        match rows.last_mut() {
+            Some((row, line)) if *row == cell.at.0 => {
+                line.push_str(" | ");
+                line.push_str(&text);
+            }
+            _ => rows.push((cell.at.0, text)),
+        }
+    }
+    rows.into_iter().map(|(_, line)| line).collect()
 }
 
 /// A known issuer prefix and the checksum every payment card number passes.
@@ -339,30 +386,82 @@ fn hide_secrets(text: &str) -> String {
     words.join(" ")
 }
 
+/// A name or a value.
 fn shorten(text: &str) -> String {
-    let text = hide_secrets(&text.replace(['\n', '\r'], " "));
-    match text.char_indices().nth(160) {
+    clean(&text.replace(['\n', '\r'], " "), 160)
+}
+
+fn clean(text: &str, max: usize) -> String {
+    let lines: Vec<String> = text.lines().map(hide_secrets).collect();
+    let text = lines.join("\n");
+    match text.char_indices().nth(max) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text,
     }
 }
 
+/// The bundle identifier in lower case.
+fn bundle(pid: i32) -> String {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .and_then(|app| app.bundleIdentifier())
+        .map(|b| b.to_string().to_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_browser(bundle: &str) -> bool {
+    const BROWSERS: &[&str] = &[
+        "com.google.chrome",
+        "org.chromium",
+        "com.microsoft.edgemac",
+        "com.brave.browser",
+        "com.vivaldi",
+        "com.operasoftware",
+        "company.thebrowser",
+    ];
+    BROWSERS.iter().any(|b| bundle.starts_with(b))
+}
+
 /// Reads the window. Web content describes itself only some time after the
 /// first question, so the first reading of an application may take longer.
 fn read(pid: i32) -> Result<Window, String> {
-    let silent = |w: &Window| w.controls.iter().all(|c| c.name.is_empty());
     let mut window = ax::read_window(pid, READ_LIMIT)?;
-    if silent(&window) && first_visit(pid) {
-        ax::ask_for_page(pid);
-        for _ in 0..8 {
-            sleep(ms(250));
-            window = ax::read_window(pid, READ_LIMIT)?;
-            if !silent(&window) {
-                break;
+    if first_visit(pid) {
+        let browser = is_browser(&bundle(pid));
+        let silent = |w: &Window| match browser {
+            true => w.url.is_none(),
+            false => w.controls.iter().all(|c| c.name.is_empty()),
+        };
+        if silent(&window) {
+            ax::ask_for_page(pid, browser);
+            for _ in 0..8 {
+                sleep(ms(250));
+                window = ax::read_window(pid, READ_LIMIT)?;
+                if !silent(&window) {
+                    break;
+                }
             }
         }
     }
+    recognize(pid, &mut window, false);
     Ok(window)
+}
+
+/// Nothing in it can be named.
+fn is_blank(window: &Window) -> bool {
+    window.controls.iter().all(|c| c.name.is_empty())
+        && window.areas.is_empty()
+        && window.cells.is_empty()
+        && window.texts.len() <= 1
+}
+
+/// An application that describes nothing is read the way people do.
+fn recognize(pid: i32, window: &mut Window, settled: bool) {
+    if is_blank(window) && image::enabled() {
+        if let Ok(found) = image::read(pid, settled) {
+            window.texts = found.into_iter().map(|(t, r)| (t, Some(r))).collect();
+            window.seen = true;
+        }
+    }
 }
 
 /// Reading some windows takes long. Those are not read more often than needed.
@@ -382,6 +481,12 @@ fn settled(pid: i32) -> Result<Window, String> {
     };
     let started = Instant::now();
     let mut last = ax::read_window(pid, READ_LIMIT)?;
+    if is_blank(&last) {
+        sleep(ms(100));
+        last = ax::read_window(pid, READ_LIMIT)?;
+        recognize(pid, &mut last, true);
+        return Ok(last);
+    }
     if started.elapsed() > QUICK {
         return Ok(last);
     }
@@ -431,6 +536,12 @@ fn is_missing(error: &str) -> bool {
 /// Where something with this name is: a control, a displayed text, an area, or
 /// an unnamed control that shows the name, as files in Finder do.
 fn locate(window: &Window, name: &str) -> Result<Rect, String> {
+    if window.seen {
+        return locate_seen(window, name);
+    }
+    if let Some(cell) = window.cells.iter().find(|c| c.name() == name) {
+        return cell.rect().ok_or(format!("\"{name}\" has no position."));
+    }
     let found = match pick(&window.controls, name) {
         Ok(control) => control.rect(),
         Err(e) if !is_missing(&e) => return Err(e),
@@ -472,6 +583,34 @@ fn locate(window: &Window, name: &str) -> Result<Rect, String> {
     Ok(rect)
 }
 
+/// A recognized text. Neighbouring words may have been taken for one text, so a
+/// part of it will do if it is there only once.
+fn locate_seen(window: &Window, name: &str) -> Result<Rect, String> {
+    let texts: Vec<&str> = window.texts.iter().map(|(t, _)| t.as_str()).collect();
+    let error = match pick_index(&texts, name) {
+        Ok(i) => return window.texts[i].1.ok_or("That text has no position.".into()),
+        Err(e) if !is_missing(&e) => return Err(e),
+        Err(_) => format!("No control is named \"{name}\". It is not among the recognized texts."),
+    };
+    let wanted = name.trim().to_lowercase();
+    let mut parts = window.texts.iter().filter_map(|(t, rect)| {
+        let text = t.to_lowercase();
+        let start = text.find(&wanted)?;
+        let before = text[..start].chars().count() as f64;
+        let (all, part) = (text.chars().count() as f64, wanted.chars().count() as f64);
+        let rect = (*rect)?;
+        Some(Rect {
+            x: rect.x + rect.w * before / all,
+            w: rect.w * part / all,
+            ..rect
+        })
+    });
+    match (parts.next(), parts.next()) {
+        (Some(one), None) if !wanted.is_empty() => Ok(one),
+        _ => Err(error),
+    }
+}
+
 fn pick_index(names: &[&str], query: &str) -> Result<usize, String> {
     let find = |name: &str| -> Vec<usize> {
         let wanted = name.trim().to_lowercase();
@@ -499,6 +638,15 @@ fn pick_index(names: &[&str], query: &str) -> Result<usize, String> {
     Err(format!("No control is named \"{query}\"."))
 }
 
+/// Whether a cell shows what was typed. 1246.80 becomes 1246.8.
+fn same_value(shown: &str, typed: &str) -> bool {
+    let (shown, typed) = (shown.trim(), typed.trim());
+    let number = |t: &str| t.replace(['$', '€', '₺', ','], "").parse::<f64>().ok();
+    // LibreOffice corrects some capital letters.
+    shown.to_lowercase() == typed.to_lowercase()
+        || number(shown).is_some_and(|n| number(typed) == Some(n))
+}
+
 /// An unnamed click must not get around the approval a risky control needs.
 fn allowed(name: &str) -> Result<(), String> {
     if policy::is_risky_name(name) && !consent::allow_all() {
@@ -523,7 +671,12 @@ struct Hands {
     /// Approved applications that something may be dropped on.
     receivers: HashMap<String, i32>,
     enigo: Option<Enigo>,
+    /// LibreOffice: behind other windows it ignores the pointer, but its keys
+    /// work, and every cell can be reached with them.
+    office: bool,
 }
+
+const DEAF: &str = "LibreOffice ignores clicks while it is behind other windows. Nothing was sent. Press a cell or a sheet by its name, fill cells by name, use a menu step, or send \"front\": true if that does not disturb the user.";
 
 impl Hands {
     fn check(&self) -> Result<(), String> {
@@ -634,6 +787,9 @@ impl Hands {
     fn click(&mut self, at: (f64, f64), count: i64, checked: bool) -> Result<(), String> {
         if let Some(target) = self.behind()? {
             self.clear(at)?;
+            if self.office {
+                return Err(DEAF.into());
+            }
             let _cover = Cover::over(self.pid);
             let found = ax::inside(self.pid, at.0, at.1);
             if let Some(control) = found.filter(|_| !checked) {
@@ -756,6 +912,153 @@ impl Hands {
         moved.and(released)
     }
 
+    /// Chooses an item of the menu bar. No menu opens, so this works behind the
+    /// user's window too.
+    fn menu(&mut self, path: &[String]) -> Result<(), String> {
+        let behind = self.behind()?;
+        if behind.is_none() {
+            self.front()?;
+        }
+        let _cover = behind.as_ref().map(|_| Cover::over(self.pid));
+        let mut item = ax::menu_item(self.pid, path)?;
+        let mut _active = None;
+        if let Some(target) = behind.filter(|_| !item.enabled) {
+            // Many items are only available while the application is active.
+            _active = Some(self.keyboard(&target)?);
+            item = ax::menu_item(self.pid, path)?;
+        }
+        if !item.enabled {
+            return Err(format!("\"{}\" is disabled.", path.join(" > ")));
+        }
+        match item.press() {
+            Press::Unsupported => Err(format!("\"{}\" cannot be chosen.", path.join(" > "))),
+            // An item that opens a dialog often answers only once it is closed.
+            Press::Done | Press::Unclear(_) => Ok(()),
+        }
+    }
+
+    /// Goes to a cell of the sheet, or to one of another sheet.
+    fn go_to(&mut self, address: &str) -> Result<(), String> {
+        self.cells(&[(address.to_string(), None)])
+    }
+
+    /// Writes into cells of LibreOffice the way a person at the keyboard does:
+    /// over the box that holds the address of the cell.
+    fn cells(&mut self, cells: &[(String, Option<String>)]) -> Result<(), String> {
+        let shortcut = |combo: &str| keys::to_code(&keys::parse(combo)?);
+        let (to_box, flags) = shortcut("cmd+shift+t")?;
+        let (select_all, command) = shortcut("cmd+a")?;
+        const RETURN: u16 = 36;
+        const DELETE: u16 = 117;
+        const ESCAPE: u16 = 53;
+        let behind = self.behind()?;
+        let _cover = behind.as_ref().map(|_| Cover::over(self.pid));
+        let Some(target) = behind else {
+            for (address, text) in cells {
+                self.key("cmd+shift+t")?;
+                self.write(address)?;
+                self.key("return")?;
+                if let Some(text) = text {
+                    if !text.is_empty() {
+                        self.write(text)?;
+                    }
+                    self.key("delete")?;
+                    self.key("return")?;
+                }
+            }
+            return Ok(());
+        };
+        let _active = self.keyboard(&target)?;
+        for (address, text) in cells {
+            self.check()?;
+            let there = || ax::focused_cell(self.pid);
+            let in_box = || ax::focused_text(self.pid);
+            target.tap(to_box, flags)?;
+            if !self.wait_for(|| in_box().is_some())? {
+                return Err(format!(
+                    "The box for the address of {address} did not open. Nothing was typed."
+                ));
+            }
+            // It does not always select the old address itself.
+            target.tap(select_all, command)?;
+            target.characters(address, || self.check())?;
+            // It may have completed the address to the name of a range.
+            target.tap(DELETE, 0)?;
+            if !self.wait_for(|| in_box().as_deref() == Some(address))? {
+                stop::sent_escape();
+                target.tap(ESCAPE, 0)?;
+                return Err(format!(
+                    "{address} could not be entered. Nothing was typed there."
+                ));
+            }
+            target.tap(RETURN, 0)?;
+            let cell = address.rsplit('.').next().unwrap_or(address);
+            if !self.wait_for(|| there().as_deref() == Some(cell))? {
+                return Err(format!(
+                    "{address} could not be reached. Nothing was typed there."
+                ));
+            }
+            if let Some(text) = text {
+                if !text.is_empty() {
+                    target.characters(text, || self.check())?;
+                }
+                // Removes what LibreOffice has added from the cells above, or
+                // the content of a cell that is to be empty.
+                target.tap(DELETE, 0)?;
+                target.tap(RETURN, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills cells and checks those that are in view.
+    fn fill_cells(
+        &mut self,
+        window: &mut Window,
+        fields: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if !self.office {
+            return Err("Cells can only be filled in LibreOffice. Use click and type.".into());
+        }
+        let cells: Vec<_> = fields
+            .iter()
+            .map(|(name, text)| (name.to_uppercase(), Some(text.clone())))
+            .collect();
+        let before: HashMap<String, String> = window
+            .cells
+            .iter()
+            .map(|c| (c.name(), c.value.clone()))
+            .collect();
+        self.cells(&cells)?;
+        // Writing far to the right has scrolled the sheet. Back to the beginning
+        // of the first row, so that the rows can be read and checked.
+        let first = cells.iter().filter_map(|(n, _)| ax::cell_address(n)).min();
+        if let Some((row, _, _)) = first {
+            self.go_to(&format!("A{row}"))?;
+        }
+        let mut wrong = Vec::new();
+        for _ in 0..8 {
+            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            wrong = cells
+                .iter()
+                .filter_map(|(name, text)| {
+                    let cell = window.cells.iter().find(|c| c.name() == *name)?;
+                    let text = text.as_deref().unwrap_or_default();
+                    // A formula, a date or a price may be shown in another way.
+                    let changed = before.get(name) != Some(&cell.value);
+                    let reads = same_value(&cell.value, text)
+                        || (changed && !cell.value.is_empty() && !text.is_empty());
+                    (!reads).then(|| format!("{name} holds \"{}\"", shorten(&cell.value)))
+                })
+                .collect();
+            if wrong.is_empty() {
+                return Ok(());
+            }
+            self.pause(ms(80))?;
+        }
+        Err(format!("Some cells were not filled: {}.", wrong.join(", ")))
+    }
+
     /// Replaces what a field holds, then reads it back.
     fn fill(&mut self, window: &mut Window, name: &str, text: &str) -> Result<(), String> {
         if self.behind()?.is_none() {
@@ -876,6 +1179,15 @@ impl Hands {
     /// be bringing it up.
     fn expect(&self, window: &mut Window, name: &str) -> Result<(), String> {
         let until = Instant::now() + ms(700);
+        if window.seen {
+            // A picture shows one moment. The last step may have changed it.
+            *window = settled(self.pid)?;
+            while locate(window, name).is_err() && Instant::now() < until {
+                self.pause(ms(150))?;
+                *window = settled(self.pid)?;
+            }
+            return Ok(());
+        }
         while matches!(locate(window, name), Err(e) if is_missing(&e)) {
             self.check()?;
             if Instant::now() > until {
@@ -969,6 +1281,10 @@ impl Hands {
     fn press(&mut self, window: &mut Window, names: &[String]) -> Result<(), String> {
         for (i, name) in names.iter().enumerate() {
             self.check()?;
+            if self.office && ax::cell_address(name).is_some() && !window.cells.is_empty() {
+                self.go_to(name)?;
+                continue;
+            }
             self.expect(window, name)?;
             let done = format!("{i} of {} pressed.", names.len());
             let control = match pick(&window.controls, name) {
@@ -992,6 +1308,14 @@ impl Hands {
             }
             if matches!(control.role, "PopUpButton" | "MenuButton") && self.behind()?.is_some() {
                 return Err(format!("{} {done}", menu_needs_front(name)));
+            }
+            // The sheets of LibreOffice confirm a press and ignore it.
+            let sheet = self.office && control.role == "RadioButton" && !window.cells.is_empty();
+            if sheet && self.behind()?.is_some() {
+                let sheet = control.name.replace('\'', "''");
+                self.go_to(&format!("$'{sheet}'.A1"))?;
+                *window = settled(self.pid)?;
+                continue;
             }
             let cover = self.behind()?.map(|_| Cover::over(self.pid));
             let pressed = control.press();
@@ -1020,6 +1344,7 @@ impl Hands {
         loop {
             self.check()?;
             *window = ax::read_window(self.pid, READ_LIMIT)?;
+            recognize(self.pid, window, false);
             if window
                 .texts
                 .iter()
@@ -1047,10 +1372,13 @@ pub fn run(
     let mut window = read(pid)?;
     // The first reading may have had to wait for a page, so time another one.
     let again = Instant::now();
-    if let Ok(fresh) = ax::read_window(pid, READ_LIMIT) {
-        window = fresh;
+    let mut quick = false;
+    if !window.seen {
+        if let Ok(fresh) = ax::read_window(pid, READ_LIMIT) {
+            window = fresh;
+        }
+        quick = again.elapsed() < QUICK;
     }
-    let quick = again.elapsed() < QUICK;
     let mut hands = Hands {
         pid,
         rect: window.rect,
@@ -1058,6 +1386,7 @@ pub fn run(
         may_front,
         receivers,
         enigo: None,
+        office: bundle(pid).starts_with("org.libreoffice"),
     };
     let _guard = hands.behind()?.map(|_| Guard::start(pid));
     for (i, step) in steps.iter().enumerate() {
@@ -1071,14 +1400,25 @@ pub fn run(
         let result = fresh.and_then(|()| match step {
             Step::Press(Names::One(n)) => hands.press(&mut window, std::slice::from_ref(n)),
             Step::Press(Names::Many(names)) => hands.press(&mut window, names),
+            Step::Fill(fields)
+                if !window.cells.is_empty()
+                    && fields.keys().all(|n| ax::cell_address(n).is_some()) =>
+            {
+                hands.fill_cells(&mut window, fields)
+            }
             Step::Fill(fields) => fields
                 .iter()
                 .try_for_each(|(name, text)| hands.fill(&mut window, name, text)),
             Step::Hover(place) => hands
                 .place(&mut window, place)
                 .and_then(|at| hands.hover(at)),
-            Step::Click(p) => hands.point(*p).and_then(|at| hands.click(at, 1, false)),
-            Step::DoubleClick(p) => hands.point(*p).and_then(|at| hands.click(at, 2, false)),
+            Step::Click(place) => hands
+                .place(&mut window, place)
+                .and_then(|at| hands.click(at, 1, false)),
+            Step::DoubleClick(place) => hands
+                .place(&mut window, place)
+                .and_then(|at| hands.click(at, 2, false)),
+            Step::Menu(path) => hands.menu(path),
             Step::Drag(points) => points
                 .iter()
                 .map(|p| hands.place(&mut window, p))
@@ -1146,6 +1486,14 @@ mod tests {
     }
 
     #[test]
+    fn a_cell_may_show_a_number_in_another_way() {
+        assert!(same_value("1246.8", "1246.80"));
+        assert!(same_value("$1,246.80", "1246.8"));
+        assert!(same_value("and I", "and i"));
+        assert!(!same_value("", "0"));
+        assert!(!same_value("12", "13"));
+    }
+    #[test]
     fn steps_are_parsed_strictly_and_bounded() {
         assert!(steps(json!([
             {"press":["All Clear","4"]},{"press":"Equals"},{"drag":[[1,2],[3,4]]},
@@ -1153,13 +1501,15 @@ mod tests {
             {"drag_to":{"from":[1,2],"app":"TextEdit","to":[3,4]}},
             {"type_ring":{"center":[10,10],"radius":5,"items":["12","1"]}},
             {"fill":{"Name":"A","Note":""}},{"hover":"Actions"},{"hover":[1,2]},
-            {"key":"cmd+z"},{"scroll":[1,1,3]},{"wait_ms":10}
+            {"key":"cmd+z"},{"scroll":[1,1,3]},{"wait_ms":10},{"type":"two\n\tlines"},
+            {"menu":["File","Save"]},{"click":[1,2]},{"double_click":"notes.txt"}
         ]))
         .is_ok());
         for bad in [
             json!([]),
             json!([{"shell":"ls"}]),
-            json!([{"type":"two\nlines"}]),
+            json!([{"type":"\u{1b}"}]),
+            json!([{"menu":[]}]),
             json!([{"drag":[[1,2]]}]),
             json!([{"key":"cmd+nope"}]),
             json!([{"wait_ms":60000}]),

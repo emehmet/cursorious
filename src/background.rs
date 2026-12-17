@@ -435,6 +435,15 @@ impl Target {
         Ok(())
     }
 
+    /// A key for an application that handles its events strictly in order.
+    pub fn tap(&self, code: u16, flags: u64) -> Result<(), String> {
+        self.keyboard(code, true, flags, &[])?;
+        pause(3);
+        self.keyboard(code, false, flags, &[])?;
+        pause(12);
+        Ok(())
+    }
+
     /// For a caller that holds the focus itself.
     pub fn characters(
         &self,
@@ -443,6 +452,12 @@ impl Target {
     ) -> Result<(), String> {
         for c in text.chars() {
             go_on()?;
+            // As characters these two are ignored by most applications.
+            if let '\n' | '\t' = c {
+                pause(15);
+                self.stroke(if c == '\n' { 36 } else { 48 }, 0)?;
+                continue;
+            }
             let units: Vec<u16> = c.encode_utf16(&mut [0; 2]).to_vec();
             self.keyboard(0, true, 0, &units)?;
             self.keyboard(0, false, 0, &units)?;
