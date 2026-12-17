@@ -45,7 +45,8 @@ because some applications, LibreOffice among them, would take such a click for o
 at the place where your pointer is. Dragging, hovering and opening a menu button at
 a point always need it. A step borrows the pointer then and puts it back. You do
 not see that: the real pointer is hidden meanwhile, and a drawing of yours stays
-where it is and follows your hand.
+where it is and follows your hand. Only hovering shows it for a moment as it
+arrives, because applications show no tooltip for a pointer that comes hidden.
 
 Up to version 0.14 the agent could also work behind your window. That is gone.
 `look` still reads a window without bringing it forward.
@@ -67,21 +68,46 @@ We ran tasks of
 with its own test app, prompts, checkers and witness, and Claude Sonnet 5.5 as
 the model.
 
-With the screen reserved, as it works now, version 0.15.2 did seven tasks once each:
+The benchmark has 15 tasks. Ten of them have published results on a Mac, from any
+tool, and those are the ten we ran, with the window in front and the screen
+reserved. Each cell shows how many runs passed and the time in seconds: for
+Cursorious that of the newest run, for the others the median of their runs.
 
-| Task | Result | Time |
-|---|---|---|
-| Two-step form with a permission prompt (IR-01) | done | 11 s |
-| Reorder form with a notification (IR-02) | done | 15 s |
-| Two edits with "save changes?" prompts (IR-03) | done | 11 s |
-| Web sign-up with a cookie banner (IR-04) | done | 9 s |
-| Reorder a list by dragging (MB-09) | done | 8 s |
-| A button that only appears on hover (MB-10) | done | 7 s |
-| A tooltip (MB-11) | done | 14 s |
+| Task | Cursorious 0.15 | aside 1.26 | cua-driver 0.76.3 | cua-driver 0.47.10 | agent-desktop 1.2.0 | macos-harness 0.2.1 | codex-computer-use |
+|---|---|---|---|---|---|---|---|
+| Two-step form with a permission prompt (IR-01) | 2/2, 14 | 5/5, **13** | 5/5, 19 | 5/5, 16 | 5/5, 20 | 5/5, 18 | 5/5, 20 |
+| Reorder form with a notification (IR-02) | 2/2, **9** | 5/5, 12 | 5/5, 12 | 5/5, **9** | 5/5, 21 | 5/5, 13 | 5/5, 15 |
+| Two edits with "save changes?" prompts (IR-03) | 2/2, 20 | 5/5, **18** | 5/5, **18** | 5/5, 21 | 5/5, 23 | 5/5, 20 | 5/5, 20 |
+| Web sign-up with a cookie banner (IR-04) | 2/2, **12** | 5/5, 13 | 5/5, 14 | 5/5, 22 | 5/5, 21 | 5/5, 15 | 4/5, 19 |
+| Reorder a list by dragging (MB-09) | 2/2, **8** | 5/5, 12 | 5/5, 11 | 5/5, 20 | 5/5, 27 | 5/5, 21 | 2/5, 218 |
+| A button that only appears on hover (MB-10) | 3/3, **8** | 5/5, 12 | 5/5, 14 | 5/5, 15 | 5/5, 15 | 0/5 | 0/5 |
+| A tooltip (MB-11) | 3/4, **14** | 5/5, 17 | 5/5, 29 | 5/5, 40 | 5/5, 87 | 0/5 | 0/5 |
+| Replan a day from mail, chat, calendar and a sheet (CDB-G02) | 2/2, **40** | 5/5, 88 | 5/5, 155 | 3/5, 172 | 0/5 | 2/5, 221 | 0/5 |
+| Match payments in mail, GnuCash and a sheet (CDB-G03) | 1/3, **102** | 5/5, 139 | 0/5 | 0/5 | 0/5 | 0/5 | 0/5 |
+| Find duplicate reports in a browser and a log (CDB-G04) | 2/2, **60** | 5/5, 66 | 2/5, 67 | 5/5, 199 | 0/5 | 5/5, 113 | 5/5, 127 |
+| **Runs passed** | **21 of 24** | **50 of 50** | 42 of 50 | 43 of 50 | 35 of 50 | 32 of 50 | 26 of 50 |
 
-One run each says little about how often it fails, and the tool was tuned on these
-tasks. In IR-02 the notification could not be closed, which the task does not ask
-for. That is fixed since 0.15.3, and the task was not run again.
+In its newest run Cursorious passed each of the ten, in 286 seconds together. The
+medians of aside add up to 390 seconds. Please read that with care:
+
+- **aside is the more reliable one here.** It passed all of its 50 runs. We have two
+  to four runs for each task, which says little about how often Cursorious fails.
+- **The tool was improved between the runs, after looking at what went wrong in
+  them.** The three failed runs are counted above. CDB-G03 failed with 0.15.3 and
+  0.15.4, because the sheet was out of reach behind a welcome window, and because a
+  formula was overwritten. MB-11 failed with 0.15.5, because applications show no
+  tooltip for a hidden pointer. 0.15.4, 0.15.5 and 0.15.6 fixed these in general,
+  not for the task.
+- **The newest runs are not all from one version.** MB-10 and MB-11 are from 0.15.7,
+  the other eight from 0.15.5. What changed between them concerns only hovering.
+- **The machines differ**, and we used a small runner of our own with the approval
+  questions off and window pictures on. This is not an official result.
+- The other five tasks have no published Mac results, and we did not run them:
+  CDB-S02 to CDB-S04 and WEB-01 and WEB-02.
+
+The numbers of the other tools are the
+[published results](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv)
+of macOS runs in the foreground with the same model, read on December 18, 2026.
 
 ### Earlier versions, behind the user's window
 
@@ -111,9 +137,6 @@ The witness looks 20 times a
 second, so a short flicker of a window can go unnoticed. The numbers are from
 versions that were tuned on these tasks.
 
-[Published results](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv)
-of other tools come from other machines.
-
 #### Tasks across several applications
 
 The benchmark also has tasks that need three or four applications at once. We
@@ -131,7 +154,7 @@ ran three of them in the background, nine runs in all, while building 0.8.1:
   pointer moved in both runs. In the second run we recorded every pointer event:
   all came from the hardware, none from a program. The first run has no such
   record.
-- **CDB-G03 is not solved.** The best run got everything right except the sheet.
+- **CDB-G03 was not solved.** The best run got everything right except the sheet.
   GnuCash tells other programs nothing about its windows, so the agent works from
   recognized text and needs many turns.
 - The tool was changed between the runs after looking at what went wrong, and in
