@@ -125,6 +125,10 @@ stands directly above its window, so a window of yours that covers it covers the
 drawing too. It disappears about four seconds after the last call, or at once
 when you press Esc twice. "Show its window and pointer" in the menu turns it off.
 
+In front, some steps need the real pointer, such as a click at a point or a drag.
+The pointer of the agent shows there as well, and yours goes back to where it was
+right after the step, unless you are moving it.
+
 No step waits for the drawing. Filling a form took 663 ms without it and 666 ms
 with it, two clicks 755 and 742 ms (medians of six).
 

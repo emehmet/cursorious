@@ -845,6 +845,9 @@ struct Hands {
     ignored: bool,
     /// A web page has seen only the two ends of a drag.
     jumped: bool,
+    /// Where the user's pointer was before this step took it, and where the
+    /// step has left it.
+    borrowed: Option<[(f64, f64); 2]>,
     /// Approved applications that something may be dropped on.
     receivers: HashMap<String, i32>,
     enigo: Option<Enigo>,
@@ -1056,7 +1059,20 @@ impl Hands {
 
     fn go(&mut self, at: (f64, f64)) -> Result<(), String> {
         self.front()?;
+        let home = self.borrowed.map(|[home, _]| home).or_else(mouse::location);
+        self.borrowed = home.map(|home| [home, at]);
         mouse::move_to(at)
+    }
+
+    /// Puts the user's pointer back, unless they are moving it themselves.
+    fn give_back(&mut self) {
+        let Some([home, left]) = self.borrowed.take() else {
+            return;
+        };
+        let near = |p: (f64, f64)| (p.0 - left.0).abs() < 3.0 && (p.1 - left.1).abs() < 3.0;
+        if mouse::location().is_some_and(near) {
+            let _ = mouse::move_to(home);
+        }
     }
 
     fn click(&mut self, at: (f64, f64), count: i64, checked: bool) -> Result<(), String> {
@@ -1090,6 +1106,7 @@ impl Hands {
         self.front()?;
         let _aside = Aside::from(&[at]);
         self.uncovered(at, !checked)?;
+        show::point(self.pid, at, true);
         self.go(at)?;
         sleep(ms(12));
         for n in 1..=count {
@@ -1111,6 +1128,7 @@ impl Hands {
         self.front()?;
         let _aside = Aside::from(&[at]);
         self.uncovered(at, false)?;
+        show::point(self.pid, at, false);
         let (w, h) = (self.rect.x + self.rect.w, self.rect.y + self.rect.h);
         for d in [6.0, 4.0, 2.0, 0.0] {
             let near = (
@@ -1173,6 +1191,7 @@ impl Hands {
             let owner = if i == last { receiver } else { self.pid };
             self.owned(*at, owner)?;
         }
+        show::path(path);
         self.go(path[0])?;
         sleep(ms(15));
         self.front()?;
@@ -1190,6 +1209,7 @@ impl Hands {
                 self.front()?;
                 last = (ax + (bx - ax) * t, ay + (by - ay) * t);
                 mouse::drag_to(last)?;
+                self.borrowed = self.borrowed.map(|[home, _]| [home, last]);
                 sleep(ms(4));
                 Ok::<(), String>(())
             })?;
@@ -1989,6 +2009,7 @@ impl Hands {
                 self.front()?;
                 let _aside = Aside::from(&[at]);
                 self.uncovered(at, false)?;
+                show::point(self.pid, at, false);
                 self.go(at)?;
                 self.front()?
                     .scroll(lines.round() as i32, Axis::Vertical)
@@ -2029,6 +2050,7 @@ pub fn run(
         pointed: false,
         ignored: false,
         jumped: false,
+        borrowed: None,
         receivers,
         enigo: None,
         office: bundle(pid).starts_with("org.libreoffice"),
@@ -2076,6 +2098,10 @@ pub fn run(
                     Err(why) => Err(format!("{e} {why}")),
                 };
             }
+        }
+        // What hovering has brought up stays only as long as the pointer does.
+        if !matches!(step, Step::Hover(_) | Step::WaitMs(_) | Step::WaitText(_)) {
+            hands.give_back();
         }
         if let Err(e) = result {
             let e = format!("Step {} of {} failed: {e}", i + 1, steps.len());
