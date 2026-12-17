@@ -872,10 +872,20 @@ impl Hands {
             }
             self.enigo = Some(Enigo::new(&Settings::default()).map_err(|e| e.to_string())?);
         }
-        if !ax::has_focus(self.pid) || !ax::has_keys(self.pid) {
+        if !ax::has_focus(self.pid) || !(ax::has_keys(self.pid) || ax::floats(self.pid)) {
             return Err(LEFT.into());
         }
         self.enigo.as_mut().ok_or_else(|| "No input device.".into())
+    }
+
+    /// The same for keys, which would go to another window of the application
+    /// when the chosen one does not take them.
+    fn keyboard(&mut self) -> Result<&mut Enigo, String> {
+        self.front()?;
+        if !ax::has_keys(self.pid) {
+            return Err("The chosen window does not have the keyboard. No key was sent. Press or click one of its controls instead.".into());
+        }
+        self.front()
     }
 
     /// The window, when pointer input can go right to it. The pointer of the user
@@ -1072,10 +1082,10 @@ impl Hands {
         const DELETE: u16 = 117;
         const ESCAPE: u16 = 53;
         // Every key is checked, as one in the wrong cell replaces what it holds.
-        self.front()?;
+        self.keyboard()?;
         let target = self.target()?;
         for (address, text) in cells {
-            self.front()?;
+            self.keyboard()?;
             if let Some(rect) = show::active().then(|| place(address)).flatten() {
                 show::point(self.pid, rect.center(), false);
             }
@@ -1364,15 +1374,15 @@ impl Hands {
     }
 
     fn write_part(&mut self, text: &str) -> Result<(), String> {
-        self.front()?;
+        self.keyboard()?;
         if ax::focus_in(self.pid) == Focus::Secret {
             return Err("A password field has focus. The user types passwords.".into());
         }
-        self.front()?;
+        self.keyboard()?;
         self.sent = true;
         for part in text.split_inclusive(['\n', '\t']) {
             let plain = part.trim_end_matches(['\n', '\t']);
-            let enigo = self.front()?;
+            let enigo = self.keyboard()?;
             if !plain.is_empty() {
                 enigo.text(plain).map_err(|e| e.to_string())?;
             }
@@ -1383,7 +1393,7 @@ impl Hands {
                 _ => continue,
             };
             sleep(ms(15));
-            let result = self.front()?.key(key, Direction::Click);
+            let result = self.keyboard()?.key(key, Direction::Click);
             result.map_err(|e| e.to_string())?;
             sleep(ms(15));
         }
@@ -1399,9 +1409,9 @@ impl Hands {
             .into_iter()
             .map(keys::to_enigo)
             .collect::<Result<Vec<_>, _>>()?;
-        self.front()?;
+        self.keyboard()?;
         self.sent = true;
-        let enigo = self.front()?;
+        let enigo = self.keyboard()?;
         let (last, modifiers) = keys.split_last().ok_or("No key.")?;
         let mut held = Vec::new();
         let mut result = Ok(());

@@ -65,10 +65,28 @@ with it, two clicks 755 and 742 ms (medians of six).
 We ran tasks of
 [Cua Driver Bench](https://github.com/trycua/cua/tree/main/libs/cua-driver-bench)
 with its own test app, prompts, checkers and witness, and Claude Sonnet 5.5 as
-the model. **These runs are from versions 0.5 to 0.8, which worked behind the window
-of the user.** This version reserves the screen instead, so the column about the
-user no longer applies to it, and the tasks have not been repeated. In that test a
-simulated user types in another window, and a run only passes if that user is not
+the model.
+
+With the screen reserved, as it works now, version 0.15.2 did seven tasks once each:
+
+| Task | Result | Time |
+|---|---|---|
+| Two-step form with a permission prompt (IR-01) | done | 11 s |
+| Reorder form with a notification (IR-02) | done | 15 s |
+| Two edits with "save changes?" prompts (IR-03) | done | 11 s |
+| Web sign-up with a cookie banner (IR-04) | done | 9 s |
+| Reorder a list by dragging (MB-09) | done | 8 s |
+| A button that only appears on hover (MB-10) | done | 7 s |
+| A tooltip (MB-11) | done | 14 s |
+
+One run each says little about how often it fails, and the tool was tuned on these
+tasks. In IR-02 the notification could not be closed, which the task does not ask
+for. That is fixed since 0.15.3, and the task was not run again.
+
+### Earlier versions, behind the user's window
+
+**These runs are from versions 0.5 to 0.8, which worked in the background.** In that
+test a simulated user types in another window, and a run only passes if that user is not
 disturbed in any of eight ways. We used a
 small runner of our own, with the approval questions off and window pictures on,
 so this is not an official result.
@@ -89,16 +107,14 @@ was undisturbed in 0 of 6 runs of those two tasks. The fix was tested for button
 and list rows pressed by name. Dialogs opened by a key or by a click on a point
 use the same method, but have not been tested.
 
-With the window in front, versions 0.3 and 0.4 also finished these tasks and two
-more, a button that only appears on hover (MB-10) and a tooltip (MB-11), once
-each. Those two are not possible in the background. The witness looks 20 times a
+The witness looks 20 times a
 second, so a short flicker of a window can go unnoticed. The numbers are from
 versions that were tuned on these tasks.
 
 [Published results](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv)
 of other tools come from other machines.
 
-### Tasks across several applications
+#### Tasks across several applications
 
 The benchmark also has tasks that need three or four applications at once. We
 ran three of them in the background, nine runs in all, while building 0.8.1:
@@ -123,7 +139,7 @@ ran three of them in the background, nine runs in all, while building 0.8.1:
   scrolling a hidden list row into view, came after the last run and was checked
   without a model only.
 
-### Outside the benchmark
+#### Outside the benchmark
 
 We also tried a few things outside the benchmark, in the background, with the
 same witness and version 0.5:

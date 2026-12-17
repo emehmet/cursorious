@@ -711,10 +711,15 @@ pub fn raise_chosen(pid: i32) -> bool {
     if with_choice(Some(pid), raise).is_none() {
         return true;
     }
-    let until = Instant::now() + Duration::from_millis(1000);
+    let started = Instant::now();
+    let passed = |ms| started.elapsed() > Duration::from_millis(ms);
     while !has_keys(pid) {
-        if Instant::now() > until {
+        if passed(1000) {
             return false;
+        }
+        // It may be one that never takes the keyboard.
+        if passed(150) && floats(pid) {
+            return true;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -733,6 +738,16 @@ pub fn has_keys(pid: i32) -> bool {
             .or_else(|| focused_window(&app)?.window())
     });
     number.is_some() && number == window_number(pid)
+}
+
+/// Whether the chosen window stays above all normal ones, as notifications and
+/// palettes do. Such a window can be used without having the keyboard.
+pub fn floats(pid: i32) -> bool {
+    let number = with_choice(Some(pid), |_| ()).and_then(|()| window_number(pid));
+    number.is_some_and(|number| {
+        let mut list = window_list(1 | 16, 0).into_iter();
+        list.any(|w| w.number == i64::from(number) && w.visible && w.level > 0)
+    })
 }
 
 /// The other windows of the application, if one was chosen.
