@@ -39,16 +39,12 @@ holds your input back itself and keeps none of it, so if it quits, macOS gives t
 input back.
 
 The agent has a pointer of its own, and yours stays free to reach the Stop button.
-Clicks and scrolling go right to the window. A few things need the real pointer:
-dragging, hovering, opening a menu button at a point, Pinta and LibreOffice. A step borrows it then and puts it back, with whatever your hand
-has added meanwhile.
-
-Other applications may ignore input that is sent to their window, and macOS does
-not tell. Cursorious looks at what the window describes afterwards. If scrolling
-changed nothing, it uses the real pointer. A click is never repeated on its own, as
-it may have done something that does not show. The agent is told and can send it
-again with `"front": true`, which uses the real pointer. Once the same step works
-that way, Cursorious remembers the application until it quits.
+In applications of Apple, Chromium browsers, Electron applications and Pinta, clicks
+and scrolling go right to the window. Everywhere else they need the real pointer,
+because some applications, LibreOffice among them, would take such a click for one
+at the place where your pointer is. Dragging, hovering and opening a menu button at
+a point always need it. A step borrows the pointer then and puts it back, with
+whatever your hand has added meanwhile.
 
 Up to version 0.14 the agent could also work behind your window. That is gone.
 `look` still reads a window without bringing it forward.

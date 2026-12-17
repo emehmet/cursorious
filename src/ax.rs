@@ -398,19 +398,6 @@ pub fn focused_text(pid: i32) -> Option<String> {
         .flatten()
 }
 
-/// Where the caret is in the focused text, and how much is selected.
-pub fn selection(pid: i32) -> Option<[isize; 2]> {
-    const RANGE: u32 = 4;
-    let element = application(pid)?.get("AXFocusedUIElement")?;
-    let value = element.get("AXSelectedTextRange")?;
-    let mut range = [0isize; 2];
-    unsafe {
-        (value.is(AXValueGetTypeID())
-            && AXValueGetValue(value.0, RANGE, range.as_mut_ptr().cast()) != 0)
-            .then_some(range)
-    }
-}
-
 /// The number of the window an element is in. What a web page holds does not
 /// know it, only what is around the page.
 fn window_around(element: &Cf) -> Option<u32> {

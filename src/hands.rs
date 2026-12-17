@@ -816,73 +816,22 @@ struct Hands {
     real: bool,
     /// Real input of the current step has been sent.
     sent: bool,
-    /// The current step has sent pointer input to the window itself, without
-    /// the pointer of the user.
-    pointed: bool,
-    /// Such a step seemed to have no effect.
-    ignored: bool,
     /// Approved applications that something may be dropped on.
     receivers: HashMap<String, i32>,
     enigo: Option<Enigo>,
-    /// LibreOffice: it ignores pointer input that is sent to its window, but
-    /// takes keys, and every cell can be reached with them.
+    /// LibreOffice: every cell can be reached with keys.
     office: bool,
     /// The window describes nothing. Such applications often use GTK.
     blind: bool,
-    /// One of `DEAF_APPS`.
-    deaf: bool,
 }
 
-/// Applications that take input only from the real pointer.
-const DEAF_APPS: &[&str] = &["com.ximian.pinta"];
-/// What sort of input a step sends.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Input {
-    Click,
-    Wheel,
-}
-impl Input {
-    /// The pointer input of a step, if it has any.
-    fn pointer(step: &Step) -> Option<Self> {
-        match step {
-            Step::Click(_) | Step::DoubleClick(_) | Step::Drag(_) | Step::DragTo(_) => {
-                Some(Self::Click)
-            }
-            Step::Scroll(_) => Some(Self::Wheel),
-            _ => None,
-        }
-    }
-}
-
-/// Whether an application takes pointer input that is sent to its window. macOS does
-/// not tell, so this is learned from what its windows show afterwards.
-#[derive(Clone, PartialEq, Debug)]
-enum Hearing {
-    Hears,
-    /// This step seemed to have no effect there.
-    Doubt(String),
-    /// The same step then worked with the real pointer.
-    Deaf,
-}
-impl Hearing {
-    /// What a step adds to it. Nothing when it proves nothing.
-    fn learn(known: Option<&Self>, step: &str, direct: bool, changed: bool) -> Option<Self> {
-        match (direct, changed) {
-            (true, true) => Some(Self::Hears),
-            (true, false) => Some(Self::Doubt(step.into())),
-            // Only the same step. Another one may have worked anyway.
-            (false, true) if known == Some(&Self::Doubt(step.into())) => Some(Self::Deaf),
-            _ => None,
-        }
-    }
-}
-
-/// Kept until Cursorious quits, so a wrong guess does not stay forever.
-static HEARING: Mutex<Option<HashMap<(String, Input), Hearing>>> = Mutex::new(None);
-
-fn hearing(app: &str, input: Input) -> Option<Hearing> {
-    let known = HEARING.lock().unwrap_or_else(|e| e.into_inner());
-    known.as_ref()?.get(&(app.into(), input)).cloned()
+/// Whether a click that is sent to the window arrives where it should. Some
+/// applications, LibreOffice among them, ignore the place it names and take the
+/// one where the real pointer is. A click would then hit whatever is there, so
+/// only those count that are known to do it right.
+fn takes_direct(pid: i32) -> bool {
+    let app = bundle(pid);
+    app.starts_with("com.apple.") || app == "com.ximian.pinta" || is_chromium(pid)
 }
 
 /// Another application has come to the front at just that moment.
@@ -929,15 +878,10 @@ impl Hands {
         self.enigo.as_mut().ok_or_else(|| "No input device.".into())
     }
 
-    fn ignores(&self, input: Input) -> bool {
-        let learned = || hearing(&bundle(self.pid), input) == Some(Hearing::Deaf);
-        self.deaf || self.office || learned()
-    }
-
     /// The window, when pointer input can go right to it. The pointer of the user
     /// then stays where it is.
-    fn direct(&mut self, input: Input) -> Result<Option<Target>, String> {
-        if self.real || self.ignores(input) {
+    fn direct(&mut self) -> Result<Option<Target>, String> {
+        if self.real || !takes_direct(self.pid) {
             return Ok(None);
         }
         self.front()?;
@@ -992,12 +936,11 @@ impl Hands {
         let found = ax::inside(self.pid, at.0, at.1);
         // Their menu follows the real pointer.
         let menu = found.is_some_and(|c| matches!(c.role, "PopUpButton" | "MenuButton"));
-        let direct = self.direct(Input::Click)?.filter(|_| !menu);
+        let direct = self.direct()?.filter(|_| !menu);
         self.front()?;
         self.uncovered(at, !checked)?;
         show::point(self.pid, at, true);
         if let Some(target) = direct {
-            self.pointed = true;
             self.sent = true;
             return target.click(at, count, self.blind);
         }
@@ -1319,94 +1262,6 @@ impl Hands {
             .ok_or(format!("\"{name}\" does not show \"{text}\"."))
     }
 
-    /// Runs a step, and learns whether the application takes pointer input
-    /// that is sent to its window.
-    fn act(&mut self, window: &mut Window, step: &Step) -> Result<(), String> {
-        self.pointed = false;
-        let Some(input) = Input::pointer(step) else {
-            return self.step(window, step);
-        };
-        let app = bundle(self.pid);
-        let known = hearing(&app, input);
-        if matches!(known, Some(Hearing::Hears | Hearing::Deaf)) {
-            return self.step(window, step);
-        }
-        let before = self.sight();
-        self.step(window, step)?;
-        // A window that describes nothing proves nothing.
-        let Some(before) = before else {
-            return Ok(());
-        };
-        let name = format!("{step:?}");
-        let doubted = known == Some(Hearing::Doubt(name.clone()));
-        if !self.pointed && !doubted {
-            return Ok(());
-        }
-        let mut changed = self.changes(&before)?;
-        if let (Step::Scroll([x, y, lines]), true, false) = (step, self.pointed, changed) {
-            // It may have been at its end already. Then the other way works.
-            self.step(window, &Step::Scroll([*x, *y, -lines]))?;
-            changed = self.changes(&before)?;
-            if changed {
-                self.step(window, step)?;
-            }
-        }
-        let learn = |new| {
-            let mut list = HEARING.lock().unwrap_or_else(|e| e.into_inner());
-            list.get_or_insert_default().insert((app, input), new);
-        };
-        // Scrolling twice does no harm, so the real pointer has a try.
-        if self.pointed && !changed && input == Input::Wheel {
-            let real = std::mem::replace(&mut self.real, true);
-            let result = self.step(window, step);
-            self.real = real;
-            result?;
-            if self.changes(&before)? {
-                learn(Hearing::Deaf);
-            }
-            return Ok(());
-        }
-        if let Some(new) = Hearing::learn(known.as_ref(), &name, self.pointed, changed) {
-            learn(new);
-        }
-        // Whether to repeat a click is up to the client, as it may have done
-        // something that does not show.
-        self.ignored |= self.pointed && !changed;
-        Ok(())
-    }
-
-    /// What the window describes and where, independent of its own place.
-    fn sight(&self) -> Option<Vec<String>> {
-        let window = ax::read_window(self.pid, READ_LIMIT).ok()?;
-        if is_blank(&window) {
-            return None;
-        }
-        let at = |r: Option<Rect>| {
-            r.map(|r| ((r.x - window.rect.x) as i64, (r.y - window.rect.y) as i64))
-        };
-        let controls = window.controls.iter();
-        let controls = controls.map(|c| format!("{:?} {:?}", at(c.rect()), c.is_focused(self.pid)));
-        let texts = window.texts.iter().map(|(_, r)| format!("{:?}", at(*r)));
-        let areas = window.areas.iter();
-        let areas = areas.map(|(name, r)| format!("{name} {:?}", at(*r)));
-        let mut all = contents(&window);
-        all.push(window.title.clone());
-        all.push(format!("{:?}", ax::selection(self.pid)));
-        all.extend(controls.chain(texts).chain(areas));
-        Some(all)
-    }
-
-    /// Whether the window comes to show something else within half a second.
-    fn changes(&self, before: &[String]) -> Result<bool, String> {
-        for _ in 0..5 {
-            self.pause(ms(100))?;
-            if self.sight().is_none_or(|now| now != before) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Waits up to 400 ms.
     fn wait_for(&self, done: impl Fn() -> bool) -> Result<bool, String> {
         for _ in 0..20 {
@@ -1690,8 +1545,7 @@ impl Hands {
                 self.front()?;
                 self.uncovered(at, false)?;
                 show::point(self.pid, at, false);
-                if let Some(target) = self.direct(Input::Wheel)? {
-                    self.pointed = true;
+                if let Some(target) = self.direct()? {
                     self.sent = true;
                     return target.scroll(at, lines.round() as i32);
                 }
@@ -1732,12 +1586,9 @@ pub fn run(
         ticket,
         real,
         sent: false,
-        pointed: false,
-        ignored: false,
         receivers,
         enigo: None,
         office: bundle(pid).starts_with("org.libreoffice"),
-        deaf: DEAF_APPS.contains(&bundle(pid).as_str()),
         blind: window.seen,
     };
     if !steps.is_empty() {
@@ -1754,11 +1605,11 @@ pub fn run(
             Ok(())
         };
         hands.sent = false;
-        let mut result = fresh.and_then(|()| hands.act(&mut window, step));
+        let mut result = fresh.and_then(|()| hands.step(&mut window, step));
         if !hands.sent && result.as_ref().is_err_and(|e| e == LEFT) {
             // Nothing has happened yet, so the window may come back once.
             hands.enigo = None;
-            result = hands.act(&mut window, step);
+            result = hands.step(&mut window, step);
         }
         // What hovering has brought up stays only as long as the pointer does.
         match step {
@@ -1790,9 +1641,6 @@ pub fn run(
             if steps.iter().any(acts) && before == (window.title.clone(), contents(&window)) {
                 result["unchanged"] = json!("The window shows the same as before these steps. If they were meant to change something here, it needs another way, for example a command in one of the menus.");
             }
-            if hands.ignored {
-                result["no_effect"] = json!("A click, drag or scroll of this call was sent to the window without the user's pointer and changed nothing that shows. The application may ignore that. If you are sure that it had no effect, send the same step with \"front\": true, which uses the real pointer. If it works then, Cursorious remembers that.");
-            }
             Ok(result)
         }
         // The steps may have closed it. That is no failure.
@@ -1807,21 +1655,6 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn learns_who_ignores_the_pointer() {
-        use super::Hearing::{self, *};
-        let doubt = Doubt("a".into());
-        assert_eq!(Hearing::learn(None, "a", true, true), Some(Hears));
-        assert_eq!(Hearing::learn(None, "a", true, false), Some(doubt.clone()));
-        assert_eq!(Hearing::learn(Some(&doubt), "a", false, true), Some(Deaf));
-        // Another step may only now have met something to act on.
-        assert_eq!(Hearing::learn(Some(&doubt), "b", false, true), None);
-        assert_eq!(Hearing::learn(Some(&doubt), "a", false, false), None);
-        assert_eq!(Hearing::learn(None, "a", false, true), None);
-        // Proof that it listens wins over an earlier doubt.
-        assert_eq!(Hearing::learn(Some(&doubt), "b", true, true), Some(Hears));
-    }
-
     use super::*;
     fn steps(v: Value) -> Result<Vec<Step>, String> {
         let s: Vec<Step> = serde_json::from_value(v).map_err(|e| e.to_string())?;
