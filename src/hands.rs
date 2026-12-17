@@ -834,6 +834,20 @@ fn takes_direct(pid: i32) -> bool {
     app.starts_with("com.apple.") || app == "com.ximian.pinta" || is_chromium(pid)
 }
 
+/// What the line holds once it has followed to the new cell.
+fn held_by(line: &ax::InputLine) -> String {
+    let mut text = line.text();
+    for _ in 0..10 {
+        sleep(ms(10));
+        let now = line.text();
+        if now == text {
+            break;
+        }
+        text = now;
+    }
+    text
+}
+
 /// Another application has come to the front at just that moment.
 const LEFT: &str =
     "Another application has taken the keyboard meanwhile. The rest of this step was not sent.";
@@ -1058,6 +1072,7 @@ impl Hands {
     /// Goes to a cell of the sheet, or to one of another sheet.
     fn go_to(&mut self, address: &str) -> Result<(), String> {
         self.cells(&[(address.to_string(), None)], |_| None)
+            .map(|_| ())
     }
 
     /// Shows the user which control is used now.
@@ -1070,11 +1085,12 @@ impl Hands {
     /// Writes into cells of LibreOffice the way a person at the keyboard does:
     /// over the box that holds the address of the cell.
     /// `place`: where a cell is, for the user to see.
+    /// Returns the cells it has left alone, as they hold a formula.
     fn cells(
         &mut self,
         cells: &[(String, Option<String>)],
         place: impl Fn(&str) -> Option<Rect>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<(String, String)>, String> {
         let shortcut = |combo: &str| keys::to_code(&keys::parse(combo)?);
         let (to_box, flags) = shortcut("cmd+shift+t")?;
         let (select_all, command) = shortcut("cmd+a")?;
@@ -1084,6 +1100,9 @@ impl Hands {
         // Every key is checked, as one in the wrong cell replaces what it holds.
         self.keyboard()?;
         let target = self.target()?;
+        let writes = cells.iter().any(|(_, text)| text.is_some());
+        let line = writes.then(|| ax::InputLine::find(self.pid)).flatten();
+        let mut formulas = Vec::new();
         for (address, text) in cells {
             self.keyboard()?;
             if let Some(rect) = show::active().then(|| place(address)).flatten() {
@@ -1117,6 +1136,12 @@ impl Hands {
                 ));
             }
             if let Some(text) = text {
+                let held = line.as_ref().map(held_by).unwrap_or_default();
+                // The client has seen only its result, and typing would lose it.
+                if held.starts_with('=') && !text.starts_with('=') {
+                    formulas.push((address.clone(), held));
+                    continue;
+                }
                 if !text.is_empty() {
                     target.characters(text, || self.check())?;
                 }
@@ -1126,7 +1151,7 @@ impl Hands {
                 target.tap(RETURN, 0)?;
             }
         }
-        Ok(())
+        Ok(formulas)
     }
 
     /// Fills cells and checks those that are in view.
@@ -1147,7 +1172,7 @@ impl Hands {
             .iter()
             .map(|c| (c.name(), c.value.clone()))
             .collect();
-        self.cells(&cells, |address| {
+        let formulas = self.cells(&cells, |address| {
             window.cells.iter().find(|c| c.name() == address)?.rect()
         })?;
         // Writing far to the right has scrolled the sheet. Back to the beginning
@@ -1161,6 +1186,7 @@ impl Hands {
             *window = ax::read_window(self.pid, READ_LIMIT)?;
             wrong = cells
                 .iter()
+                .filter(|(name, _)| formulas.iter().all(|(n, _)| n != name))
                 .filter_map(|(name, text)| {
                     let cell = window.cells.iter().find(|c| c.name() == *name)?;
                     let text = text.as_deref().unwrap_or_default();
@@ -1171,8 +1197,18 @@ impl Hands {
                     (!reads).then(|| format!("{name} holds \"{}\"", shorten(&cell.value)))
                 })
                 .collect();
-            if wrong.is_empty() {
+            if wrong.is_empty() && formulas.is_empty() {
                 return Ok(());
+            }
+            if wrong.is_empty() {
+                let list = formulas.iter();
+                let list: Vec<_> = list
+                    .map(|(n, f)| format!("{n} holds {}", shorten(f)))
+                    .collect();
+                return Err(format!(
+                    "Formulas were left as they are: {}. All other cells of this step are filled. To replace a formula on purpose, press the address of the cell and type.",
+                    list.join(", ")
+                ));
             }
             self.pause(ms(80))?;
         }

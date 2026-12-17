@@ -387,6 +387,34 @@ pub fn focused_cell(pid: i32) -> Option<String> {
     (table && cell_address(&name).is_some()).then_some(name)
 }
 
+/// The line above a LibreOffice sheet. It holds what is really in the selected
+/// cell, while the cell itself tells only the result of a formula.
+pub struct InputLine(Cf);
+impl InputLine {
+    pub fn find(pid: i32) -> Option<Self> {
+        let mut next = vec![front_window(&application(pid)?)?];
+        let mut inside = false;
+        for _ in 0..1000 {
+            let node = next.pop()?;
+            match node.string("AXRole").as_deref() {
+                Some("AXTable") => continue,
+                Some("AXTextArea") if inside => return Some(Self(node)),
+                _ => {}
+            }
+            let children = node.children();
+            if node.string("AXIdentifier").as_deref() == Some("InputBar") {
+                inside = true;
+                next.clear();
+            }
+            next.extend(children);
+        }
+        None
+    }
+    pub fn text(&self) -> String {
+        self.0.string("AXValue").unwrap_or_default()
+    }
+}
+
 /// The text of the field that has the keyboard. `None` for anything else, a cell
 /// of a spreadsheet too.
 pub fn focused_text(pid: i32) -> Option<String> {
