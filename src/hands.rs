@@ -11,7 +11,7 @@ use objc2_app_kit::NSRunningApplication;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::Mutex,
     thread::sleep,
     time::{Duration, Instant},
@@ -65,11 +65,39 @@ pub struct Ring {
     items: Vec<String>,
 }
 
+/// Names and texts in the order they were sent. Choosing one field may change
+/// which others are there.
+#[derive(Clone, Debug)]
+pub struct Fields(Vec<(String, String)>);
+
+impl<'de> Deserialize<'de> for Fields {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Pairs;
+        impl<'de> serde::de::Visitor<'de> for Pairs {
+            type Value = Fields;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object with a text for each field")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Fields, A::Error> {
+                let mut fields = Vec::new();
+                while let Some(pair) = map.next_entry()? {
+                    fields.push(pair);
+                }
+                Ok(Fields(fields))
+            }
+        }
+        from.deserialize_map(Pairs)
+    }
+}
+
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
     Press(Names),
-    Fill(BTreeMap<String, String>),
+    Fill(Fields),
     Hover(Place),
     Click(Place),
     DoubleClick(Place),
@@ -127,12 +155,13 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
                 )
             }
             Step::Menu(_) => {}
-            Step::Fill(fields) => {
+            Step::Fill(Fields(fields)) => {
                 if fields.is_empty() || fields.len() > 40 {
                     return Err("Fill 1 to 40 fields per step.".into());
                 }
                 fields
-                    .values()
+                    .iter()
+                    .map(|(_, text)| text)
                     .filter(|t| !t.is_empty())
                     .try_for_each(|t| plain(t, 2000))?
             }
@@ -181,7 +210,9 @@ pub fn receivers(steps: &[Step]) -> Vec<String> {
 }
 
 pub fn look(pid: i32, positions: bool, started: Instant) -> Result<Value, String> {
-    Ok(report(pid, &read(pid)?, positions, started))
+    let mut result = report(pid, &read(pid)?, positions, started);
+    result["menus"] = json!(ax::menus(pid));
+    Ok(result)
 }
 
 const UNTITLED: &str = "(no title)";
@@ -234,7 +265,19 @@ fn report(pid: i32, window: &Window, positions: bool, started: Instant) -> Value
             })
             .collect();
     }
+    if window.seen {
+        result["menus"] = json!(ax::menus(pid));
+    }
     result
+}
+
+/// How look shows a control, without its state.
+fn label(c: &Control) -> String {
+    let name = shorten(&c.name);
+    if c.role == "Button" && !name.is_empty() {
+        return name;
+    }
+    format!("{name} [{}]", c.role).trim().to_string()
 }
 
 fn describe(window: &Window, positions: bool, started: Instant) -> Value {
@@ -256,10 +299,7 @@ fn describe(window: &Window, positions: bool, started: Instant) -> Value {
             positions || !c.name.is_empty() || c.value.as_ref().is_some_and(|v| !v.is_empty())
         })
         .map(|c| {
-            let mut label = shorten(&c.name);
-            if c.role != "Button" || c.name.is_empty() {
-                label = format!("{label} [{}]", c.role).trim().to_string();
-            }
+            let mut label = label(c);
             if !c.enabled {
                 label.push_str(" (disabled)");
             }
@@ -297,11 +337,11 @@ fn describe(window: &Window, positions: bool, started: Instant) -> Value {
         })
         .collect();
     let mut result = json!({
-        "areas": areas,
         "title": shorten(&window.title),
         "size": [origin.w as i64, origin.h as i64],
-        "texts": texts,
+        "areas": areas,
         "controls": controls,
+        "texts": texts,
         "ms": started.elapsed().as_millis() as u64,
     });
     if texts.len() < window.texts.len() {
@@ -311,12 +351,26 @@ fn describe(window: &Window, positions: bool, started: Instant) -> Value {
         result["url"] = json!(clean(url, 2000));
     }
     if !window.cells.is_empty() {
+        // The only radio buttons outside the toolbars are the sheets.
+        let sheets = window.controls.iter().filter(|c| c.role == "RadioButton");
+        let sheets: Vec<&str> = sheets.filter(|c| !c.tool).map(|c| &*c.name).collect();
+        if sheets.len() > 1 {
+            result["sheets"] = json!(sheets);
+        }
         result["cells"] = json!(rows(window));
     }
     if window.seen {
-        result["note"] = json!("This application describes nothing, so the texts were recognized in a picture: [text, x, y]. Press, click and double_click take these texts as names.");
+        result["note"] = json!("This application describes nothing, so the texts were recognized in a picture: [text, x, y]. Press, click and double_click take these texts as names, and fill takes the caption in front of a field.");
     }
     result
+}
+
+/// Everything the window shows, to compare it with a later reading.
+fn contents(window: &Window) -> Vec<String> {
+    let controls = window.controls.iter();
+    let controls = controls.map(|c| format!("{} {:?} {}", c.name, c.value, c.enabled));
+    let texts = window.texts.iter().map(|(t, _)| t.clone());
+    controls.chain(texts).chain(rows(window)).collect()
 }
 
 /// The filled cells of a spreadsheet, one text for every row.
@@ -442,6 +496,9 @@ fn read(pid: i32) -> Result<Window, String> {
             }
         }
     }
+    if refresh(pid, &window) {
+        window = ax::read_window(pid, READ_LIMIT)?;
+    }
     recognize(pid, &mut window, false);
     Ok(window)
 }
@@ -467,6 +524,23 @@ fn recognize(pid: i32, window: &mut Window, settled: bool) {
 /// Reading some windows takes long. Those are not read more often than needed.
 const QUICK: Duration = Duration::from_millis(150);
 
+/// A page behind other windows does not report what has changed in it until it
+/// is asked for something. Nothing moves, as the control is in view already.
+fn refresh(pid: i32, window: &Window) -> bool {
+    if window.url.is_none() || !ax::is_covered(pid) {
+        return false;
+    }
+    // The controls of the window itself come first, those of the page last.
+    let mut inner = window.controls.iter().rev();
+    let asked = inner
+        .find(|c| !c.name.is_empty() && c.rect().is_some())
+        .is_some_and(Control::reveal);
+    if asked {
+        sleep(ms(60));
+    }
+    asked
+}
+
 /// Reads the window once it has stopped changing, so that clients do not have
 /// to guess how long to wait.
 fn settled(pid: i32) -> Result<Window, String> {
@@ -491,6 +565,7 @@ fn settled(pid: i32) -> Result<Window, String> {
         return Ok(last);
     }
     sleep(ms(120));
+    refresh(pid, &last);
     while started.elapsed() < ms(800) {
         let next = ax::read_window(pid, READ_LIMIT)?;
         let done = same(&last, &next);
@@ -525,7 +600,19 @@ fn pick<'a>(controls: &'a [Control], query: &str) -> Result<&'a Control, String>
             return pick_index(&names, name).map(|i| same[i]);
         }
     }
-    Err(error)
+    // With the value behind it, or a long name with its end left out.
+    let shown = query.split("] = \"").next().unwrap_or(query).trim();
+    let shown = match query.contains("] = \"") {
+        true => format!("{shown}]"),
+        false => shown.trim_end_matches(" (disabled)").to_string(),
+    };
+    let mut same = controls
+        .iter()
+        .filter(|c| is_missing(&error) && (label(c) == shown || shorten(&c.name) == shown));
+    match (same.next(), same.next()) {
+        (Some(one), None) if !shown.is_empty() => Ok(one),
+        _ => Err(error),
+    }
 }
 
 /// Whether the name was not there at all, rather than there several times.
@@ -581,6 +668,43 @@ fn locate(window: &Window, name: &str) -> Result<Rect, String> {
         return Err(format!("\"{name}\" is scrolled out of view."));
     }
     Ok(rect)
+}
+
+/// Whether it is there, but scrolled out of view.
+fn is_out_of_view(error: &str) -> bool {
+    error.ends_with("has no position.") || error.ends_with("is scrolled out of view.")
+}
+
+/// Asks the application to scroll to a control or a text.
+fn reveal(window: &Window, name: &str) -> bool {
+    if let Ok(control) = pick(&window.controls, name) {
+        return control.reveal();
+    }
+    let texts: Vec<&str> = window.texts.iter().map(|(t, _)| t.as_str()).collect();
+    pick_index(&texts, name).is_ok_and(|i| window.reveal_text(i))
+}
+
+fn is_clipped(window: &Window, name: &str) -> bool {
+    if let Ok(control) = pick(&window.controls, name) {
+        return control.is_clipped();
+    }
+    let texts: Vec<&str> = window.texts.iter().map(|(t, _)| t.as_str()).collect();
+    pick_index(&texts, name).is_ok_and(|i| window.is_text_clipped(i))
+}
+
+/// The recognized text that follows on the same line, if it is close.
+fn beside(window: &Window, caption: Rect) -> Option<(String, Rect)> {
+    let (_, y) = caption.center();
+    let end = caption.x + caption.w;
+    let mut next: Vec<_> = window
+        .texts
+        .iter()
+        .filter_map(|(t, rect)| Some((t, (*rect)?)))
+        .filter(|(_, r)| (r.center().1 - y).abs() < caption.h * 0.7)
+        .filter(|(_, r)| (end - 2.0..end + 90.0).contains(&r.x))
+        .collect();
+    next.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+    next.first().map(|(t, r)| (t.to_string(), *r))
 }
 
 /// A recognized text. Neighbouring words may have been taken for one text, so a
@@ -674,6 +798,8 @@ struct Hands {
     /// LibreOffice: behind other windows it ignores the pointer, but its keys
     /// work, and every cell can be reached with them.
     office: bool,
+    /// The window describes nothing. Such applications often use GTK.
+    blind: bool,
 }
 
 const DEAF: &str = "LibreOffice ignores clicks while it is behind other windows. Nothing was sent. Press a cell or a sheet by its name, fill cells by name, use a menu step, or send \"front\": true if that does not disturb the user.";
@@ -732,7 +858,10 @@ impl Hands {
         if self.wait_for(|| ax::has_keys(self.pid))? {
             return Ok(active);
         }
-        Err("The chosen window did not take the keyboard. Nothing was typed. Use fill, or send \"front\": true if that does not disturb the user.".into())
+        Err(match ax::focused_title(self.pid) {
+            Some(title) => format!("The window {title:?} of this application has the keyboard and does not give it away. Nothing was typed. Finish or close that one first, for example with \"window\": {title:?} and the step {{\"key\":\"escape\"}}. Then send these steps again."),
+            None => "The chosen window did not take the keyboard. Nothing was typed. Use fill, or send \"front\": true if that does not disturb the user.".into(),
+        })
     }
 
     /// The window, when the input has to reach it behind the user's own.
@@ -805,7 +934,7 @@ impl Hands {
                     return Ok(());
                 }
             }
-            return target.click(at, count);
+            return target.click(at, count, self.blind);
         }
         self.front()?;
         self.uncovered(at, !checked)?;
@@ -1015,7 +1144,7 @@ impl Hands {
     fn fill_cells(
         &mut self,
         window: &mut Window,
-        fields: &BTreeMap<String, String>,
+        fields: &[(String, String)],
     ) -> Result<(), String> {
         if !self.office {
             return Err("Cells can only be filled in LibreOffice. Use click and type.".into());
@@ -1060,11 +1189,63 @@ impl Hands {
     }
 
     /// Replaces what a field holds, then reads it back.
+    /// Fills the field behind a recognized caption.
+    fn fill_seen(&mut self, window: &mut Window, name: &str, text: &str) -> Result<(), String> {
+        self.expect(window, name)?;
+        let caption = locate_seen(window, name)?;
+        let value = beside(window, caption);
+        let (x, y) = caption.center();
+        let at = match &value {
+            Some((_, rect)) => rect.center(),
+            None => (x + caption.w / 2.0 + 40.0, y),
+        };
+        self.click(at, 1, false)?;
+        self.key("cmd+a")?;
+        if text.is_empty() {
+            self.key("backspace")?;
+        } else {
+            self.write(text)?;
+        }
+        *window = settled(self.pid)?;
+        // Recognition may misread a letter, so only an old value is a failure.
+        let before = value.map(|(t, _)| t).unwrap_or_default();
+        let now = beside(window, caption).map(|(t, _)| t).unwrap_or_default();
+        if now == before && !same_value(&now, text) {
+            return Err(format!("\"{name}\" still shows \"{}\".", shorten(&now)));
+        }
+        Ok(())
+    }
+
+    /// Puts a text into a field without any key press.
+    fn set(&self, field: &Control, text: &str) -> Result<bool, String> {
+        field.set_value(text);
+        // A page that nobody can see reports its changes late.
+        for _ in 0..8 {
+            // Any request makes it report what has changed before.
+            field.reveal();
+            if self.wait_for(|| field.read_value().unwrap_or_default().trim() == text.trim())? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn fill(&mut self, window: &mut Window, name: &str, text: &str) -> Result<(), String> {
         if self.behind()?.is_none() {
             self.front()?;
         }
+        if window.seen {
+            return self.fill_seen(window, name, text);
+        }
         self.expect(window, name)?;
+        // The caption of a field may be drawn before the field.
+        let until = Instant::now() + ms(700);
+        while matches!(pick(&window.controls, name), Err(e) if is_missing(&e))
+            && Instant::now() < until
+        {
+            self.pause(ms(40))?;
+            *window = ax::read_window(self.pid, READ_LIMIT)?;
+        }
         let field = pick(&window.controls, name)?;
         if field.role == "PopUpButton" {
             return self.choose(window, name, text);
@@ -1073,6 +1254,18 @@ impl Hands {
             return Err(format!("\"{name}\" is a {}, not a text field.", field.role));
         }
         let behind = self.behind()?;
+        let holds = || field.read_value().unwrap_or_default();
+        // A page that nobody can see loses keys, and reports a text so late that
+        // it would be typed a second time.
+        if behind.is_some() && window.url.is_some() && ax::is_covered(self.pid) {
+            return match self.set(field, text)? {
+                true => Ok(()),
+                false => Err(format!("\"{name}\" holds \"{}\". Other windows cover this one completely, and its page takes no keys then.", shorten(&holds()))),
+            };
+        }
+        if field.rect().is_none() && field.reveal() {
+            self.wait_for(|| field.rect().is_some())?;
+        }
         // Held until the field is done. Some pages drop the focus of a field
         // when their window stops being active.
         let mut active = behind.map(|t| t.focus()).transpose()?;
@@ -1084,6 +1277,9 @@ impl Hands {
                 active = Some(target.focus()?);
             }
             if !self.wait_for(|| field.is_focused(self.pid))? {
+                if behind.is_some() && self.set(field, text)? {
+                    return Ok(());
+                }
                 return Err(format!(
                     "\"{name}\" did not take the focus. Nothing was typed."
                 ));
@@ -1106,15 +1302,10 @@ impl Hands {
                 self.write(text)?;
             }
         }
-        let holds = || field.read_value().unwrap_or_default();
-        if self.wait_for(|| holds().trim() == text.trim())? {
+        if self.wait_for(|| holds().trim() == text.trim())?
+            || (behind.is_some() && self.set(field, text)?)
+        {
             return Ok(());
-        }
-        if behind.is_some() {
-            field.set_value(text);
-            if self.wait_for(|| holds().trim() == text.trim())? {
-                return Ok(());
-            }
         }
         drop(active);
         Err(format!("\"{name}\" now holds \"{}\".", shorten(&holds())))
@@ -1199,12 +1390,39 @@ impl Hands {
         Ok(())
     }
 
+    /// Where it is, after scrolling there if necessary.
+    fn visible(&self, window: &mut Window, name: &str) -> Result<Rect, String> {
+        let mut found = locate(window, name);
+        if window.seen {
+            return found;
+        }
+        let before = found.as_ref().ok().map(|r| r.center());
+        let hidden = match &found {
+            Ok(_) => is_clipped(window, name),
+            Err(e) => is_out_of_view(e),
+        };
+        if !hidden || !reveal(window, name) {
+            return found;
+        }
+        // An open list may reach beyond what is around it. It does not move.
+        let until = Instant::now() + ms(if before.is_some() { 400 } else { 1200 });
+        while Instant::now() < until {
+            self.pause(ms(40))?;
+            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            found = locate(window, name);
+            if found.as_ref().is_ok_and(|r| Some(r.center()) != before) {
+                break;
+            }
+        }
+        found
+    }
+
     fn place(&self, window: &mut Window, place: &Place) -> Result<(f64, f64), String> {
         match place {
             Place::Point(p) => self.point(*p),
             Place::Name(name) => {
                 self.expect(window, name)?;
-                Ok(locate(window, name)?.center())
+                Ok(self.visible(window, name)?.center())
             }
         }
     }
@@ -1287,11 +1505,17 @@ impl Hands {
             }
             self.expect(window, name)?;
             let done = format!("{i} of {} pressed.", names.len());
+            // The last step may have made the page build its list anew.
+            if pick(&window.controls, name).is_ok_and(|c| !c.exists()) {
+                *window = ax::read_window(self.pid, READ_LIMIT)?;
+                self.expect(window, name)?;
+            }
             let control = match pick(&window.controls, name) {
                 Ok(control) => control,
                 // A displayed text, such as a row of a list.
                 Err(e) if is_missing(&e) => {
-                    let at = locate(window, name)
+                    let at = self
+                        .visible(window, name)
                         .map_err(|e| format!("{e} {done}"))?
                         .center();
                     let cover = self.behind()?.map(|_| Cover::over(self.pid));
@@ -1323,9 +1547,9 @@ impl Hands {
             match pressed {
                 Press::Done => {}
                 Press::Unsupported => {
-                    let at = control
-                        .rect()
-                        .ok_or_else(|| format!("\"{name}\" has no position. {done}"))?
+                    let at = self
+                        .visible(window, name)
+                        .map_err(|e| format!("{e} {done}"))?
                         .center();
                     self.click(at, 1, true).map_err(|e| format!("{e} {done}"))?;
                 }
@@ -1387,8 +1611,10 @@ pub fn run(
         receivers,
         enigo: None,
         office: bundle(pid).starts_with("org.libreoffice"),
+        blind: window.seen,
     };
     let _guard = hands.behind()?.map(|_| Guard::start(pid));
+    let before = (window.title.clone(), contents(&window));
     for (i, step) in steps.iter().enumerate() {
         // The step before may have replaced controls that keep their names.
         let passive = |s: &Step| matches!(s, Step::WaitMs(_) | Step::WaitText(_));
@@ -1400,13 +1626,13 @@ pub fn run(
         let result = fresh.and_then(|()| match step {
             Step::Press(Names::One(n)) => hands.press(&mut window, std::slice::from_ref(n)),
             Step::Press(Names::Many(names)) => hands.press(&mut window, names),
-            Step::Fill(fields)
+            Step::Fill(Fields(fields))
                 if !window.cells.is_empty()
-                    && fields.keys().all(|n| ax::cell_address(n).is_some()) =>
+                    && fields.iter().all(|(n, _)| ax::cell_address(n).is_some()) =>
             {
                 hands.fill_cells(&mut window, fields)
             }
-            Step::Fill(fields) => fields
+            Step::Fill(Fields(fields)) => fields
                 .iter()
                 .try_for_each(|(name, text)| hands.fill(&mut window, name, text)),
             Step::Hover(place) => hands
@@ -1466,7 +1692,20 @@ pub fn run(
     }
     ax::forget_closed(pid);
     match settled(pid) {
-        Ok(window) => Ok(report(pid, &window, positions, started)),
+        Ok(window) => {
+            let mut result = report(pid, &window, positions, started);
+            // Clients tend to repeat what had no effect in another way.
+            let acts = |s: &Step| {
+                !matches!(
+                    s,
+                    Step::WaitMs(_) | Step::WaitText(_) | Step::Scroll(_) | Step::Hover(_)
+                )
+            };
+            if steps.iter().any(acts) && before == (window.title.clone(), contents(&window)) {
+                result["unchanged"] = json!("The window shows the same as before these steps. If they were meant to change something here, it needs another way, for example a command in one of the menus.");
+            }
+            Ok(result)
+        }
         // The steps may have closed it. That is no failure.
         Err(_) if ax::is_trusted() && ax::window_number(pid).is_none() => Ok(json!({
             "note": "All steps ran. The application has no open window now.",
@@ -1522,6 +1761,16 @@ mod tests {
         ] {
             assert!(steps(bad.clone()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn fields_are_filled_in_the_order_they_were_sent() {
+        let sent = steps(json!([{"fill":{"Status":"Closed","Reason":"old","Note":"x"}}])).unwrap();
+        let Step::Fill(Fields(fields)) = &sent[0] else {
+            panic!("not a fill step");
+        };
+        let names: Vec<_> = fields.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["Status", "Reason", "Note"]);
     }
 
     #[test]

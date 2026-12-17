@@ -75,7 +75,8 @@ pub fn read(pid: i32, settled: bool) -> Result<Vec<(String, ax::Rect)>, String> 
     let (mut print, mut shot) = look()?;
     let until = Instant::now() + Duration::from_millis(800);
     while settled && Instant::now() < until {
-        sleep(Duration::from_millis(40));
+        // Longer than the pause before a new window starts to grow.
+        sleep(Duration::from_millis(100));
         let before = print;
         (print, shot) = look()?;
         if print == before {

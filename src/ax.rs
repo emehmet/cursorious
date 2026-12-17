@@ -173,6 +173,28 @@ impl Cf {
         let (Pair(x, y), Pair(w, h)) = (read("AXPosition", 1)?, read("AXSize", 2)?);
         (w > 1.0 && h > 1.0).then_some(Rect { x, y, w, h })
     }
+    fn reveal(&self) -> bool {
+        Cf::text("AXScrollToVisible")
+            .is_some_and(|a| unsafe { AXUIElementPerformAction(self.0, a.0) } == OK)
+    }
+    /// Whether something around it ends before its center, as a list does when
+    /// it has been scrolled. Pages report a position all the same.
+    fn is_clipped(&self) -> bool {
+        let Some((x, y)) = self.rect().map(|r| r.center()) else {
+            return false;
+        };
+        let mut around = self.get("AXParent");
+        for _ in 0..16 {
+            let Some(node) = around else { break };
+            if let Some(r) = node.rect() {
+                if x < r.x || y < r.y || x > r.x + r.w || y > r.y + r.h {
+                    return true;
+                }
+            }
+            around = node.get("AXParent");
+        }
+        false
+    }
     fn children(&self) -> Vec<Cf> {
         self.elements("AXChildren")
     }
@@ -429,6 +451,18 @@ impl Control {
             unsafe { AXUIElementSetAttributeValue(self.element.0, key.0, text.0) };
         }
     }
+    /// Whether the application still has it. Pages replace a whole list when
+    /// one entry of it changes.
+    pub fn exists(&self) -> bool {
+        self.element.string("AXRole").is_some()
+    }
+    /// Asks the application to scroll until it can be seen.
+    pub fn reveal(&self) -> bool {
+        self.element.reveal()
+    }
+    pub fn is_clipped(&self) -> bool {
+        self.element.is_clipped()
+    }
     pub fn request_focus(&self) {
         if let Some(key) = Cf::text("AXFocused") {
             unsafe { AXUIElementSetAttributeValue(self.element.0, key.0, kCFBooleanTrue) };
@@ -461,6 +495,8 @@ pub struct Window {
     pub rect: Rect,
     pub controls: Vec<Control>,
     pub texts: Vec<(String, Option<Rect>)>,
+    /// The element of every text, except for recognized ones.
+    text_elements: Vec<Cf>,
     /// Named areas. They cannot be pressed, but the pointer can rest on them.
     pub areas: Vec<(String, Option<Rect>)>,
     /// The cells of a spreadsheet, the empty ones too.
@@ -469,6 +505,16 @@ pub struct Window {
     pub url: Option<String>,
     /// The texts were recognized in a picture.
     pub seen: bool,
+}
+
+impl Window {
+    /// Asks the application to scroll until that text can be seen.
+    pub fn reveal_text(&self, index: usize) -> bool {
+        self.text_elements.get(index).is_some_and(Cf::reveal)
+    }
+    pub fn is_text_clipped(&self, index: usize) -> bool {
+        self.text_elements.get(index).is_some_and(Cf::is_clipped)
+    }
 }
 
 /// One cell of a spreadsheet, named after its address.
@@ -707,6 +753,39 @@ fn windows_on_screen() -> Vec<(i64, i64)> {
         .collect()
 }
 
+/// Whether windows of other applications hide the whole window. Chromium stops
+/// handling the keyboard then.
+pub fn is_covered(pid: i32) -> bool {
+    let Some(number) = window_number(pid) else {
+        return false;
+    };
+    let mut above = Vec::new();
+    for w in window_list(1 | 16, 0) {
+        let [left, top, width, height] = w.bounds;
+        if w.number != i64::from(number) {
+            if w.level == 0 && w.visible {
+                above.push(w.bounds);
+            }
+            continue;
+        }
+        let hidden = |x: f64, y: f64| {
+            above
+                .iter()
+                .any(|[l, t, w, h]| x >= *l && y >= *t && x < l + w && y < t + h)
+        };
+        let points = |from: f64, size: f64| {
+            (0..(size / 12.0) as u32).map(move |i| from + 6.0 + 12.0 * f64::from(i))
+        };
+        return points(top, height).all(|y| points(left, width).all(|x| hidden(x, y)));
+    }
+    false
+}
+
+/// The title of the window that has the keyboard inside its application.
+pub fn focused_title(pid: i32) -> Option<String> {
+    focused_window(&application(pid)?)?.filled("AXTitle")
+}
+
 /// Which window of the application is uppermost at that point.
 fn uppermost(pid: i32, x: f64, y: f64) -> Option<u32> {
     let holds =
@@ -902,6 +981,14 @@ pub fn ask_for_page(pid: i32, browser: bool) {
     }
 }
 
+/// The names in the menu bar, without the Apple menu.
+pub fn menus(pid: i32) -> Vec<String> {
+    let bar = application(pid).and_then(|app| app.get("AXMenuBar"));
+    let items = bar.map(|b| b.children()).unwrap_or_default();
+    let names = items.iter().skip(1).filter_map(|i| i.filled("AXTitle"));
+    names.take(20).collect()
+}
+
 /// An item of the menu bar by its path, such as File, Save. No menu opens.
 pub fn menu_item(pid: i32, path: &[String]) -> Result<Control, String> {
     let plain = |name: &str| {
@@ -988,6 +1075,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
     let started = Instant::now();
     let (mut controls, mut texts, mut areas) = (Vec::new(), Vec::new(), Vec::new());
     let (mut cells, mut url) = (Vec::new(), None);
+    let mut text_elements = Vec::new();
     let mut queue = VecDeque::from([(window, 0, "", false)]);
     let mut visited = 0;
     while let Some((node, depth, parent, tool)) = queue.pop_front() {
@@ -1016,10 +1104,12 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         {
             continue;
         }
+        let mut is_text = false;
         if role == "AXStaticText" && texts.len() < 500 {
             let text = node.filled("AXValue").or_else(|| node.filled("AXTitle"));
             if let Some(text) = text.map(|t| visible(&t)).filter(|t| !t.is_empty()) {
                 texts.push((text, node.rect()));
+                is_text = true;
             }
         }
         if role == "AXGroup" && areas.len() < 40 {
@@ -1034,7 +1124,9 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
             let children = node.children().into_iter();
             queue.extend(children.map(|c| (c, depth + 1, parent, tool)));
         }
-        if let Some(role) = role_name(&role) {
+        if is_text {
+            text_elements.push(node);
+        } else if let Some(role) = role_name(&role) {
             controls.push(Control {
                 role,
                 name: node.name(),
@@ -1051,6 +1143,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         rect,
         controls,
         texts,
+        text_elements,
         areas,
         cells,
         url,

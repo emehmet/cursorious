@@ -39,6 +39,7 @@ extern "C" {
     fn CGEventSetLocation(event: Ref, at: Point);
     fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
     fn CGEventSetFlags(event: Ref, flags: u64);
+    fn CGEventSetType(event: Ref, kind: u32);
     fn GetProcessForPID(pid: c_int, psn: *mut c_void) -> i32;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -151,7 +152,10 @@ const DOWN: u32 = 1;
 const UP: u32 = 2;
 const MOVED: u32 = 5;
 const DRAGGED: u32 = 6;
-const OFF_WINDOW: (f64, f64) = (-1.0, -1.0);
+const ENTERED: u32 = 8;
+/// Well away from the corner. macOS enlarges a window whose corner is clicked
+/// twice, and two steps may follow each other that quickly.
+const OFF_WINDOW: (f64, f64) = (-300.0, -300.0);
 
 fn pause(ms: u64) {
     sleep(Duration::from_millis(ms));
@@ -252,7 +256,8 @@ impl Target {
     ) -> Result<(), String> {
         let functions = private()?;
         let point = Point { x: at.0, y: at.1 };
-        let event = Event::new(unsafe { CGEventCreateMouseEvent(source(), kind, point, 0) })?;
+        let made = if kind == ENTERED { MOVED } else { kind };
+        let event = Event::new(unsafe { CGEventCreateMouseEvent(source(), made, point, 0) })?;
         event.set(0, phase);
         event.set(1, clicks);
         event.set(3, 0);
@@ -269,6 +274,7 @@ impl Target {
             (at.0 - self.origin.0, at.1 - self.origin.1)
         };
         unsafe {
+            CGEventSetType(event.0, kind);
             CGEventSetFlags(event.0, 0);
             (functions.set_window_location)(event.0, local.0, local.1);
             (functions.post)(self.pid, event.0);
@@ -291,8 +297,15 @@ impl Target {
         Ok((active, gesture))
     }
 
-    pub fn click(&self, at: (f64, f64), count: i64) -> Result<(), String> {
+    /// `gtk` drops clicks into a window that the pointer has not come to, so it
+    /// is told that the pointer is there.
+    pub fn click(&self, at: (f64, f64), count: i64, gtk: bool) -> Result<(), String> {
         let (_active, gesture) = self.prime(at)?;
+        if gtk {
+            self.mouse(ENTERED, at, 0, 2, gesture)?;
+            self.mouse(MOVED, at, 0, 2, gesture)?;
+            pause(15);
+        }
         for n in 1..=count {
             self.mouse(DOWN, at, n, 3, gesture)?;
             pause(12);

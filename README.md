@@ -87,8 +87,34 @@ second, so a short flicker of a window can go unnoticed. The numbers are from
 versions that were tuned on these tasks.
 
 [Published results](https://huggingface.co/datasets/earakely-scale/CuaDriverBench-AgentEnv)
-of other tools come from other machines. Version 0.8 added what the three
-multi-app tasks need, but those tasks have not been run yet.
+of other tools come from other machines.
+
+### Tasks across several applications
+
+The benchmark also has tasks that need three or four applications at once. We
+ran three of them in the background, nine runs in all, while building 0.8.1:
+
+| Task | Done | User undisturbed | Time when done |
+|---|---|---|---|
+| Replan a day from mail, chat, calendar and a sheet (CDB-G02) | 1 of 2 | 2 of 2 | 41 s |
+| Match payments in mail, GnuCash and a sheet (CDB-G03) | **0 of 4** | 4 of 4 | |
+| Find duplicate reports in a browser and a log (CDB-G04) | 2 of 2 | 0 of 2 | 48 s, 52 s |
+
+- **This is not ahead of the best published result.** With the same model, the
+  best tool there passes 12 of 15 background runs of these tasks.
+- **CDB-G04 does not count as a pass under the benchmark's rules**, because the
+  pointer moved in both runs. In the second run we recorded every pointer event:
+  all came from the hardware, none from a program. The first run has no such
+  record.
+- **CDB-G03 is not solved.** The best run got everything right except the sheet.
+  GnuCash tells other programs nothing about its windows, so the agent works from
+  recognized text and needs many turns.
+- The tool was changed between the runs after looking at what went wrong, and in
+  the first three our runner had placed some windows wrongly. The last fix,
+  scrolling a hidden list row into view, came after the last run and was checked
+  without a model only.
+
+### Outside the benchmark
 
 We also tried a few things outside the benchmark, in the background, with the
 same witness and version 0.5:
@@ -114,11 +140,14 @@ flicker more often.
 text, control names with their current values, and named areas. With
 `"positions": true` it adds where each one is. With `"image": true` it adds a
 picture of the window, if you have switched that on. A LibreOffice sheet is
-returned row by row (`"A2=GNC-512 | D2=1248.6"`), and a web page in Chrome or a
-related browser with its address.
+returned row by row (`"A2=GNC-512 | D2=1248.6"`) with the names of the other
+sheets, and a web page in Chrome or a related browser with its address. The
+titles of the menus are listed too.
 
 **`do`** runs up to 60 steps in order, then returns what `look` returns. It
-stops at the first problem and says which step failed. With `"open": true` it
+stops at the first problem and says which step failed. If the window shows the
+same as before, the answer says so under `unchanged`. A control or text that has
+been scrolled out of view is scrolled into view first. With `"open": true` it
 starts the application first, behind your window, if it is not running or has no
 window. Only installed applications can be started, not one in a download folder.
 
@@ -140,6 +169,7 @@ same application covers the point; pressing by name still works there.
 | Fill text fields, choose pop-up items, check the result | `{"fill": {"Full name": "Ada", "Seats": "4"}}` |
 | Fill cells in LibreOffice | `{"fill": {"B2": "paid", "C2": "12.50"}}` |
 | Choose from the menu bar, without opening it | `{"menu": ["File", "Save"]}` |
+| List what a menu holds | `{"menu": ["File"]}` |
 | Rest the pointer | `{"hover": "Actions"}` `{"hover": [120, 80]}` |
 | Click, double-click | `{"click": [120, 80]}` `{"double_click": "notes.txt"}` |
 | Reorder a list by name | `{"move": {"item": "Milk", "above": "Bread"}}` |
