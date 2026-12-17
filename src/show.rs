@@ -97,6 +97,11 @@ impl Drop for Session {
     }
 }
 
+/// The window the pointer is drawn in. Clicks go through it.
+pub fn panel() -> i64 {
+    PANEL.load(SeqCst)
+}
+
 /// Whether a drawing is wanted, so that nobody measures anything for nothing.
 pub fn active() -> bool {
     ACTIVE.load(SeqCst)

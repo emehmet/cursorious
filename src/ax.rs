@@ -991,6 +991,34 @@ fn uppermost(pid: i32, x: f64, y: f64) -> Option<u32> {
     u32::try_from(found.number).ok()
 }
 
+/// The window that a click at that point reaches. `through` is one that lets
+/// it through.
+pub fn window_at(x: f64, y: f64, through: i64) -> Option<(i32, u32)> {
+    // The window of the Dock covers the whole screen, and is in the way only
+    // where it shows something.
+    const DOCK: i64 = 20;
+    let holds =
+        |[left, top, w, h]: [f64; 4]| (left..left + w).contains(&x) && (top..top + h).contains(&y);
+    let mut dock = None;
+    let found = window_list(1 | 16, 0).into_iter().find(|w| {
+        if !w.visible || w.number == through || !holds(w.bounds) {
+            return false;
+        }
+        if w.level == DOCK {
+            dock = Some(w.owner);
+            return false;
+        }
+        true
+    })?;
+    if dock.is_some() && at(x, y).is_some_and(|(pid, _)| Some(i64::from(pid)) == dock) {
+        return None;
+    }
+    Some((
+        i32::try_from(found.owner).ok()?,
+        u32::try_from(found.number).ok()?,
+    ))
+}
+
 struct Listed {
     owner: i64,
     level: i64,

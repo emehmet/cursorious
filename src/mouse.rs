@@ -65,14 +65,17 @@ pub fn location() -> Option<(f64, f64)> {
 
 /// Moves and waits until the pointer has arrived.
 pub fn move_to(at: (f64, f64)) -> Result<(), String> {
-    post(MOVED, at, 0)?;
-    for _ in 0..50 {
-        if location().is_some_and(|p| (p.0 - at.0).abs() < 2.0 && (p.1 - at.1).abs() < 2.0) {
-            return Ok(());
+    // The user may be moving the mouse just now, so it is sent there again.
+    for _ in 0..20 {
+        post(MOVED, at, 0)?;
+        for _ in 0..15 {
+            if location().is_some_and(|p| (p.0 - at.0).abs() < 2.0 && (p.1 - at.1).abs() < 2.0) {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(4));
         }
-        sleep(Duration::from_millis(4));
     }
-    Err("The pointer did not reach that point. Nothing was clicked.".into())
+    Err("The pointer did not reach that point, as the user keeps moving the mouse. Nothing was clicked.".into())
 }
 pub fn press(at: (f64, f64), clicks: i64) -> Result<(), String> {
     post(DOWN, at, clicks)

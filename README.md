@@ -49,7 +49,18 @@ Otherwise it goes after 12 seconds without a call, and comes back if the agent
 was only thinking. If you have left, calls within the next two minutes still stay
 behind your window. After that, new work begins in front again.
 
-Nothing is locked. What you click or type while you watch reaches the window too.
+**The windows the agent works in are locked for you** as long as the button shows.
+What you click, scroll or type there would end up among its steps, so it reaches
+nothing, and the button says who is working. If the agent uses three windows, all
+three are locked. Everything else stays yours: other windows, also of the same
+application, the menu bar, the Dock, Command-Tab and the button. A click on a
+locked window behind others only brings it forward. Password fields take your
+keys, as the agent never fills them. Esc twice or the red part of the button
+unlocks everything at once, and so does the end of the work.
+
+The lock is an event listener of Cursorious that looks at clicks and key presses
+and keeps nothing. It exists only while the agent works. If Cursorious ends in any
+way, macOS removes it.
 
 ## Works behind your window
 
@@ -361,6 +372,7 @@ cargo clippy --all-targets -- -D warnings
 | `src/show.rs` | The frame and the pointer of the agent |
 | `src/watch.rs` | Whether the user is watching, and the button for when they are not |
 | `src/cover.rs` | Keeps an application in the background when it opens a dialog |
+| `src/shield.rs` | Keeps the user's input out of the windows the agent works in |
 | `src/focus_guard.rs` | Gives the keyboard back during a background drag |
 | `src/hands.rs` | Runs the steps of a call |
 | `src/launch.rs` | Starts an application in the background |

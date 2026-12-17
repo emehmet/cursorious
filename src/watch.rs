@@ -1,10 +1,14 @@
 //! Whether the user is watching the agent, and the button for when they are not.
 //!
-//! Work begins in front, and a small button shows that it is going on. As long as the user stays with the window the agent
-//! works in, every window it goes to comes to the front as well. Once the user
+//! Work begins in front, and a small button shows that it is going on. As long
+//! as the user stays with the window the agent works in, every window it goes to comes to the front as well. Once the user
 //! goes to another window, the agent goes on behind it and nothing comes
 //! forward. A click on the button leads to the window the agent is using.
-use crate::{ax, show, stop, turkish};
+use crate::{
+    ax,
+    shield::{self, Claim},
+    show, stop, turkish,
+};
 use dispatch2::run_on_main;
 use objc2::{define_class, msg_send, rc::Retained, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
@@ -28,6 +32,7 @@ const TOGETHER: Duration = Duration::from_secs(120);
 /// comes back with the next call.
 const THINKING: Duration = Duration::from_secs(12);
 const TICK: Duration = Duration::from_millis(200);
+const WARNING: Duration = Duration::from_millis(2500);
 const PATIENCE: Duration = Duration::from_secs(30);
 
 // ----------------------------------------------------------------- the work
@@ -48,6 +53,8 @@ struct Work {
     waits: bool,
     /// The agent has said that this was its last call.
     finished: bool,
+    /// All windows of this work, with their applications.
+    used: Vec<(i32, u32)>,
 }
 static WORK: Mutex<Option<Work>> = Mutex::new(None);
 /// Whether the thread that looks after the button runs.
@@ -73,6 +80,28 @@ fn is_its_window(window: Option<u32>, known: &[u32], front: Option<u32>) -> bool
 impl Work {
     fn is_over(&self) -> bool {
         !self.busy && self.last.elapsed() > TOGETHER
+    }
+    /// The button shows, and the windows are kept for the agent.
+    fn goes_on(&self) -> bool {
+        self.busy || !self.finished && self.last.elapsed() < THINKING
+    }
+    fn uses(&mut self, pid: i32, window: Option<u32>) {
+        self.used.extend(window.map(|window| (pid, window)));
+        self.used.sort_unstable();
+        self.used.dedup();
+    }
+    fn claim(&self) -> Claim {
+        let mut claim = Claim {
+            windows: self.used.clone(),
+            // Once the user is elsewhere, a new window may be their own.
+            opens: (self.busy || self.watched).then(|| (self.pid, self.known.clone())),
+            keyboard: None,
+        };
+        claim.keyboard = ax::focused_pid().filter(|pid| {
+            ax::focused_number(*pid).is_some_and(|window| claim.holds(*pid, window))
+                && ax::focus_in(*pid) != ax::Focus::Secret
+        });
+        claim
     }
     fn in_sight(&self) -> bool {
         if !ax::is_running(self.pid) {
@@ -102,7 +131,8 @@ pub struct Call {
 impl Call {
     pub fn start(pid: i32, app: &str, who: &str, watched: bool, is_last: bool) -> Self {
         let window = ax::window_number(pid);
-        *guard(&WORK) = Some(Work {
+        let before = current().filter(Work::goes_on);
+        let mut work = Work {
             pid,
             window,
             known: ax::window_numbers(pid),
@@ -113,7 +143,11 @@ impl Call {
             watched,
             waits: false,
             finished: false,
-        });
+            used: before.map(|work| work.used).unwrap_or_default(),
+        };
+        work.uses(pid, window);
+        shield::set(Some(work.claim()));
+        *guard(&WORK) = Some(work);
         let mut followed = guard(&FOLLOWED);
         if !*followed {
             *followed = true;
@@ -127,6 +161,7 @@ impl Drop for Call {
         let (window, known) = (ax::window_number(self.pid), ax::window_numbers(self.pid));
         // Nothing is left of it after a stop.
         if let Some(work) = guard(&WORK).as_mut() {
+            work.uses(self.pid, window);
             work.window = window.or(work.window);
             work.known = known;
             work.busy = false;
@@ -146,6 +181,7 @@ pub fn touch() {
 /// The user has stopped everything.
 pub fn end() {
     *guard(&WORK) = None;
+    shield::set(None);
     show::on_main(|_| vanish());
 }
 
@@ -157,6 +193,14 @@ static VISIT: Mutex<Option<Instant>> = Mutex::new(None);
 pub fn is_visit() -> bool {
     current().is_some_and(|work| work.waits)
         || guard(&VISIT).is_some_and(|at| at.elapsed() < Duration::from_millis(2500))
+}
+
+/// When the user last clicked or typed in a window of the agent.
+static WARNED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The button tells them why nothing has happened.
+pub fn warn() {
+    *guard(&WARNED) = Some(Instant::now());
 }
 
 /// Something needs the front while the user is elsewhere. The button says so,
@@ -193,14 +237,24 @@ fn follow() {
     let mut shown: Option<Face> = None;
     loop {
         let work = current();
-        let shows = |w: &&Work| w.busy || !w.finished && w.last.elapsed() < THINKING;
-        let face = work.as_ref().filter(shows).map(|work| Face {
+        let going = work.as_ref().filter(|work| work.goes_on());
+        let claim = going.map(Work::claim);
+        // Unless it was all stopped while the windows were looked at.
+        {
+            let now = guard(&WORK);
+            shield::set(claim.filter(|_| now.is_some()));
+        }
+        let warns = guard(&WARNED).is_some_and(|at| at.elapsed() < WARNING);
+        let face = going.map(|work| Face {
             title: match turkish() {
+                true if warns && !work.waits => format!("Burada {} çalışıyor", work.who),
+                false if warns && !work.waits => format!("{} is working here", work.who),
                 _ if !work.waits => format!("{} · {}", work.who, work.app),
                 true => format!("{} seni bekliyor, tıkla", work.who),
                 false => format!("{} needs you, click", work.who),
             },
             waits: work.waits,
+            warns,
         });
         if face != shown {
             shown.clone_from(&face);
@@ -226,6 +280,7 @@ fn follow() {
 struct Face {
     title: String,
     waits: bool,
+    warns: bool,
 }
 
 const HEIGHT: f64 = 46.0;
@@ -307,10 +362,15 @@ define_class!(
 /// Takes the user to the window the agent is using.
 fn visit() {
     if let Some(work) = current() {
-        *guard(&VISIT) = Some(Instant::now());
-        // A busy application may answer late.
-        spawn(move || ax::show_window(work.pid, work.window));
+        visit_window(work.pid, work.window);
     }
+}
+
+/// Takes the user to one of the agent's windows.
+pub fn visit_window(pid: i32, window: Option<u32>) {
+    *guard(&VISIT) = Some(Instant::now());
+    // A busy application may answer late.
+    spawn(move || ax::show_window(pid, window));
 }
 
 /// Inside the screen it is on, or the first one if that is gone.
@@ -429,7 +489,7 @@ fn appear(mtm: MainThreadMarker, face: &Face) {
     let width = (14.0 + 34.0 + 8.0 + text_size.width + 12.0 + STOP + EDGE).ceil();
 
     let pill = CALayer::layer();
-    let tint = match face.waits {
+    let tint = match face.waits || face.warns {
         true => color(0.8, 0.27, 0.02, 1.0),
         false => color(0.09, 0.1, 0.13, 0.96),
     };
@@ -438,7 +498,14 @@ fn appear(mtm: MainThreadMarker, face: &Face) {
     pill.setBorderWidth(1.0);
     pill.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.16)));
     pill.setFrame(show::rect(0.0, 0.0, width, HEIGHT));
-    let logo = logo(if face.waits { &white } else { &orange }, !still);
+    let logo = logo(
+        if face.waits || face.warns {
+            &white
+        } else {
+            &orange
+        },
+        !still,
+    );
     logo.setPosition(CGPoint::new(14.0 + 17.0, HEIGHT / 2.0));
     text.setFrame(show::rect(
         56.0,
@@ -449,7 +516,7 @@ fn appear(mtm: MainThreadMarker, face: &Face) {
     pill.addSublayer(&logo);
     pill.addSublayer(&text);
     let stop = CALayer::layer();
-    let red = match face.waits {
+    let red = match face.waits || face.warns {
         true => color(0.25, 0.05, 0.02, 1.0),
         false => color(0.86, 0.16, 0.14, 1.0),
     };

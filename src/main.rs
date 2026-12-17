@@ -15,6 +15,7 @@ mod mouse;
 mod notes;
 mod policy;
 mod server;
+mod shield;
 mod show;
 mod stop;
 mod watch;
