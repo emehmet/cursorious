@@ -953,7 +953,7 @@ impl Hands {
 
     fn go(&mut self, at: (f64, f64)) -> Result<(), String> {
         self.front()?;
-        mouse::borrow(at)
+        mouse::borrow(at, false)
     }
 
     fn click(&mut self, at: (f64, f64), count: i64, checked: bool) -> Result<(), String> {
@@ -992,7 +992,8 @@ impl Hands {
                 (at.0 - d).clamp(self.rect.x, w),
                 (at.1 - d).clamp(self.rect.y, h),
             );
-            self.go(near)?;
+            self.front()?;
+            mouse::borrow(near, true)?;
             sleep(ms(15));
         }
         self.pause(ms(250))

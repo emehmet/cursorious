@@ -1,6 +1,9 @@
 //! While a step uses the real pointer, the user does not see it jump. macOS
 //! hides it, and a drawing stands where the user has left it and follows the
 //! hand. If this process ends in any way, macOS shows the pointer again.
+//!
+//! Applications show no tooltip for a pointer that was hidden when it came. So
+//! a step that only rests on something leaves it visible there.
 use crate::{direct::find_private, show};
 use objc2::{rc::Retained, MainThreadMarker};
 use objc2_app_kit::{NSCursor, NSScreen};
@@ -25,6 +28,8 @@ extern "C" {
 
 /// macOS counts how often it was hidden, so this must not happen twice.
 static HIDDEN: AtomicBool = AtomicBool::new(false);
+/// The drawing stands at the place of the user.
+static DRAWN: AtomicBool = AtomicBool::new(false);
 
 /// Only the application in front may hide the pointer, unless it has asked for
 /// more. There is no public way to ask.
@@ -53,16 +58,28 @@ fn may_hide() -> bool {
     })
 }
 
-/// Hides the real pointer and draws one at its place.
-pub fn hide(at: (f64, f64)) {
-    if may_hide() && !HIDDEN.swap(true, SeqCst) {
+/// Draws a pointer at the place of the user, and hides the real one or not.
+pub fn replace(at: (f64, f64), hidden: bool) {
+    if !may_hide() {
+        return;
+    }
+    if !DRAWN.swap(true, SeqCst) {
         place(at);
-        unsafe { CGDisplayHideCursor(CGMainDisplayID()) };
+    }
+    hide(hidden);
+}
+fn hide(hidden: bool) {
+    if HIDDEN.swap(hidden, SeqCst) != hidden {
+        let change = match hidden {
+            true => CGDisplayHideCursor,
+            false => CGDisplayShowCursor,
+        };
+        unsafe { change(CGMainDisplayID()) };
     }
 }
 pub fn show() {
-    if HIDDEN.swap(false, SeqCst) {
-        unsafe { CGDisplayShowCursor(CGMainDisplayID()) };
+    hide(false);
+    if DRAWN.swap(false, SeqCst) {
         show::on_main(|mtm| with(mtm, |d| d.panel.orderOut(None)));
     }
 }
@@ -73,7 +90,7 @@ pub fn place(at: (f64, f64)) {
         let Some(top) = top.map(|s| s.frame().size.height) else {
             return;
         };
-        if HIDDEN.load(SeqCst) {
+        if DRAWN.load(SeqCst) {
             with(mtm, |d| {
                 let corner = NSPoint::new(at.0 - d.tip.x, top - at.1 + d.tip.y);
                 d.panel.setFrameTopLeftPoint(corner);
