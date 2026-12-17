@@ -85,15 +85,15 @@ pub fn is_in_use() -> bool {
 pub fn of_user(at: (f64, f64)) -> (f64, f64) {
     loan().unwrap_or(at)
 }
-/// Takes the pointer somewhere. `rests`: the application is to show what it has
-/// for a pointer that stays there.
-pub fn borrow(at: (f64, f64), rests: bool) -> Result<(), String> {
+/// Takes the pointer somewhere. `noticed`: the application is to show what it
+/// has for a pointer that stays there.
+pub fn borrow(at: (f64, f64), noticed: bool) -> Result<(), String> {
     if !is_in_use() {
         let home = location().unwrap_or(at);
         *last() = Some(home);
         *loan() = Some(home);
     }
-    cursor::replace(of_user(at), !rests);
+    cursor::replace(of_user(at), !noticed);
     move_to(at)
 }
 /// Every move passes here in the order in which macOS carries them out, those of

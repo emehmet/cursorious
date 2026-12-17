@@ -3,7 +3,7 @@
 //! hand. If this process ends in any way, macOS shows the pointer again.
 //!
 //! Applications show no tooltip for a pointer that was hidden when it came. So
-//! a step that only rests on something leaves it visible there.
+//! it is visible for the moment in which it arrives, and hidden while it rests.
 use crate::{direct::find_private, show};
 use objc2::{rc::Retained, MainThreadMarker};
 use objc2_app_kit::{NSCursor, NSScreen};

@@ -993,7 +993,7 @@ impl Hands {
                 (at.1 - d).clamp(self.rect.y, h),
             );
             self.front()?;
-            mouse::borrow(near, true)?;
+            mouse::borrow(near, d == 6.0)?;
             sleep(ms(15));
         }
         self.pause(ms(250))
