@@ -402,6 +402,20 @@ pub fn focused_text(pid: i32) -> Option<String> {
         .flatten()
 }
 
+/// The number of the window an element is in. What a web page holds does not
+/// know it, only what is around the page.
+fn window_around(element: &Cf) -> Option<u32> {
+    let mut node = element.again();
+    // Pages nest deeply.
+    for _ in 0..100 {
+        if let Some(number) = node.window() {
+            return Some(number);
+        }
+        node = node.get("AXParent")?;
+    }
+    None
+}
+
 /// What one application has at a screen point, even if another window covers it.
 /// `None` when that is another window than the chosen one.
 pub fn inside(pid: i32, x: f64, y: f64) -> Option<Control> {
@@ -409,7 +423,7 @@ pub fn inside(pid: i32, x: f64, y: f64) -> Option<Control> {
     let mut out = ptr::null();
     let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut out) };
     let element = (err == OK).then(|| Cf::owned(out)).flatten()?;
-    if with_choice(Some(pid), |_| ()).is_some() && element.window() != window_number(pid) {
+    if with_choice(Some(pid), |_| ()).is_some() && window_around(&element) != window_number(pid) {
         return None;
     }
     let role = role_name(&element.string("AXRole")?).unwrap_or("Other");
@@ -1127,6 +1141,19 @@ fn around(pid: i32, x: f64, y: f64, roles: &[&str]) -> Option<Cf> {
 /// Whether the point is on an item that is moved by drag and drop.
 pub fn is_list_item(pid: i32, x: f64, y: f64) -> bool {
     around(pid, x, y, &["AXRow", "AXTable", "AXOutline", "AXList"]).is_some()
+}
+
+/// Whether the point is in a web page, also one of an Electron application.
+pub fn is_page(pid: i32, x: f64, y: f64) -> bool {
+    let mut node = inside(pid, x, y).map(|c| c.element);
+    for _ in 0..100 {
+        let Some(element) = node else { break };
+        if element.string("AXRole").as_deref() == Some("AXWebArea") {
+            return true;
+        }
+        node = element.get("AXParent");
+    }
+    false
 }
 
 /// Selects the row of a list at that point without a click. False when the list

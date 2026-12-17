@@ -322,7 +322,7 @@ impl Target {
         path: &[(f64, f64)],
         receiver: i32,
         go_on: impl Fn() -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let (first, rest) = path.split_first().ok_or("An empty drag.")?;
         let end = rest.last().copied().unwrap_or(*first);
         // macOS drops on the topmost window at that point, whatever it is told.
@@ -398,7 +398,7 @@ impl Target {
                 "The drop did not finish, so look before repeating it. {NEEDS_SIGHT}"
             ));
         }
-        Ok(())
+        Ok(session)
     }
 
     /// A refused item slides back for a moment, a dropped one is gone.

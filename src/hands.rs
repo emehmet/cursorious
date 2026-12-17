@@ -843,6 +843,8 @@ struct Hands {
     pointed: bool,
     /// Such a step seemed to have no effect.
     ignored: bool,
+    /// A web page has seen only the two ends of a drag.
+    jumped: bool,
     /// Approved applications that something may be dropped on.
     receivers: HashMap<String, i32>,
     enigo: Option<Enigo>,
@@ -859,6 +861,7 @@ struct Hands {
 const DEAF_APPS: &[&str] = &["com.ximian.pinta"];
 const DEAF: &str = "This application ignores such input while it is behind other windows. Nothing was sent. Use a menu step, or send \"front\": true to ask the user for that. In LibreOffice, pressing a cell or a sheet and filling cells by name works as well.";
 
+const STROKE: &str = "Behind other windows a web page sees only the two ends of a stroke. Nothing was sent. Send \"front\": true to ask the user for that.";
 const NO_SCROLL: &str = "Scrolling behind other windows changed nothing here, so this application may ignore it. Send \"front\": true to ask the user for that.";
 
 /// What sort of input a step sends.
@@ -1153,10 +1156,16 @@ impl Hands {
                 }));
             }
             self.reachable(Input::Click)?;
+            let page = ax::is_page(self.pid, path[0].0, path[0].1);
+            if page && path.len() > 2 {
+                return Err(STROKE.into());
+            }
             self.pointed = true;
             self.sent = true;
             show::path(&fine);
-            return target.drag(&fine, receiver, || self.check());
+            let dropped = target.drag(&fine, receiver, || self.check())?;
+            self.jumped |= page && !dropped;
+            return Ok(());
         }
         self.front()?;
         let last = path.len() - 1;
@@ -2019,6 +2028,7 @@ pub fn run(
         sent: false,
         pointed: false,
         ignored: false,
+        jumped: false,
         receivers,
         enigo: None,
         office: bundle(pid).starts_with("org.libreoffice"),
@@ -2094,6 +2104,9 @@ pub fn run(
             }
             if hands.ignored {
                 result["background"] = json!("A click, drag or scroll of this call ran behind the user's window and changed nothing that shows. The application may ignore that. If you are sure that it had no effect, send the same step with \"front\": true, and the user is asked to come. If it works then, Cursorious remembers it and asks by itself from then on.");
+            }
+            if hands.jumped {
+                result["background"] = json!("The page saw where the drag of this call began and ended, but not the way between, as it ran behind the user's window. That is enough for most lists, not for drawing and some sliders. Check the result. If it is wrong, undo it and send the drag with \"front\": true.");
             }
             Ok(result)
         }

@@ -72,8 +72,10 @@ Some things have limits there, and the agent is told so:
   drops on the topmost window at that point, so nothing may cover it. While an
   item is dragged, Cursorious listens for the notice that the keyboard was taken
   from your application, and gives it back. It does not see what you type.
-- **Free strokes in web pages**, also in Electron applications, have no effect in
-  the background. Forms, lists and drag and drop work there.
+- **Free strokes in web pages**, also in Electron applications, need the front. A
+  page in the background sees only where a drag begins and ends. A stroke with
+  more than two points asks you to come. After one with two points the agent is
+  told to check the result. Forms, lists and drag and drop work there.
 - **Hovering** needs the real pointer and the window in front, so it asks you to
   come.
 - **Two windows of one application** share its keyboard. If you are in one of
