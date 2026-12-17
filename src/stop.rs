@@ -31,11 +31,12 @@ pub fn count() -> u64 {
     STOPS.load(SeqCst)
 }
 pub fn stop() {
+    // First, so that whoever sees the new number knows why.
+    LAST_STOP.store(now(), SeqCst);
     STOPS.fetch_add(1, SeqCst);
     crate::consent::set_allow_all(false);
     crate::show::stop();
     crate::watch::end();
-    LAST_STOP.store(now(), SeqCst);
     LAST_USE.store(0, SeqCst);
 }
 pub fn keep_awake() {

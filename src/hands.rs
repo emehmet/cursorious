@@ -5,6 +5,7 @@ use crate::{
     consent,
     cover::Cover,
     image, keys, mouse, policy, show, stop,
+    watch::Aside,
 };
 use enigo::{Axis, Direction, Enigo, Keyboard, Mouse, Settings};
 use objc2_app_kit::NSRunningApplication;
@@ -1000,6 +1001,7 @@ impl Hands {
             return target.click(at, count, self.blind);
         }
         self.front()?;
+        let _aside = Aside::from(&[at]);
         self.uncovered(at, !checked)?;
         self.go(at)?;
         sleep(ms(12));
@@ -1020,6 +1022,7 @@ impl Hands {
             return Err("Hover needs the real pointer and the window in front. Send \"front\": true to ask the user for that.".into());
         }
         self.front()?;
+        let _aside = Aside::from(&[at]);
         self.uncovered(at, false)?;
         let (w, h) = (self.rect.x + self.rect.w, self.rect.y + self.rect.h);
         for d in [6.0, 4.0, 2.0, 0.0] {
@@ -1050,6 +1053,7 @@ impl Hands {
     }
 
     fn drag(&mut self, path: &[(f64, f64)], receiver: i32) -> Result<(), String> {
+        let _aside = Aside::from(path);
         if let Some(target) = self.behind()? {
             self.clear(path[0])?;
             if receiver == self.pid {
@@ -1758,6 +1762,7 @@ impl Hands {
                     return target.scroll(at, lines.round() as i32);
                 }
                 self.front()?;
+                let _aside = Aside::from(&[at]);
                 self.uncovered(at, false)?;
                 self.go(at)?;
                 self.front()?

@@ -275,6 +275,9 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             _ => message,
         };
         if !ask(header, message, ticket).await {
+            if stop::count() != ticket {
+                return Err("Stopped by the user.".into());
+            }
             return Err(format!("The user did not allow {}.", app.name));
         }
         allowed.1.insert(app.bundle.clone());
@@ -306,6 +309,9 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                 format!("Do this in “{}”?", app.name)
             };
             if !ask(header, list, ticket).await {
+                if stop::count() != ticket {
+                    return Err("Stopped by the user.".into());
+                }
                 return Err("The user did not allow this action.".into());
             }
         }

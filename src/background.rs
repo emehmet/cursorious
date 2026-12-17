@@ -4,7 +4,7 @@
 //!
 //! macOS has no public way to do this completely. The event fields and the
 //! focus record follow the open source Cua Driver (MIT, Cua AI, Inc.).
-use crate::{ax, focus_guard::FocusGuard};
+use crate::{ax, focus_guard::FocusGuard, watch};
 use std::{
     ffi::{c_char, c_int, c_void, CString},
     sync::{
@@ -534,6 +534,9 @@ impl Guard {
             let front = Front::of(pid);
             let mut until = None;
             while until.is_none_or(|end| Instant::now() < end) {
+                if watch::is_visit() {
+                    return;
+                }
                 if let Some(front) = &front {
                     front.restore();
                 }

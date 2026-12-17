@@ -1,11 +1,11 @@
 //! Whether the user is watching the agent, and the button for when they are not.
 //!
-//! Work begins in front. As long as the user stays with the window the agent
+//! Work begins in front, and a small button shows that it is going on. As long as the user stays with the window the agent
 //! works in, every window it goes to comes to the front as well. Once the user
 //! goes to another window, the agent goes on behind it and nothing comes
-//! forward. A small button then shows that it is still working. A click on it
-//! leads to the window the agent is using.
+//! forward. A click on the button leads to the window the agent is using.
 use crate::{ax, show, stop, turkish};
+use dispatch2::run_on_main;
 use objc2::{define_class, msg_send, rc::Retained, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSEvent, NSFont, NSFontWeightSemibold, NSScreen, NSStatusWindowLevel, NSView, NSWorkspace,
@@ -138,6 +138,16 @@ pub fn touch() {
 /// The user has stopped everything.
 pub fn end() {
     *guard(&WORK) = None;
+    show::on_main(|_| vanish());
+}
+
+/// When the user last asked for the agent's window.
+static VISIT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether the user is on the way there. The window then comes to the front
+/// because they want it, not on its own.
+pub fn is_visit() -> bool {
+    guard(&VISIT).is_some_and(|at| at.elapsed() < Duration::from_millis(2500))
 }
 
 /// Something needs the front while the user is elsewhere. The button says so,
@@ -167,25 +177,19 @@ pub fn call_user(ticket: u64) -> Result<(), String> {
     result
 }
 
-/// Shows the button while the user is elsewhere.
+/// Shows the button as long as there is work.
 fn follow() {
     let mut shown: Option<Face> = None;
-    let mut away = 0;
     loop {
         let work = current();
-        let face = work.as_ref().and_then(|work| {
-            let in_sight = work.in_sight();
-            // A window that is just coming to the front has no focus yet.
-            away = if in_sight { 0 } else { away + 1 };
-            (away > 1).then(|| Face {
-                title: match turkish() {
-                    _ if !work.waits => format!("{} · {}", work.who, work.app),
-                    true => format!("{} seni bekliyor, tıkla", work.who),
-                    false => format!("{} needs you, click", work.who),
-                },
-                active: work.busy || work.last.elapsed() < THINKING,
-                waits: work.waits,
-            })
+        let face = work.as_ref().map(|work| Face {
+            title: match turkish() {
+                _ if !work.waits => format!("{} · {}", work.who, work.app),
+                true => format!("{} seni bekliyor, tıkla", work.who),
+                false => format!("{} needs you, click", work.who),
+            },
+            active: work.busy || work.last.elapsed() < THINKING,
+            waits: work.waits,
         });
         if face != shown {
             shown.clone_from(&face);
@@ -293,6 +297,7 @@ define_class!(
 /// Takes the user to the window the agent is using.
 fn visit() {
     if let Some(work) = current() {
+        *guard(&VISIT) = Some(Instant::now());
         // A busy application may answer late.
         spawn(move || ax::show_window(work.pid, work.window));
     }
@@ -487,6 +492,43 @@ fn appear(mtm: MainThreadMarker, face: &Face) {
         button.panel.invalidateShadow();
         button.panel.orderFrontRegardless();
     });
+}
+
+/// The button lets the pointer of the agent through until this is dropped.
+pub struct Aside(());
+impl Aside {
+    /// `None` when the button is not over any of these points of the screen.
+    pub fn from(points: &[(f64, f64)]) -> Option<Self> {
+        let points = points.to_vec();
+        let is_over = run_on_main(move |mtm| {
+            let top = NSScreen::screens(mtm).iter().next()?.frame().size.height;
+            BUTTON.with_borrow(|button| {
+                let panel = &button.as_ref().filter(|b| b.panel.isVisible())?.panel;
+                let NSRect { origin, size } = panel.frame();
+                let holds = |(x, y): &(f64, f64)| {
+                    (origin.x..origin.x + size.width).contains(x)
+                        && (origin.y..origin.y + size.height).contains(&(top - y))
+                };
+                let is_over = points.iter().any(holds);
+                is_over.then(|| panel.setIgnoresMouseEvents(true))
+            })
+        });
+        is_over?;
+        // The window server has to hear of it.
+        sleep(Duration::from_millis(30));
+        Some(Self(()))
+    }
+}
+impl Drop for Aside {
+    fn drop(&mut self) {
+        show::on_main(|_| {
+            BUTTON.with_borrow(|button| {
+                if let Some(button) = button {
+                    button.panel.setIgnoresMouseEvents(false);
+                }
+            });
+        });
+    }
 }
 
 fn vanish() {

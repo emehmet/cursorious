@@ -27,14 +27,15 @@ tool calls themselves, without the time your agent needs to think.
 ## Watch it, or do something else
 
 Work begins in front, so you see what the agent does. While you watch, every
-window it goes to comes to the front as well.
+window it goes to comes to the front as well. A small button shows that it is
+working.
 
 Go to another window at any time, also in the middle of a call. The agent then
 goes on behind it and nothing comes forward. This includes another window of the
 same application: if the agent works in one document and you write in a second
 one, it stays with its own.
 
-While you are elsewhere, a small button shows that the agent is still working:
+The button stays on the screen meanwhile:
 
 - **Click it** to go to the window the agent is using at that moment.
 - **Drag it** to wherever it does not bother you. It remembers the place.
