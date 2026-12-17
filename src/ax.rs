@@ -726,6 +726,19 @@ pub fn raise_chosen(pid: i32) -> bool {
     true
 }
 
+/// Why that has failed. Mostly a dialog of the same application is in the way.
+pub fn what_blocks(pid: i32) -> String {
+    let title = application(pid)
+        .and_then(|app| focused_window(&app))
+        .filter(|w| w.window() != window_number(pid))
+        .and_then(|w| w.string("AXTitle"))
+        .filter(|t| !t.is_empty());
+    match title {
+        Some(title) => format!("The chosen window cannot come to the front, as \"{title}\" of the same application stays there. Finish or close that one first."),
+        None => "The chosen window could not be brought to the front.".into(),
+    }
+}
+
 /// Whether keys sent to the application reach the chosen window. Always true
 /// when none was chosen.
 pub fn has_keys(pid: i32) -> bool {

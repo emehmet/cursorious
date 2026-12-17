@@ -349,7 +349,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             .map(|name| hands::choose_window(pid, &name, acts))
             .transpose()?;
         if acts && !ax::raise_chosen(pid) {
-            return Err("The chosen window could not be brought to the front.".into());
+            return Err(ax::what_blocks(pid));
         }
         let _show = show::Session::start(pid, &client);
         let mut result = match steps {

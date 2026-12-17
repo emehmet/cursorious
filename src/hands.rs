@@ -868,7 +868,7 @@ impl Hands {
                 return Err("The application could not be brought to the front.".into());
             }
             if !ax::raise_chosen(self.pid) {
-                return Err("The chosen window could not be brought to the front.".into());
+                return Err(ax::what_blocks(self.pid));
             }
             self.enigo = Some(Enigo::new(&Settings::default()).map_err(|e| e.to_string())?);
         }
