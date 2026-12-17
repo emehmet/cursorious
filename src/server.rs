@@ -3,7 +3,7 @@
 use crate::{
     ax, consent,
     hands::{self, Step},
-    image, launch, notes, policy, show, stop, turkish, watch,
+    image, launch, lock, notes, policy, show, stop, turkish,
 };
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use serde::Deserialize;
@@ -92,8 +92,8 @@ fn tools() -> Value {
         {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, named areas, the filled cells of a LibreOffice sheet, the address of a web page, and the menus of the menu bar. Fast, takes no screenshot and does not bring the window forward. An application that describes nothing, such as GnuCash, is read with text recognition instead; every text then comes with its position. The application has to be running.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"positions":positions,"image":image}},
          "annotations":{"readOnlyHint":true}},
-        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also in the background and while they move. A displayed text works too; in a list this selects its row. Add #2 to a name for the second control with that name.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button, and checks the result. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it, also in the background. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. Behind another window, a web page may ignore a stroke; look at the result. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window comes to the front while the user is watching. Once the user goes to another window, the steps reach it behind theirs, nothing comes forward and they can keep working.",
-         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. It opens behind the user's window if they are working elsewhere. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Use the real pointer and keyboard for all steps. Only when steps had no effect; what is known to need it, such as hover, asks by itself. If the user is working in another window, they are asked to come and nothing runs until then."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The button on the user's screen, which says that you are working, then goes away at once. Without it that takes 12 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
+        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. Add #2 to a name for the second control with that name.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button, and checks the result. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The screen is reserved for you while you work: the window comes to the front, and the user cannot click or type until you are done.",
+         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Use the real pointer and keyboard for all steps. Only when steps had no effect; what is known to need it, such as hover, uses it by itself."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The user then has the screen and your windows back at once. Without it that takes 8 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
     ]})
 }
 
@@ -227,10 +227,6 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     }
     let ticket = stop::count();
     stop::keep_awake();
-    // Before any question, which takes the keyboard while it is open.
-    let watched = tokio::task::spawn_blocking(watch::user_watches)
-        .await
-        .unwrap_or(false);
     let mut starting = None;
     let mut app = if open {
         let running = find_app(&app)?;
@@ -333,38 +329,32 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     }
     let pid = app.pid;
     let always = steps.is_none();
-    let name = app.name.clone();
     let client = told.name.get().cloned().unwrap_or_else(|| "AI".into());
     let mut result: Result<Value, String> = tokio::task::spawn_blocking(move || {
         let acts = steps.is_some();
-        if front && !watched {
-            watch::call_user(ticket).map_err(|e| format!("Nothing was done. {e}"))?;
-        }
-        let watched = acts && (watched || front);
-        if watched {
+        // The whole screen belongs to the agent, so it always works in front.
+        let _hold = match acts {
+            true => Some(lock::Hold::start(&client, last)?),
+            false => {
+                lock::touch();
+                None
+            }
+        };
+        if acts {
             // Before the window is read, as Electron applications say that they
             // have the focus only after that. The steps check it.
             ax::come_forward(pid);
         }
-        let _chosen = match window {
-            Some(name) => Some(hands::choose_window(pid, &name, watched)?),
-            // The user may have gone to another window of it.
-            None if !watched => hands::stay(pid, watch::window_in(pid), acts)?,
-            None => None,
-        };
-        if watched && !ax::raise_chosen(pid) {
+        let _chosen = window
+            .map(|name| hands::choose_window(pid, &name, acts))
+            .transpose()?;
+        if acts && !ax::raise_chosen(pid) {
             return Err("The chosen window could not be brought to the front.".into());
         }
-        let _call = if acts {
-            Some(watch::Call::start(pid, &name, &client, watched, last))
-        } else {
-            watch::touch();
-            None
-        };
         let _show = show::Session::start(pid, &client);
         let mut result = match steps {
             None => hands::look(pid, positions, Instant::now()),
-            Some(steps) => hands::run(pid, &steps, positions, front, watched, receivers, ticket),
+            Some(steps) => hands::run(pid, &steps, positions, front, receivers, ticket),
         }?;
         if with_image {
             // The steps have already run, so a missing picture is no failure.

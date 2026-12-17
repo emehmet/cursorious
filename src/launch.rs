@@ -1,5 +1,5 @@
-//! Starts an installed application behind the user's own window.
-use crate::{ax, background::Guard, stop};
+//! Starts an installed application.
+use crate::{ax, stop};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_foundation::{NSBundle, NSFileManager, NSString};
 use std::{
@@ -101,12 +101,11 @@ fn running(bundle: &str) -> Option<i32> {
 }
 
 /// Starts it, or asks it for a window if it runs without one, and waits for
-/// that window. The user's window stays in front.
+/// that window. It comes to the front with the first step.
 pub fn open(app: &Installed, ticket: u64) -> Result<i32, String> {
     if let Some(pid) = running(&app.bundle).filter(|pid| ax::window_number(*pid).is_some()) {
         return Ok(pid);
     }
-    let user = ax::focused_pid();
     // An application inherits the environment of whoever starts it. Ours may
     // come from a terminal and hold keys, so only harmless parts are passed on.
     let kept = ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR"];
@@ -121,22 +120,12 @@ pub fn open(app: &Installed, ticket: u64) -> Result<i32, String> {
         return Err(format!("macOS could not start {}.", app.name));
     }
     let until = Instant::now() + WAIT;
-    let mut guard = None;
     while Instant::now() < until {
         stop::keep_awake();
         if stop::count() != ticket {
             return Err("Stopped by the user.".into());
         }
         if let Some(pid) = running(&app.bundle) {
-            if guard.is_none() {
-                // Some applications activate themselves when they start.
-                if let Some(user) = user.filter(|u| *u != pid) {
-                    if ax::has_focus(pid) && !ax::user_switched() {
-                        ax::bring_to_front(user);
-                    }
-                }
-                guard = Some(Guard::start(pid));
-            }
             if ax::window_number(pid).is_some() {
                 return Ok(pid);
             }

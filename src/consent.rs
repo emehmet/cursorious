@@ -86,6 +86,8 @@ pub fn ask(header: &str, message: &str, allow: &str, deny: &str, ticket: u64) ->
 
 /// The same for a question with two good answers: `None` when there was none.
 pub fn answer(header: &str, message: &str, allow: &str, deny: &str, ticket: u64) -> Option<bool> {
+    // Nobody could click the answer.
+    crate::lock::release();
     let escapes = stop::escapes();
     // The application may be showing a question of its own at the same time.
     let header = &format!("Cursorious: {header}");

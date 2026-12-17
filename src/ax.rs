@@ -35,16 +35,12 @@ extern "C" {
     fn AXValueGetTypeID() -> usize;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> Ref;
     fn CGSessionCopyCurrentDictionary() -> Ref;
-    fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
     fn CGRectMakeWithDictionaryRepresentation(dictionary: Ref, out: *mut [f64; 4]) -> u8;
     fn AXValueGetValue(value: Ref, kind: u32, out: *mut c_void) -> u8;
     fn AXValueCreate(kind: u32, value: *const c_void) -> Ref;
     fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
 }
 
-extern "C" {
-    fn kill(pid: i32, signal: i32) -> i32;
-}
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFBooleanTrue: Ref;
@@ -402,6 +398,19 @@ pub fn focused_text(pid: i32) -> Option<String> {
         .flatten()
 }
 
+/// Where the caret is in the focused text, and how much is selected.
+pub fn selection(pid: i32) -> Option<[isize; 2]> {
+    const RANGE: u32 = 4;
+    let element = application(pid)?.get("AXFocusedUIElement")?;
+    let value = element.get("AXSelectedTextRange")?;
+    let mut range = [0isize; 2];
+    unsafe {
+        (value.is(AXValueGetTypeID())
+            && AXValueGetValue(value.0, RANGE, range.as_mut_ptr().cast()) != 0)
+            .then_some(range)
+    }
+}
+
 /// The number of the window an element is in. What a web page holds does not
 /// know it, only what is around the page.
 fn window_around(element: &Cf) -> Option<u32> {
@@ -490,12 +499,6 @@ impl Control {
     }
     pub fn read_value(&self) -> Option<String> {
         self.element.value(self.role)
-    }
-    /// Changes the text without any key press.
-    pub fn set_value(&self, text: &str) {
-        if let (Some(key), Some(text)) = (Cf::text("AXValue"), Cf::text(text)) {
-            unsafe { AXUIElementSetAttributeValue(self.element.0, key.0, text.0) };
-        }
     }
     /// Whether the application still has it. Pages replace a whole list when
     /// one entry of it changes.
@@ -647,39 +650,6 @@ fn open_windows(app: &Cf) -> Vec<(u32, Cf)> {
     list
 }
 
-/// The numbers of all windows of the application, the focused one included.
-pub fn window_numbers(pid: i32) -> Vec<u32> {
-    let Some(app) = application(pid) else {
-        return vec![];
-    };
-    let focused = focused_window(&app).and_then(|w| w.window());
-    let listed = open_windows(&app).into_iter().map(|(number, _)| number);
-    listed.chain(focused).collect()
-}
-
-/// The window the user would type into, whichever one was chosen.
-pub fn focused_number(pid: i32) -> Option<u32> {
-    focused_window(&application(pid)?)?.window()
-}
-
-/// Like `choose`, by the number of the window.
-pub fn choose_number(pid: i32, number: u32) -> Option<Chosen> {
-    let list = open_windows(&application(pid)?);
-    choose(pid, list.iter().position(|(n, _)| *n == number)?)
-}
-
-/// Takes the user to a window, also when it is minimized.
-pub fn show_window(pid: i32, number: Option<u32>) {
-    activate(pid);
-    let _chosen = number.and_then(|number| choose_number(pid, number));
-    raise_chosen(pid);
-}
-
-pub fn is_running(pid: i32) -> bool {
-    // Signal 0 only asks.
-    unsafe { kill(pid, 0) == 0 }
-}
-
 /// Title and whether it is minimized, for every window of the application.
 pub fn windows(pid: i32) -> Vec<(String, bool)> {
     let Some(app) = application(pid) else {
@@ -778,12 +748,6 @@ pub fn has_keys(pid: i32) -> bool {
     number.is_some() && number == window_number(pid)
 }
 
-/// Whether that point of the chosen window is free of other windows of the same
-/// application. Always true when none was chosen.
-pub fn is_clear(pid: i32, x: f64, y: f64) -> bool {
-    with_choice(Some(pid), |_| ()).is_none() || uppermost(pid, x, y) == window_number(pid)
-}
-
 /// The other windows of the application, if one was chosen.
 pub fn others(pid: i32) -> Vec<u32> {
     let list = |c: &Choice| c.known.iter().copied().filter(|n| *n != c.number).collect();
@@ -839,15 +803,6 @@ fn front_window(app: &Cf) -> Option<Cf> {
             list.find(|w| w.flag("AXMinimized") != Some(true))
         }),
     }
-}
-
-/// Owner and level of every window on the screen, front to back.
-fn windows_on_screen() -> Vec<(i64, i64)> {
-    // 1: on-screen windows only. 16: without the desktop.
-    window_list(1 | 16, 0)
-        .into_iter()
-        .map(|w| (w.owner, w.level))
-        .collect()
 }
 
 /// Whether windows of other applications hide the whole window. Chromium stops
@@ -977,61 +932,12 @@ pub fn place_of(number: u32, panel: i64) -> Option<Place> {
     })
 }
 
-/// The title of the window that has the keyboard inside its application.
-pub fn focused_title(pid: i32) -> Option<String> {
-    focused_window(&application(pid)?)?.filled("AXTitle")
-}
-
-/// Which window of the application is uppermost at that point.
-fn uppermost(pid: i32, x: f64, y: f64) -> Option<u32> {
-    let holds =
-        |[left, top, w, h]: [f64; 4]| (left..left + w).contains(&x) && (top..top + h).contains(&y);
-    let mut list = window_list(1 | 16, 0).into_iter();
-    let found = list.find(|w| w.owner == i64::from(pid) && w.visible && holds(w.bounds))?;
-    u32::try_from(found.number).ok()
-}
-
-/// The window that a click at that point reaches. `through` is one that lets
-/// it through.
-pub fn window_at(x: f64, y: f64, through: i64) -> Option<(i32, u32)> {
-    // The window of the Dock covers the whole screen, and is in the way only
-    // where it shows something.
-    const DOCK: i64 = 20;
-    let holds =
-        |[left, top, w, h]: [f64; 4]| (left..left + w).contains(&x) && (top..top + h).contains(&y);
-    let mut dock = None;
-    let found = window_list(1 | 16, 0).into_iter().find(|w| {
-        if !w.visible || w.number == through || !holds(w.bounds) {
-            return false;
-        }
-        if w.level == DOCK {
-            dock = Some(w.owner);
-            return false;
-        }
-        true
-    })?;
-    if dock.is_some() && at(x, y).is_some_and(|(pid, _)| Some(i64::from(pid)) == dock) {
-        return None;
-    }
-    Some((
-        i32::try_from(found.owner).ok()?,
-        u32::try_from(found.number).ok()?,
-    ))
-}
-
 struct Listed {
     owner: i64,
     level: i64,
     number: i64,
     visible: bool,
     bounds: [f64; 4],
-}
-
-/// The application that a window belongs to.
-pub fn window_owner(number: isize) -> Option<i32> {
-    let number = u32::try_from(number).ok().filter(|n| *n != 0)?;
-    // 8: only this window.
-    i32::try_from(window_list(8, number).first()?.owner).ok()
 }
 
 fn window_list(options: u32, window: u32) -> Vec<Listed> {
@@ -1080,80 +986,6 @@ fn window_list(options: u32, window: u32) -> Vec<Listed> {
         .collect()
 }
 
-/// Whether a drag and drop session of this application is on the screen.
-pub fn is_dragging(pid: i32) -> bool {
-    // 500: the level of the dragged picture.
-    windows_on_screen().contains(&(i64::from(pid), 500))
-}
-
-/// The application that has the keyboard focus.
-pub fn focused_pid() -> Option<i32> {
-    Cf::owned(unsafe { AXUIElementCreateSystemWide() })?
-        .get("AXFocusedApplication")?
-        .pid()
-}
-
-/// Puts the user's window back on top if a window of another application has
-/// come above it. Applications raise themselves when they open a dialog, even
-/// in the background. The keyboard focus has not moved, so only the order is
-/// restored. Everything slow is prepared beforehand.
-pub struct Order {
-    target: (i64, i64),
-    user: i32,
-    app: Cf,
-    window: Cf,
-    raise: Cf,
-    front: Cf,
-}
-
-/// Whether someone has just clicked or used Command, as in Command-Tab. Only
-/// the real mouse and keyboard count, not what is sent to one process.
-pub fn user_switched() -> bool {
-    // 1: the state of the hardware. 1: left button down. 12: modifier keys.
-    [1, 12]
-        .iter()
-        .any(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(1, *kind) } < 0.7)
-}
-
-impl Order {
-    pub fn of(target: i32) -> Option<Self> {
-        let user = focused_pid().filter(|user| *user != target)?;
-        let app = application(user)?;
-        Some(Self {
-            target: (i64::from(target), 0),
-            user,
-            window: front_window(&app)?,
-            app,
-            raise: Cf::text("AXRaise")?,
-            front: Cf::text("AXFrontmost")?,
-        })
-    }
-    /// False when the user has gone to that application themselves. Then there
-    /// is nothing to restore any more.
-    pub fn restore(&self) -> bool {
-        let user = (i64::from(self.user), 0);
-        let first = windows_on_screen()
-            .into_iter()
-            .find(|w| *w == self.target || *w == user);
-        if first != Some(self.target) {
-            return true;
-        }
-        if has_focus(self.user) {
-            unsafe { AXUIElementPerformAction(self.window.0, self.raise.0) };
-            return true;
-        }
-        if user_switched() {
-            return false;
-        }
-        // The application has activated itself, as Finder does now and then
-        // after a drop.
-        if focused_pid().map(i64::from) == Some(self.target.0) {
-            unsafe { AXUIElementSetAttributeValue(self.app.0, self.front.0, kCFBooleanTrue) };
-        }
-        true
-    }
-}
-
 /// The element at the point or around it that has one of these roles.
 fn around(pid: i32, x: f64, y: f64, roles: &[&str]) -> Option<Cf> {
     let mut node = inside(pid, x, y)?.element;
@@ -1166,44 +998,9 @@ fn around(pid: i32, x: f64, y: f64, roles: &[&str]) -> Option<Cf> {
     None
 }
 
-/// Whether the point is on an item that is moved by drag and drop.
-pub fn is_list_item(pid: i32, x: f64, y: f64) -> bool {
-    around(pid, x, y, &["AXRow", "AXTable", "AXOutline", "AXList"]).is_some()
-}
-
-/// Whether the point is in a web page, also one of an Electron application.
-pub fn is_page(pid: i32, x: f64, y: f64) -> bool {
-    let mut node = inside(pid, x, y).map(|c| c.element);
-    for _ in 0..100 {
-        let Some(element) = node else { break };
-        if element.string("AXRole").as_deref() == Some("AXWebArea") {
-            return true;
-        }
-        node = element.get("AXParent");
-    }
-    false
-}
-
-/// Selects the row of a list at that point without a click. False when the list
-/// does not take it. A click would let the application come to the front with
-/// the next thing it shows.
-pub fn select_row(pid: i32, x: f64, y: f64) -> bool {
-    let (Some(row), Some(key)) = (around(pid, x, y, &["AXRow"]), Cf::text("AXSelected")) else {
-        return false;
-    };
-    let set = unsafe { AXUIElementSetAttributeValue(row.0, key.0, kCFBooleanTrue) } == OK;
-    set && row.flag("AXSelected") == Some(true)
-}
-
 /// The whole row of a list at that point.
 pub fn row_rect(pid: i32, x: f64, y: f64) -> Option<Rect> {
     around(pid, x, y, &["AXRow"])?.rect()
-}
-
-/// Whether the application itself believes that it is the active one. `None`
-/// when it does not answer.
-pub fn believes_active(pid: i32) -> Option<bool> {
-    application(pid)?.flag("AXFrontmost")
 }
 
 /// Electron applications and browsers describe their pages only when they are

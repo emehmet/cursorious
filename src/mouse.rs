@@ -1,7 +1,16 @@
 //! Pointer events that carry their own position and click count. A library that
 //! reads the current pointer position may click where the pointer used to be,
 //! and may take two quick clicks in different places for a double click.
-use std::{ffi::c_void, ptr, thread::sleep, time::Duration};
+use std::{
+    ffi::c_void,
+    ptr,
+    sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Mutex,
+    },
+    thread::sleep,
+    time::Duration,
+};
 
 type Ref = *const c_void;
 #[repr(C)]
@@ -63,6 +72,48 @@ pub fn location() -> Option<(f64, f64)> {
     }
 }
 
+/// The pointer belongs to the user. This is where it was before a step took it,
+/// and where the step has left it.
+static LOAN: Mutex<Option<[(f64, f64); 2]>> = Mutex::new(None);
+/// A step is using it just now.
+static IN_USE: AtomicBool = AtomicBool::new(false);
+
+fn loan() -> std::sync::MutexGuard<'static, Option<[(f64, f64); 2]>> {
+    LOAN.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// Until it is given back, moves of the user reach no application.
+pub fn is_in_use() -> bool {
+    IN_USE.load(SeqCst)
+}
+/// Takes the pointer somewhere.
+pub fn borrow(at: (f64, f64)) -> Result<(), String> {
+    let now = location().unwrap_or(at);
+    let home = loan().map_or(now, |[home, _]| home);
+    *loan() = Some([home, at]);
+    IN_USE.store(true, SeqCst);
+    move_to(at)
+}
+/// The user's hand may have gone on meanwhile, so the pointer goes as far from
+/// its old place as it is now from where the step has left it.
+fn back([home, left]: [(f64, f64); 2], now: (f64, f64)) -> (f64, f64) {
+    (home.0 + now.0 - left.0, home.1 + now.1 - left.1)
+}
+pub fn give_back() {
+    if let (Some(loan), Some(now)) = (loan().take(), location()) {
+        let in_use = is_in_use();
+        let to = back(loan, now);
+        // Once a step has left it somewhere, the user may have taken it along.
+        if in_use || (to.0 - loan[0].0).hypot(to.1 - loan[0].1) < 3.0 {
+            let _ = post(MOVED, to, 0);
+        }
+    }
+    IN_USE.store(false, SeqCst);
+}
+/// Leaves it there for now, as hovering shows something only that long.
+pub fn rest() {
+    IN_USE.store(false, SeqCst);
+}
+
 /// Moves and waits until the pointer has arrived.
 pub fn move_to(at: (f64, f64)) -> Result<(), String> {
     // The user may be moving the mouse just now, so it is sent there again.
@@ -81,8 +132,22 @@ pub fn press(at: (f64, f64), clicks: i64) -> Result<(), String> {
     post(DOWN, at, clicks)
 }
 pub fn drag_to(at: (f64, f64)) -> Result<(), String> {
+    if let Some([_, left]) = loan().as_mut() {
+        *left = at;
+    }
     post(DRAGGED, at, 1)
 }
 pub fn release(at: (f64, f64), clicks: i64) -> Result<(), String> {
     post(UP, at, clicks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_pointer_comes_back_with_what_the_hand_has_added() {
+        let loan = [(100.0, 100.0), (500.0, 400.0)];
+        assert_eq!(back(loan, (500.0, 400.0)), (100.0, 100.0));
+        assert_eq!(back(loan, (510.0, 395.0)), (110.0, 95.0));
+    }
 }

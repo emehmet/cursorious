@@ -3,22 +3,20 @@
 compile_error!("Cursorious runs on macOS only.");
 
 mod ax;
-mod background;
 mod consent;
-mod cover;
-mod focus_guard;
+mod direct;
 mod hands;
 mod image;
 mod keys;
 mod launch;
+mod lock;
 mod mouse;
 mod notes;
 mod policy;
 mod server;
-mod shield;
 mod show;
 mod stop;
-mod watch;
+mod tap;
 
 use objc2::{
     define_class, msg_send, rc::Retained, runtime::AnyObject, sel, MainThreadMarker, MainThreadOnly,

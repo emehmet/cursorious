@@ -24,110 +24,41 @@ tool calls themselves, without the time your agent needs to think.
 | Press 7 Calculator keys and read the result | 1 | about 0.2 s |
 | Draw a clock with 12 numbers in Pinta | 1 | 1.8 s |
 
-## Watch it, or do something else
+## The screen is the agent's while it works
 
-Work begins in front, so you see what the agent does. While you watch, every
-window it goes to comes to the front as well. A small button shows that it is
-working.
+While the agent works, the whole screen is reserved for it. A sign at the bottom
+says so. Your clicks and keys reach no application, so nothing of yours ends up
+among its steps, and a click brings a warning. **Press Esc twice or click Stop** to
+end it at once. This also withdraws all approvals.
 
-Go to another window at any time, also in the middle of a call. The agent then
-goes on behind it and nothing comes forward. This includes another window of the
-same application: if the agent works in one document and you write in a second
-one, it stays with its own.
+The screen stays reserved between two calls, while the agent thinks. It is yours
+again as soon as the agent says that a call is its last, when Cursorious asks you
+something, and otherwise eight seconds after the last call. The window for forcing
+an application to quit still opens with Command, Option and Escape. Cursorious
+holds your input back itself and keeps none of it, so if it quits, macOS gives the
+input back.
 
-The button stays on the screen until the work is done:
+The agent has a pointer of its own, and yours stays free to reach the Stop button.
+Clicks and scrolling go right to the window. A few things need the real pointer:
+dragging, hovering, opening a menu button at a point, Pinta and LibreOffice. A step borrows it then and puts it back, with whatever your hand
+has added meanwhile.
 
-- **Click it** to go to the window the agent is using at that moment.
-- **Drag it** to wherever it does not bother you. It remembers the place.
-- **The red part stops** the agent, like pressing Esc twice.
-- If a step needs the front, the button turns orange and waits up to 30 seconds
-  for you. Once you come, the work goes on with that step. Otherwise the step is
-  not done and the agent is told so.
+Other applications may ignore input that is sent to their window, and macOS does
+not tell. Cursorious looks at what the window describes afterwards. If scrolling
+changed nothing, it uses the real pointer. A click is never repeated on its own, as
+it may have done something that does not show. The agent is told and can send it
+again with `"front": true`, which uses the real pointer. Once the same step works
+that way, Cursorious remembers the application until it quits.
 
-The agent can say which call is its last, and the button goes away at once.
-Otherwise it goes after 12 seconds without a call, and comes back if the agent
-was only thinking. If you have left, calls within the next two minutes still stay
-behind your window. After that, new work begins in front again.
-
-**The windows the agent works in are locked for you** as long as the button shows.
-What you click, scroll or type there would end up among its steps, so it reaches
-nothing, and the button says who is working. If the agent uses three windows, all
-three are locked. Everything else stays yours: other windows, also of the same
-application, the menu bar, the Dock, Command-Tab and the button. A click on a
-locked window behind others only brings it forward. Password fields take your
-keys, as the agent never fills them. Esc twice or the red part of the button
-unlocks everything at once, and so does the end of the work.
-
-The lock is an event listener of Cursorious that looks at clicks and key presses
-and keeps nothing. It exists only while the agent works. If Cursorious ends in any
-way, macOS removes it.
-
-## Works behind your window
-
-If you are in another window, Cursorious leaves the application where it is. Fields are
-filled, items chosen and buttons pressed in the background: your pointer does
-not move, your keyboard focus stays where it is and your clipboard is not
-touched. An application may still raise itself. Then your window is put back on
-top at once, and if the keyboard was taken too, the focus returns within a
-fraction of a second, unless you went there yourself.
-
-macOS lets an application come forward with a dialog when your pointer happens
-to rest over one of its windows. So while a step may open a dialog, Cursorious
-puts a small clear window, 24 points wide, under your pointer. That is usually
-very short, and at most about 1.5 seconds if the application does not answer. A
-click of yours in exactly that spot and moment is lost.
-
-Some things have limits there, and the agent is told so:
-
-- **Drag and drop** works while both points are visible on the screen. macOS
-  drops on the topmost window at that point, so nothing may cover it. While an
-  item is dragged, Cursorious listens for the notice that the keyboard was taken
-  from your application, and gives it back. It does not see what you type.
-- **Free strokes in web pages**, also in Electron applications, need the front. A
-  page in the background sees only where a drag begins and ends. A stroke with
-  more than two points asks you to come. After one with two points the agent is
-  told to check the result. Forms, lists and drag and drop work there.
-- **Hovering** needs the real pointer and the window in front, so it asks you to
-  come.
-- **Two windows of one application** share its keyboard. If you are in one of
-  them, the agent can press controls and fill fields by name in the other, but it
-  does not type, click a point, scroll or use the menu bar there.
-- **LibreOffice** ignores the pointer in the background. Clicking a point,
-  dragging and scrolling ask you to come. Cells, sheets and menus still work there
-  by name, because Cursorious uses the keyboard for them.
-- **Pinta** ignores all background input, so clicking, drawing and typing ask you
-  to come.
-- **Any other application** may ignore the pointer there too, and macOS does not
-  tell. Cursorious looks at what the window describes after a background click,
-  drag or scroll. If scrolling changed nothing in either direction, it asks you to
-  come. A click is never repeated on its own, as it may have done something that
-  does not show. The agent is told and can send it again with `"front": true`.
-  Once the same step works in front, Cursorious remembers the application and asks
-  right away, until it quits. Windows that describe nothing cannot be judged this
-  way.
-
-A page of a browser or an Electron application that other windows cover completely
-sleeps: it describes nothing and takes no keys. Its window then moves for a
-moment to a free spot of the screen and goes back, without changing the order of
-the windows. If there is no free spot, as next to a full-screen application, the
-agent is told to ask you to let a part of the window show.
-
-In a run of three minutes, an Electron form was filled and an entry chosen in 43
-rounds while the user switched between two other applications. All 43 were
-right, the window was fully covered each time and never came to the front.
+Up to version 0.14 the agent could also work behind your window. That is gone.
+`look` still reads a window without bringing it forward.
 
 ### See where it works
 
 A frame marks the window the agent is using, and a second pointer with the name
 of the agent glides to what it presses. Both are only a drawing: they take no
-clicks and no keyboard, and your own pointer stays where it is. The drawing
-stands directly above its window, so a window of yours that covers it covers the
-drawing too. It disappears about four seconds after the last call, or at once
+clicks and no keyboard. The drawing disappears about four seconds after the last call, or at once
 when you press Esc twice. "Show its window and pointer" in the menu turns it off.
-
-In front, some steps need the real pointer, such as a click at a point or a drag.
-The pointer of the agent shows there as well, and yours goes back to where it was
-right after the step, unless you are moving it.
 
 No step waits for the drawing. Filling a form took 663 ms without it and 666 ms
 with it, two clicks 755 and 742 ms (medians of six).
@@ -137,8 +68,11 @@ with it, two clicks 755 and 742 ms (medians of six).
 We ran tasks of
 [Cua Driver Bench](https://github.com/trycua/cua/tree/main/libs/cua-driver-bench)
 with its own test app, prompts, checkers and witness, and Claude Sonnet 5.5 as
-the model. In the background test a simulated user types in another window, and
-a run only passes if that user is not disturbed in any of eight ways. We used a
+the model. **These runs are from versions 0.5 to 0.8, which worked behind the window
+of the user.** This version reserves the screen instead, so the column about the
+user no longer applies to it, and the tasks have not been repeated. In that test a
+simulated user types in another window, and a run only passes if that user is not
+disturbed in any of eight ways. We used a
 small runner of our own, with the approval questions off and window pictures on,
 so this is not an official result.
 
@@ -226,13 +160,12 @@ titles of the menus are listed too.
 stops at the first problem and says which step failed. If the window shows the
 same as before, the answer says so under `unchanged`. A control or text that has
 been scrolled out of view is scrolled into view first. With `"open": true` it
-starts the application first, behind your window, if it is not running or has no
+starts the application first, if it is not running or has no
 window. Only installed applications can be started, not one in a download folder.
 
 When an application has several windows, the answer lists their titles under
 `windows`. Both tools take `"window": "notes.txt"` to work with one of them. Text
-and keys go to that window only. A click is refused where another window of the
-same application covers the point; pressing by name still works there.
+and keys go to that window only.
 
 ```json
 {
@@ -358,8 +291,8 @@ No notes were used in the benchmark runs above.
 - Some applications, Pinta among them, do not describe their controls to macOS.
   There the agent needs window pictures.
 - The screen has to be unlocked.
-- Background input uses functions that Apple does not document. A macOS update
-  can break them; Cursorious then refuses instead of disturbing you.
+- Input that is sent to a window uses functions that Apple does not document. A
+  macOS update can break them. The real pointer still works then.
 - Only tested on one Mac so far. Windows and Linux are not supported.
 
 ## Development
@@ -372,14 +305,12 @@ cargo clippy --all-targets -- -D warnings
 | File | Purpose |
 |---|---|
 | `src/ax.rs` | Reads windows and presses controls through Accessibility |
-| `src/background.rs` | Input for a window behind the user's own |
+| `src/direct.rs` | Input for one window, without the real pointer |
 | `src/show.rs` | The frame and the pointer of the agent |
-| `src/watch.rs` | Whether the user is watching, and the button for when they are not |
-| `src/cover.rs` | Keeps an application in the background when it opens a dialog |
-| `src/shield.rs` | Keeps the user's input out of the windows the agent works in |
-| `src/focus_guard.rs` | Gives the keyboard back during a background drag |
+| `src/lock.rs` | Reserves the screen while the agent works |
+| `src/tap.rs` | Holds the user's clicks and keys back |
 | `src/hands.rs` | Runs the steps of a call |
-| `src/launch.rs` | Starts an application in the background |
+| `src/launch.rs` | Starts an application |
 | `src/image.rs` | Optional window pictures and the text in them |
 | `src/mouse.rs` | Pointer events |
 | `src/notes.rs` | The user's notes for single applications |
@@ -391,7 +322,7 @@ cargo clippy --all-targets -- -D warnings
 ## License
 
 [MIT](LICENSE). Parts are derived from OpenDive, copyright its contributors, and
-the way background input is delivered follows
+the way input is delivered to a window follows
 [Cua Driver](https://github.com/trycua/cua/tree/main/libs/cua-driver), copyright
 Cua AI, Inc. Both are also under MIT.
 

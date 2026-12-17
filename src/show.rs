@@ -8,10 +8,11 @@ use crate::ax::{self, Rect};
 use dispatch2::DispatchQueue;
 use objc2::{define_class, msg_send, rc::Retained, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSFont, NSPanel, NSScreen, NSView, NSWindowCollectionBehavior,
-    NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
+    NSBackingStoreType, NSColor, NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSPanel,
+    NSScreen, NSView, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWorkspace,
 };
-use objc2_core_foundation::{CFType, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFRetained, CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
 use objc2_foundation::{ns_string, NSNumber, NSPoint, NSRect, NSSize, NSString, NSUserDefaults};
 use objc2_quartz_core::{
@@ -95,11 +96,6 @@ impl Drop for Session {
     fn drop(&mut self) {
         tell(News::Rest);
     }
-}
-
-/// The window the pointer is drawn in. Clicks go through it.
-pub fn panel() -> i64 {
-    PANEL.load(SeqCst)
 }
 
 /// Whether a drawing is wanted, so that nobody measures anything for nothing.
@@ -255,6 +251,47 @@ pub fn change(seconds: f64, work: impl FnOnce()) {
     CATransaction::setAnimationDuration(seconds);
     work();
     CATransaction::commit();
+}
+
+pub fn color(r: f64, g: f64, b: f64, a: f64) -> CFRetained<CGColor> {
+    CGColor::new_srgb(r, g, b, a)
+}
+
+pub fn label(text: &str, size: f64, strong: bool) -> (Retained<CATextLayer>, CGSize) {
+    let layer = CATextLayer::layer();
+    let weight = unsafe {
+        match strong {
+            true => NSFontWeightSemibold,
+            false => NSFontWeightMedium,
+        }
+    };
+    let font = NSFont::systemFontOfSize_weight(size, weight);
+    // An NSFont is a CTFont as well.
+    unsafe { layer.setFont(Some(&*Retained::as_ptr(&font).cast::<CFType>())) };
+    layer.setFontSize(size);
+    layer.setForegroundColor(Some(&color(1.0, 1.0, 1.0, 1.0)));
+    layer.setContentsScale(2.0);
+    unsafe { layer.setString(Some(NSString::from_str(text).as_ref())) };
+    let size = layer.preferredFrameSize();
+    (layer, size)
+}
+
+pub fn still() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+pub fn repeat(layer: &CALayer, key: &str, from: f64, to: f64, seconds: f64, delay: f64) {
+    let key = NSString::from_str(key);
+    let motion = CABasicAnimation::animationWithKeyPath(Some(&key));
+    unsafe {
+        motion.setFromValue(Some(NSNumber::new_f64(from).as_ref()));
+        motion.setToValue(Some(NSNumber::new_f64(to).as_ref()));
+    }
+    motion.setDuration(seconds);
+    motion.setTimeOffset(delay);
+    motion.setAutoreverses(true);
+    motion.setRepeatCount(f32::INFINITY);
+    layer.addAnimation_forKey(&motion, Some(&key));
 }
 
 /// A panel that nobody can click, and the layer to draw on.
