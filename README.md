@@ -54,6 +54,18 @@ Some things have limits there, and the agent is told so:
 - Some applications, Pinta among them, ignore background input and need the front
   too.
 
+### See where it works
+
+A frame marks the window the agent is using, and a second pointer with the name
+of the agent glides to what it presses. Both are only a drawing: they take no
+clicks and no keyboard, and your own pointer stays where it is. The drawing
+stands directly above its window, so a window of yours that covers it covers the
+drawing too. It disappears about four seconds after the last call, or at once
+when you press Esc twice. "Show its window and pointer" in the menu turns it off.
+
+No step waits for the drawing. Filling a form took 663 ms without it and 666 ms
+with it, two clicks 755 and 742 ms (medians of six).
+
 ## How reliable
 
 We ran tasks of
@@ -295,6 +307,7 @@ cargo clippy --all-targets -- -D warnings
 |---|---|
 | `src/ax.rs` | Reads windows and presses controls through Accessibility |
 | `src/background.rs` | Input for a window behind the user's own |
+| `src/show.rs` | The frame and the pointer of the agent |
 | `src/cover.rs` | Keeps an application in the background when it opens a dialog |
 | `src/focus_guard.rs` | Gives the keyboard back during a background drag |
 | `src/hands.rs` | Runs the steps of a call |

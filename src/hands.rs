@@ -4,7 +4,7 @@ use crate::{
     background::{Active, Guard, Target},
     consent,
     cover::Cover,
-    image, keys, mouse, policy, stop,
+    image, keys, mouse, policy, show, stop,
 };
 use enigo::{Axis, Direction, Enigo, Keyboard, Mouse, Settings};
 use objc2_app_kit::NSRunningApplication;
@@ -919,6 +919,7 @@ impl Hands {
             if self.office {
                 return Err(DEAF.into());
             }
+            show::point(self.pid, at, true);
             let _cover = Cover::over(self.pid);
             let found = ax::inside(self.pid, at.0, at.1);
             if let Some(control) = found.filter(|_| !checked) {
@@ -1000,6 +1001,7 @@ impl Hands {
                     (ax + (bx - ax) * t, ay + (by - ay) * t)
                 }));
             }
+            show::path(&fine);
             return target.drag(&fine, receiver, || self.check());
         }
         self.front()?;
@@ -1068,12 +1070,24 @@ impl Hands {
 
     /// Goes to a cell of the sheet, or to one of another sheet.
     fn go_to(&mut self, address: &str) -> Result<(), String> {
-        self.cells(&[(address.to_string(), None)])
+        self.cells(&[(address.to_string(), None)], |_| None)
+    }
+
+    /// Shows the user which control is used now.
+    fn show(&self, control: &Control, press: bool) {
+        if let Some(rect) = show::active().then(|| control.rect()).flatten() {
+            show::point(self.pid, rect.center(), press);
+        }
     }
 
     /// Writes into cells of LibreOffice the way a person at the keyboard does:
     /// over the box that holds the address of the cell.
-    fn cells(&mut self, cells: &[(String, Option<String>)]) -> Result<(), String> {
+    /// `place`: where a cell is, for the user to see.
+    fn cells(
+        &mut self,
+        cells: &[(String, Option<String>)],
+        place: impl Fn(&str) -> Option<Rect>,
+    ) -> Result<(), String> {
         let shortcut = |combo: &str| keys::to_code(&keys::parse(combo)?);
         let (to_box, flags) = shortcut("cmd+shift+t")?;
         let (select_all, command) = shortcut("cmd+a")?;
@@ -1100,6 +1114,9 @@ impl Hands {
         let _active = self.keyboard(&target)?;
         for (address, text) in cells {
             self.check()?;
+            if let Some(rect) = show::active().then(|| place(address)).flatten() {
+                show::point(self.pid, rect.center(), false);
+            }
             let there = || ax::focused_cell(self.pid);
             let in_box = || ax::focused_text(self.pid);
             target.tap(to_box, flags)?;
@@ -1158,7 +1175,9 @@ impl Hands {
             .iter()
             .map(|c| (c.name(), c.value.clone()))
             .collect();
-        self.cells(&cells)?;
+        self.cells(&cells, |address| {
+            window.cells.iter().find(|c| c.name() == address)?.rect()
+        })?;
         // Writing far to the right has scrolled the sheet. Back to the beginning
         // of the first row, so that the rows can be read and checked.
         let first = cells.iter().filter_map(|(n, _)| ax::cell_address(n)).min();
@@ -1266,6 +1285,7 @@ impl Hands {
         if field.rect().is_none() && field.reveal() {
             self.wait_for(|| field.rect().is_some())?;
         }
+        self.show(field, false);
         // Held until the field is done. Some pages drop the focus of a field
         // when their window stops being active.
         let mut active = behind.map(|t| t.focus()).transpose()?;
@@ -1334,6 +1354,7 @@ impl Hands {
         if shows(button) {
             return Ok(());
         }
+        self.show(button, true);
         let _active = target.focus()?;
         button.request_focus();
         if !self.wait_for(|| button.is_focused(self.pid))? {
@@ -1519,6 +1540,9 @@ impl Hands {
                         .map_err(|e| format!("{e} {done}"))?
                         .center();
                     let cover = self.behind()?.map(|_| Cover::over(self.pid));
+                    if cover.is_some() {
+                        show::point(self.pid, at, true);
+                    }
                     if cover.is_none() || !ax::select_row(self.pid, at.0, at.1) {
                         self.click(at, 1, false)
                             .map_err(|e| format!("{e} {done}"))?;
@@ -1541,6 +1565,7 @@ impl Hands {
                 *window = settled(self.pid)?;
                 continue;
             }
+            self.show(control, true);
             let cover = self.behind()?.map(|_| Cover::over(self.pid));
             let pressed = control.press();
             drop(cover);

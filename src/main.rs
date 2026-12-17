@@ -15,6 +15,7 @@ mod mouse;
 mod notes;
 mod policy;
 mod server;
+mod show;
 mod stop;
 
 use objc2::{
@@ -58,6 +59,10 @@ define_class!(
         fn toggle_images(&self, _sender: Option<&AnyObject>) {
             image::toggle();
         }
+        #[unsafe(method(toggleShow:))]
+        fn toggle_show(&self, _sender: Option<&AnyObject>) {
+            show::toggle();
+        }
         #[unsafe(method(editNotes:))]
         fn edit_notes(&self, _sender: Option<&AnyObject>) {
             std::thread::spawn(notes::edit);
@@ -70,6 +75,9 @@ define_class!(
             }
             if item.action() == Some(sel!(toggleImages:)) {
                 item.setState(image::enabled() as isize);
+            }
+            if item.action() == Some(sel!(toggleShow:)) {
+                item.setState(show::enabled() as isize);
             }
             true
         }
@@ -121,11 +129,12 @@ fn main() {
         ns_string!("Answering an MCP client"),
     );
 
-    let (stop_title, allow_title, image_title, notes_title, quit_title) = if turkish() {
+    let (stop_title, allow_title, image_title, show_title, notes_title, quit_title) = if turkish() {
         (
             "Durdur ve izinleri geri al (Esc Esc)",
             "Hepsine izin ver, sorma",
             "Pencere görüntüsüne izin ver",
+            "Çalıştığı pencereyi ve imlecini göster",
             "Uygulama notlarını düzenle…",
             "Cursorious’tan Çık",
         )
@@ -134,6 +143,7 @@ fn main() {
             "Stop and withdraw approvals (Esc Esc)",
             "Allow everything, don’t ask",
             "Allow window pictures",
+            "Show its window and pointer",
             "Edit app notes…",
             "Quit Cursorious",
         )
@@ -157,6 +167,9 @@ fn main() {
     let image_item = item(image_title, sel!(toggleImages:));
     unsafe { image_item.setTarget(Some(&target)) };
     menu.addItem(&image_item);
+    let show_item = item(show_title, sel!(toggleShow:));
+    unsafe { show_item.setTarget(Some(&target)) };
+    menu.addItem(&show_item);
     let notes_item = item(notes_title, sel!(editNotes:));
     unsafe { notes_item.setTarget(Some(&target)) };
     menu.addItem(&notes_item);

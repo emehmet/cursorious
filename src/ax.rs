@@ -763,7 +763,8 @@ pub fn is_covered(pid: i32) -> bool {
     for w in window_list(1 | 16, 0) {
         let [left, top, width, height] = w.bounds;
         if w.number != i64::from(number) {
-            if w.level == 0 && w.visible {
+            // Our own drawing is clear and hides nothing.
+            if w.level == 0 && w.visible && w.owner != i64::from(std::process::id()) {
                 above.push(w.bounds);
             }
             continue;
@@ -779,6 +780,29 @@ pub fn is_covered(pid: i32) -> bool {
         return points(top, height).all(|y| points(left, width).all(|x| hidden(x, y)));
     }
     false
+}
+
+/// Where a window is on the screen.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Place {
+    pub number: i64,
+    pub level: i64,
+    pub rect: Rect,
+    /// The panel stands directly above it.
+    pub below_panel: bool,
+}
+
+/// `None` when nothing of it is on the screen.
+pub fn place_of(number: u32, panel: i64) -> Option<Place> {
+    let list = window_list(1 | 16, 0);
+    let i = list.iter().position(|w| w.number == i64::from(number))?;
+    let [x, y, w, h] = list[i].bounds;
+    Some(Place {
+        number: list[i].number,
+        level: list[i].level,
+        rect: Rect { x, y, w, h },
+        below_panel: i > 0 && list[i - 1].number == panel,
+    })
 }
 
 /// The title of the window that has the keyboard inside its application.

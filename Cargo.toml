@@ -1,6 +1,6 @@
 [package]
 name = "cursorious"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 description = "Fast, approval-based macOS control for AI agents, as an MCP server."
 license = "MIT"
@@ -16,6 +16,7 @@ objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-foundation = "0.3"
+objc2-quartz-core = "0.3"
 objc2-screen-capture-kit = "0.3"
 objc2-vision = { version = "0.3", default-features = false, features = ["std", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes", "objc2-core-foundation", "objc2-core-graphics"] }
 serde = { version = "1", features = ["derive"] }
