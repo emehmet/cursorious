@@ -1,5 +1,6 @@
 //! macOS Accessibility: reading a window and pressing its controls without
 //! moving the pointer. Derived from OpenDive.
+use objc2_core_foundation::CGRect;
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -37,6 +38,8 @@ extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
     fn CGRectMakeWithDictionaryRepresentation(dictionary: Ref, out: *mut [f64; 4]) -> u8;
     fn AXValueGetValue(value: Ref, kind: u32, out: *mut c_void) -> u8;
+    fn AXValueCreate(kind: u32, value: *const c_void) -> Ref;
+    fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -172,6 +175,14 @@ impl Cf {
         };
         let (Pair(x, y), Pair(w, h)) = (read("AXPosition", 1)?, read("AXSize", 2)?);
         (w > 1.0 && h > 1.0).then_some(Rect { x, y, w, h })
+    }
+    fn move_to(&self, x: f64, y: f64) -> bool {
+        let at = Pair(x, y);
+        let at = Cf::owned(unsafe { AXValueCreate(1, (&at as *const Pair).cast()) });
+        let (Some(key), Some(at)) = (Cf::text("AXPosition"), at) else {
+            return false;
+        };
+        unsafe { AXUIElementSetAttributeValue(self.0, key.0, at.0) == OK }
     }
     fn reveal(&self) -> bool {
         Cf::text("AXScrollToVisible")
@@ -780,6 +791,81 @@ pub fn is_covered(pid: i32) -> bool {
         return points(top, height).all(|y| points(left, width).all(|x| hidden(x, y)));
     }
     false
+}
+
+/// Points of the screens that no window covers, well apart from each other.
+fn free_points() -> Vec<(f64, f64)> {
+    const STEP: f64 = 24.0;
+    let mut displays = [0u32; 8];
+    let mut count = 0;
+    unsafe { CGGetActiveDisplayList(8, displays.as_mut_ptr(), &mut count) };
+    let windows: Vec<[f64; 4]> = window_list(1 | 16, 0)
+        .into_iter()
+        .filter(|w| w.level == 0 && w.visible && w.owner != i64::from(std::process::id()))
+        .map(|w| w.bounds)
+        .collect();
+    let free = |x: f64, y: f64| {
+        !windows
+            .iter()
+            .any(|[l, t, w, h]| x >= *l && y >= *t && x < l + w && y < t + h)
+    };
+    let mut points: Vec<(f64, f64)> = Vec::new();
+    for display in &displays[..count as usize] {
+        let CGRect { origin, size } = objc2_core_graphics::CGDisplayBounds(*display);
+        let (left, top, width, height) = (origin.x, origin.y, size.width, size.height);
+        // Below the menu bar.
+        for row in 2..(height / STEP) as u32 {
+            for column in 1..(width / STEP) as u32 {
+                let x = left + STEP * f64::from(column);
+                let y = top + STEP * f64::from(row);
+                let room = free(x, y) && free(x + STEP / 2.0, y + STEP / 2.0);
+                let apart = |(a, b): &(f64, f64)| (a - x).abs().max((b - y).abs()) > 300.0;
+                if room && points.iter().all(apart) {
+                    points.push((x, y));
+                }
+            }
+        }
+    }
+    points
+}
+
+/// A window that was moved goes back when this is dropped.
+pub struct Glimpse {
+    window: Cf,
+    home: (f64, f64),
+    now: (f64, f64),
+}
+impl Drop for Glimpse {
+    fn drop(&mut self) {
+        // Unless the user has moved it in the meantime.
+        if self.window.rect().is_some_and(|r| (r.x, r.y) == self.now) {
+            self.window.move_to(self.home.0, self.home.1);
+        }
+    }
+}
+
+/// Chromium puts a page to sleep while other windows cover it completely. This
+/// moves the window to where a bit of it shows between the windows of the user.
+/// Their order does not change. `None` when there is no such place.
+pub fn glimpse(pid: i32) -> Option<Glimpse> {
+    let window = front_window(&application(pid)?)?;
+    let home = window.rect()?;
+    let home = (home.x, home.y);
+    let now = home;
+    let mut glimpse = Glimpse { window, home, now };
+    for (x, y) in free_points().into_iter().take(4) {
+        if !glimpse.window.move_to(x - 12.0, y - 12.0) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        // macOS keeps the title bar on the screen, so it may stand elsewhere.
+        let rect = glimpse.window.rect()?;
+        glimpse.now = (rect.x, rect.y);
+        if !is_covered(pid) {
+            return Some(glimpse);
+        }
+    }
+    None
 }
 
 /// Where a window is on the screen.

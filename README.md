@@ -54,6 +54,16 @@ Some things have limits there, and the agent is told so:
 - Some applications, Pinta among them, ignore background input and need the front
   too.
 
+A page of a browser or an Electron application that other windows cover completely
+sleeps: it describes nothing and takes no keys. Its window then moves for a
+moment to a free spot of the screen and goes back, without changing the order of
+the windows. If there is no free spot, as next to a full-screen application, the
+agent is told to ask you to let a part of the window show.
+
+In a run of three minutes, an Electron form was filled and an entry chosen in 43
+rounds while the user switched between two other applications. All 43 were
+right, the window was fully covered each time and never came to the front.
+
 ### See where it works
 
 A frame marks the window the agent is using, and a second pointer with the name

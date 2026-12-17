@@ -268,6 +268,9 @@ fn report(pid: i32, window: &Window, positions: bool, started: Instant) -> Value
     if window.seen {
         result["menus"] = json!(ax::menus(pid));
     }
+    if is_silent(window, is_browser(&bundle(pid))) && is_chromium(pid) && ax::is_covered(pid) {
+        result["note"] = json!("Other windows have covered this one completely since its page was loaded, and such a page describes nothing. Ask the user to let a part of the window show once, or send \"front\": true if that does not disturb them.");
+    }
     result
 }
 
@@ -475,24 +478,48 @@ fn is_browser(bundle: &str) -> bool {
     BROWSERS.iter().any(|b| bundle.starts_with(b))
 }
 
+/// Whether its windows are web pages drawn by Chromium.
+fn is_chromium(pid: i32) -> bool {
+    let electron = || {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+        let path = app.bundleURL()?.path()?.to_string();
+        let frameworks = std::path::Path::new(&path).join("Contents/Frameworks");
+        Some(frameworks.join("Electron Framework.framework").exists())
+    };
+    is_browser(&bundle(pid)) || electron() == Some(true)
+}
+
+/// The page in the window has not described itself.
+fn is_silent(window: &Window, browser: bool) -> bool {
+    match browser {
+        true => window.url.is_none(),
+        false => window.controls.iter().all(|c| c.name.is_empty()),
+    }
+}
+
 /// Reads the window. Web content describes itself only some time after the
 /// first question, so the first reading of an application may take longer.
 fn read(pid: i32) -> Result<Window, String> {
     let mut window = ax::read_window(pid, READ_LIMIT)?;
-    if first_visit(pid) {
-        let browser = is_browser(&bundle(pid));
-        let silent = |w: &Window| match browser {
-            true => w.url.is_none(),
-            false => w.controls.iter().all(|c| c.name.is_empty()),
-        };
-        if silent(&window) {
-            ax::ask_for_page(pid, browser);
-            for _ in 0..8 {
-                sleep(ms(250));
-                window = ax::read_window(pid, READ_LIMIT)?;
-                if !silent(&window) {
-                    break;
-                }
+    let first = first_visit(pid);
+    let browser = is_browser(&bundle(pid));
+    let silent = |w: &Window| is_silent(w, browser);
+    if silent(&window) && is_chromium(pid) && ax::is_covered(pid) {
+        ax::ask_for_page(pid, browser);
+        let until = Instant::now() + ms(2500);
+        let glimpse = ax::glimpse(pid);
+        while glimpse.is_some() && silent(&window) && Instant::now() < until {
+            sleep(ms(60));
+            window = ax::read_window(pid, READ_LIMIT)?;
+        }
+        drop(glimpse);
+    } else if first && silent(&window) {
+        ax::ask_for_page(pid, browser);
+        for _ in 0..8 {
+            sleep(ms(250));
+            window = ax::read_window(pid, READ_LIMIT)?;
+            if !silent(&window) {
+                break;
             }
         }
     }
@@ -1355,6 +1382,7 @@ impl Hands {
             return Ok(());
         }
         self.show(button, true);
+        let _glimpse = self.glimpse()?;
         let _active = target.focus()?;
         button.request_focus();
         if !self.wait_for(|| button.is_focused(self.pid))? {
@@ -1373,6 +1401,19 @@ impl Hands {
         }
         let now = shorten(&button.read_value().unwrap_or_default());
         Err(format!("\"{name}\" now shows \"{now}\". Its items are only listed while the menu is open, which needs \"front\": true."))
+    }
+
+    /// A page that nobody can see takes no keys. While this is held, a bit of
+    /// its window shows.
+    fn glimpse(&self) -> Result<Option<ax::Glimpse>, String> {
+        if self.behind()?.is_none() || !is_chromium(self.pid) || !ax::is_covered(self.pid) {
+            return Ok(None);
+        }
+        let glimpse = ax::glimpse(self.pid);
+        if glimpse.is_some() {
+            self.pause(ms(250))?;
+        }
+        Ok(glimpse)
     }
 
     /// Waits up to 400 ms.
@@ -1466,6 +1507,7 @@ impl Hands {
 
     fn write(&mut self, text: &str) -> Result<(), String> {
         let behind = self.behind()?;
+        let _glimpse = self.glimpse()?;
         let _active = match &behind {
             Some(target) => Some(self.keyboard(target)?),
             None => self.front().map(|_| None)?,
@@ -1489,6 +1531,7 @@ impl Hands {
         if let Some(target) = self.behind()? {
             let (code, flags) = keys::to_code(&keys)?;
             let _cover = Cover::over(self.pid);
+            let _glimpse = self.glimpse()?;
             let _active = self.keyboard(&target)?;
             return target.stroke(code, flags);
         }
