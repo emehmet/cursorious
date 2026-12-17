@@ -7,7 +7,7 @@ use crate::{
     image, keys, mouse, policy, show, stop,
     watch::{self, Aside},
 };
-use enigo::{Axis, Direction, Enigo, Keyboard, Mouse, Settings};
+use enigo::{Axis, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use objc2_app_kit::NSRunningApplication;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1009,13 +1009,17 @@ impl Hands {
         if self.may_front || (ax::has_focus(self.pid) && ax::has_keys(self.pid)) {
             return Ok(None);
         }
+        self.target().map(Some)
+    }
+
+    fn target(&self) -> Result<Target, String> {
         let window = ax::window_number(self.pid).ok_or_else(|| ax::no_window(self.pid))?;
         let rect = ax::window_rect(self.pid).ok_or("The window has no position.")?;
-        Ok(Some(Target {
+        Ok(Target {
             pid: self.pid,
             window,
             origin: (rect.x, rect.y),
-        }))
+        })
     }
 
     fn point(&self, p: [f64; 2]) -> Result<(f64, f64), String> {
@@ -1247,26 +1251,27 @@ impl Hands {
         const RETURN: u16 = 36;
         const DELETE: u16 = 117;
         const ESCAPE: u16 = 53;
+        // In front the same keys go the same way. Only the window needs no help
+        // to have the keyboard. Every key is checked, as one in the wrong cell
+        // replaces what it holds.
         let behind = self.behind()?;
         let _cover = behind.as_ref().map(|_| Cover::over(self.pid));
-        let Some(target) = behind else {
-            for (address, text) in cells {
-                self.key("cmd+shift+t")?;
-                self.write(address)?;
-                self.key("return")?;
-                if let Some(text) = text {
-                    if !text.is_empty() {
-                        self.write(text)?;
-                    }
-                    self.key("delete")?;
-                    self.key("return")?;
-                }
+        let (target, _active) = match behind {
+            Some(target) => {
+                let active = self.keyboard(&target)?;
+                (target, Some(active))
             }
-            return Ok(());
+            None => {
+                self.front()?;
+                (self.target()?, None)
+            }
         };
-        let _active = self.keyboard(&target)?;
+        let in_front = _active.is_none();
         for (address, text) in cells {
             self.check()?;
+            if in_front && self.behind()?.is_some() {
+                return Err(format!("The user has gone to another window before {address}. The cells before it are filled."));
+            }
             if let Some(rect) = show::active().then(|| place(address)).flatten() {
                 show::point(self.pid, rect.center(), false);
             }
@@ -1623,14 +1628,20 @@ impl Hands {
     /// The user has come to the window, and may have moved it. Pinta describes
     /// nothing for a moment while it comes to the front.
     fn welcome(&mut self, window: &mut Window) -> Result<(), String> {
-        self.wait_for(|| ax::window_number(self.pid).is_some())?;
+        self.wait_for(|| {
+            ax::renew_chosen(self.pid);
+            ax::window_number(self.pid).is_some()
+        })?;
         ax::raise_chosen(self.pid);
         self.wait_for(|| ax::has_focus(self.pid) && ax::has_keys(self.pid))?;
         let size = (self.rect.w, self.rect.h);
         let until = Instant::now() + ms(3000);
         *window = loop {
             match settled(self.pid) {
-                Err(_) if Instant::now() < until => self.pause(ms(100))?,
+                Err(_) if Instant::now() < until => {
+                    self.pause(ms(100))?;
+                    ax::renew_chosen(self.pid);
+                }
                 result => break result?,
             }
         };
@@ -1767,7 +1778,24 @@ impl Hands {
         }
         self.front()?;
         self.sent = true;
-        self.front()?.text(text).map_err(|e| e.to_string())
+        for part in text.split_inclusive(['\n', '\t']) {
+            let plain = part.trim_end_matches(['\n', '\t']);
+            let enigo = self.front()?;
+            if !plain.is_empty() {
+                enigo.text(plain).map_err(|e| e.to_string())?;
+            }
+            // As characters these two are ignored by most applications.
+            let key = match part.chars().last() {
+                Some('\n') => Key::Return,
+                Some('\t') => Key::Tab,
+                _ => continue,
+            };
+            sleep(ms(15));
+            let result = self.front()?.key(key, Direction::Click);
+            result.map_err(|e| e.to_string())?;
+            sleep(ms(15));
+        }
+        Ok(())
     }
 
     fn key(&mut self, combo: &str) -> Result<(), String> {
@@ -2006,6 +2034,8 @@ pub fn run(
     let mut guard = hands.behind()?.map(|_| Guard::start(pid));
     let before = (window.title.clone(), contents(&window));
     for (i, step) in steps.iter().enumerate() {
+        // The user may have come since the last step.
+        ax::renew_chosen(pid);
         // The step before may have replaced controls that keep their names.
         let passive = |s: &Step| matches!(s, Step::WaitMs(_) | Step::WaitText(_));
         let fresh = if i > 0 && !passive(step) && quick {

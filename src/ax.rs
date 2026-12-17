@@ -700,8 +700,26 @@ pub fn choose(pid: i32, index: usize) -> Option<Chosen> {
     Some(Chosen(()))
 }
 
+/// Pinta describes the same window by a new element once it has come to the
+/// front, and the old one no longer answers.
+pub fn renew_chosen(pid: i32) {
+    let lost = with_choice(Some(pid), |c| c.window.rect().is_none().then_some(c.number));
+    let (Some(number), Some(app)) = (lost.flatten(), application(pid)) else {
+        return;
+    };
+    let mut list = open_windows(&app).into_iter();
+    if let Some((_, window)) = list.find(|(n, _)| *n == number) {
+        CHOICE.with_borrow_mut(|c| {
+            if let Some(choice) = c {
+                choice.window = window;
+            }
+        });
+    }
+}
+
 /// Forgets a chosen window that has been closed.
 pub fn forget_closed(pid: i32) {
+    renew_chosen(pid);
     if with_choice(Some(pid), |c| c.window.rect().is_none()) == Some(true) {
         CHOICE.take();
     }

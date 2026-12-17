@@ -1,6 +1,6 @@
 [package]
 name = "cursorious"
-version = "0.13.0"
+version = "0.13.1"
 edition = "2021"
 description = "Fast, approval-based macOS control for AI agents, as an MCP server."
 license = "MIT"
