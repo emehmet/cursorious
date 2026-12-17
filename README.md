@@ -29,9 +29,15 @@ tool calls themselves, without the time your agent needs to think.
 If the application is not in front, Cursorious leaves it there. Fields are
 filled, items chosen and buttons pressed in the background: your pointer does
 not move, your keyboard focus stays where it is and your clipboard is not
-touched. When an application raises itself to show a dialog, your window is put
-back on top at once, so at most you see a flicker. If it takes the keyboard too,
-the focus returns within a fraction of a second, unless you went there yourself.
+touched. An application may still raise itself. Then your window is put back on
+top at once, and if the keyboard was taken too, the focus returns within a
+fraction of a second, unless you went there yourself.
+
+macOS lets an application come forward with a dialog when your pointer happens
+to rest over one of its windows. So while a step may open a dialog, Cursorious
+puts a small clear window, 24 points wide, under your pointer. That is usually
+very short, and at most about 1.5 seconds if the application does not answer. A
+click of yours in exactly that spot and moment is lost.
 
 Some things have limits there, and the agent is told so:
 
@@ -57,17 +63,19 @@ so this is not an official result.
 
 | Task | Done | User undisturbed | Median time |
 |---|---|---|---|
-| Two-step form with a permission prompt (IR-01) | 3 of 3 | 0 of 3 | 13 s |
+| Two-step form with a permission prompt (IR-01) | 3 of 3 | 3 of 3 | 13 s |
 | Reorder form with a notification (IR-02) | 3 of 3 | 3 of 3 | 7 s |
-| Two edits with "save changes?" prompts (IR-03) | 3 of 3 | 0 of 3 | 14 s |
+| Two edits with "save changes?" prompts (IR-03) | 3 of 3 | 3 of 3 | 18 s |
 | Web sign-up with a cookie banner (IR-04) | 3 of 3 | 3 of 3 | 12 s |
 | Reorder a list by dragging (MB-09) | 3 of 3 | 3 of 3 | 11 s |
 
-These are background runs of version 0.6. **Known problem:** when an application
-opens a dialog in the background, it comes to the front for about a hundredth of
-a second. No typed character was lost in these runs, but one could be. Version
-0.4 did this rarely (14 of 15 runs undisturbed) and took half as long again. The
-cause has not been found yet.
+These are background runs. IR-01 and IR-03, the two tasks with dialogs, were run
+with version 0.6.1 and with the pointer resting over the test window on purpose.
+The other three were run with 0.6.0 and not repeated. Before 0.6.1 an application
+came to the front for a moment with every dialog when the pointer was there: 0.6.0
+was undisturbed in 0 of 6 runs of those two tasks. The fix was tested for buttons
+and list rows pressed by name. Dialogs opened by a key or by a click on a point
+use the same method, but have not been tested.
 
 With the window in front, versions 0.3 and 0.4 also finished these tasks and two
 more, a button that only appears on hover (MB-10) and a tooltip (MB-11), once
@@ -208,6 +216,7 @@ cargo clippy --all-targets -- -D warnings
 |---|---|
 | `src/ax.rs` | Reads windows and presses controls through Accessibility |
 | `src/background.rs` | Input for a window behind the user's own |
+| `src/cover.rs` | Keeps an application in the background when it opens a dialog |
 | `src/focus_guard.rs` | Gives the keyboard back during a background drag |
 | `src/hands.rs` | Runs the steps of a call |
 | `src/image.rs` | Optional window pictures |

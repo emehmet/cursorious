@@ -1,6 +1,6 @@
 [package]
 name = "cursorious"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "Fast, approval-based macOS control for AI agents, as an MCP server."
 license = "MIT"
@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 block2 = "0.6"
+dispatch2 = "0.3"
 enigo = "0.6"
 objc2 = "0.6"
 objc2-app-kit = "0.3"

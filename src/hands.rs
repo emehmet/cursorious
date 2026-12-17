@@ -2,7 +2,9 @@
 use crate::{
     ax::{self, Control, Focus, Press, Rect, Window},
     background::{Guard, Target},
-    consent, keys, mouse, policy, stop,
+    consent,
+    cover::Cover,
+    keys, mouse, policy, stop,
 };
 use enigo::{Axis, Direction, Enigo, Keyboard, Mouse, Settings};
 use serde::Deserialize;
@@ -554,6 +556,7 @@ impl Hands {
 
     fn click(&mut self, at: (f64, f64), count: i64, checked: bool) -> Result<(), String> {
         if let Some(target) = self.behind()? {
+            let _cover = Cover::over(self.pid);
             let found = ax::inside(self.pid, at.0, at.1);
             if let Some(control) = found.filter(|_| !checked) {
                 allowed(&control.name)?;
@@ -851,6 +854,7 @@ impl Hands {
         }
         if let Some(target) = self.behind()? {
             let (code, flags) = keys::to_code(&keys)?;
+            let _cover = Cover::over(self.pid);
             return target.key(code, flags);
         }
         let keys = keys
@@ -890,7 +894,8 @@ impl Hands {
                     let at = locate(window, name)
                         .map_err(|e| format!("{e} {done}"))?
                         .center();
-                    if self.behind()?.is_none() || !ax::select_row(self.pid, at.0, at.1) {
+                    let cover = self.behind()?.map(|_| Cover::over(self.pid));
+                    if cover.is_none() || !ax::select_row(self.pid, at.0, at.1) {
                         self.click(at, 1, false)
                             .map_err(|e| format!("{e} {done}"))?;
                     }
@@ -904,7 +909,10 @@ impl Hands {
             if matches!(control.role, "PopUpButton" | "MenuButton") && self.behind()?.is_some() {
                 return Err(format!("{} {done}", menu_needs_front(name)));
             }
-            match control.press() {
+            let cover = self.behind()?.map(|_| Cover::over(self.pid));
+            let pressed = control.press();
+            drop(cover);
+            match pressed {
                 Press::Done => {}
                 Press::Unsupported => {
                     let at = control

@@ -5,6 +5,7 @@ compile_error!("Cursorious runs on macOS only.");
 mod ax;
 mod background;
 mod consent;
+mod cover;
 mod focus_guard;
 mod hands;
 mod image;

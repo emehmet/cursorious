@@ -423,14 +423,26 @@ fn front_window(app: &Cf) -> Option<Cf> {
 
 /// Owner and level of every window on the screen, front to back.
 fn windows_on_screen() -> Vec<(i64, i64)> {
+    // 1: on-screen windows only. 16: without the desktop.
+    window_list(1 | 16, 0)
+}
+
+/// The application that a window belongs to.
+pub fn window_owner(number: isize) -> Option<i32> {
+    let number = u32::try_from(number).ok().filter(|n| *n != 0)?;
+    // 8: only this window.
+    let (owner, _) = *window_list(8, number).first()?;
+    i32::try_from(owner).ok()
+}
+
+fn window_list(options: u32, window: u32) -> Vec<(i64, i64)> {
     let number = |dictionary: Ref, key: &Cf| unsafe {
         let mut n = 0i64;
         let value = CFDictionaryGetValue(dictionary, key.0);
         (!value.is_null() && CFNumberGetValue(value, 4, (&mut n as *mut i64).cast()) != 0)
             .then_some(n)
     };
-    // 1: on-screen windows only. 16: without the desktop.
-    let list = Cf::owned(unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) });
+    let list = Cf::owned(unsafe { CGWindowListCopyWindowInfo(options, window) });
     let keys = (Cf::text("kCGWindowOwnerPID"), Cf::text("kCGWindowLayer"));
     let (Some(list), (Some(owner), Some(layer))) = (list, keys) else {
         return vec![];
