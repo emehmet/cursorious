@@ -389,41 +389,34 @@ fn logo() -> Retained<CALayer> {
     let orange = color(1.0, 0.42, 0.1, 1.0);
     let logo = CALayer::layer();
     logo.setBounds(show::rect(0.0, 0.0, 40.0, 36.0));
-    let lines = [(3.0, 10.0, 9.0), (0.0, 17.0, 13.0), (5.0, 24.0, 10.0)];
-    for (i, (x, y, width)) in lines.into_iter().enumerate() {
-        let line = CALayer::layer();
-        line.setBackgroundColor(Some(&orange));
-        line.setCornerRadius(1.4);
-        line.setFrame(show::rect(x, y, width, 2.8));
-        if !still() {
-            let delay = 0.18 * i as f64;
-            repeat(&line, "opacity", 0.25, 1.0, 0.45, delay);
-            repeat(&line, "transform.translation.x", -2.5, 2.0, 0.45, delay);
-        }
-        logo.addSublayer(&line);
-    }
-    let arrow = show::arrow();
-    arrow.setFillColor(Some(&orange));
-    arrow.setStrokeColor(Some(&color(1.0, 1.0, 1.0, 1.0)));
-    arrow.setLineWidth(1.4);
-    arrow.setContentsScale(2.0);
-    arrow.setPosition(CGPoint::new(15.0, 6.0));
-    arrow.setAffineTransform(CGAffineTransform {
-        a: 1.22,
+    let pointer = CALayer::layer();
+    pointer.setPosition(CGPoint::new(4.0, 4.5));
+    pointer.setAffineTransform(CGAffineTransform {
+        a: 1.25,
         b: 0.0,
         c: 0.0,
-        d: 1.22,
+        d: 1.25,
         tx: 0.0,
         ty: 0.0,
     });
+    let (arrow, lines) = show::arrow(&orange);
     arrow.setShadowColor(Some(&orange));
     arrow.setShadowOffset(CGSize::new(0.0, 0.0));
-    arrow.setShadowRadius(7.0);
+    arrow.setShadowRadius(6.0);
     arrow.setShadowOpacity(0.7);
+    pointer.addSublayer(&arrow);
+    for (i, line) in lines.iter().enumerate() {
+        if !still() {
+            let delay = 0.15 * i as f64;
+            repeat(line, "opacity", 0.25, 1.0, 0.45, delay);
+            repeat(line, "transform.translation.x", 0.0, 2.0, 0.45, delay);
+        }
+        pointer.addSublayer(line);
+    }
     if !still() {
         repeat(&arrow, "shadowOpacity", 0.3, 0.95, 0.9, 0.0);
     }
-    logo.addSublayer(&arrow);
+    logo.addSublayer(&pointer);
     logo
 }
 

@@ -15,8 +15,8 @@ use objc2_core_foundation::{CFType, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
 use objc2_foundation::{ns_string, NSNumber, NSPoint, NSRect, NSSize, NSString, NSUserDefaults};
 use objc2_quartz_core::{
-    kCAAlignmentCenter, CABasicAnimation, CAKeyframeAnimation, CALayer, CAMediaTiming,
-    CAShapeLayer, CATextLayer, CATransaction,
+    kCAAlignmentCenter, kCALineJoinRound, CABasicAnimation, CAKeyframeAnimation, CALayer,
+    CAMediaTiming, CAShapeLayer, CATextLayer, CATransaction,
 };
 use std::{
     cell::{Cell, OnceCell},
@@ -285,22 +285,74 @@ pub fn clear_panel(mtm: MainThreadMarker, size: NSSize) -> (Retained<Panel>, Ret
     (panel, root)
 }
 
-/// The usual shape of a pointer, with its tip at 0, 0.
-pub fn arrow() -> Retained<CAShapeLayer> {
-    const CORNERS: [(f64, f64); 4] = [(0.0, 0.0), (19.0, 8.0), (10.6, 11.0), (7.4, 19.5)];
-    let path = CGMutablePath::new();
-    for (i, (x, y)) in CORNERS.into_iter().enumerate() {
+fn add_corners(path: &CGMutablePath, corners: &[(f64, f64)]) {
+    for (i, (x, y)) in corners.iter().enumerate() {
         unsafe {
             match i {
-                0 => CGMutablePath::move_to_point(Some(&path), null(), x, y),
-                _ => CGMutablePath::add_line_to_point(Some(&path), null(), x, y),
+                0 => CGMutablePath::move_to_point(Some(path), null(), *x, *y),
+                _ => CGMutablePath::add_line_to_point(Some(path), null(), *x, *y),
             }
         }
     }
-    CGMutablePath::close_subpath(Some(&path));
+    CGMutablePath::close_subpath(Some(path));
+}
+
+/// A pointer with its tip at 0, 0.
+const ARROW: [(f64, f64); 7] = [
+    (0.0, 0.0),
+    (0.0, 17.6),
+    (4.3, 13.7),
+    (7.4, 21.2),
+    (10.7, 19.8),
+    (7.6, 12.5),
+    (13.2, 12.5),
+];
+/// The lines of motion beside it. They begin along its slope.
+fn line(i: usize) -> [(f64, f64); 4] {
+    const HEIGHT: f64 = 1.5;
+    let y = 0.4 + 3.5 * i as f64;
+    let x = y * 1.06 + 5.4;
+    let end = x + 9.0;
+    [
+        (x, y),
+        (end, y),
+        (end, y + HEIGHT),
+        (x + HEIGHT * 1.06, y + HEIGHT),
+    ]
+}
+
+fn shape(path: &CGMutablePath, color: &CGColor, outline: f64) -> Retained<CAShapeLayer> {
     let shape = CAShapeLayer::layer();
-    shape.setPath(Some(&path));
+    shape.setPath(Some(path));
+    shape.setFillColor(Some(color));
+    shape.setStrokeColor(Some(color));
+    // The stroke also rounds the corners.
+    shape.setLineWidth(outline);
+    shape.setLineJoin(unsafe { kCALineJoinRound });
+    shape.setContentsScale(2.0);
     shape
+}
+
+/// The pointer of the agent, shaped like the icon in the menu bar: the arrow
+/// and its four lines.
+pub fn arrow(color: &CGColor) -> (Retained<CAShapeLayer>, Vec<Retained<CAShapeLayer>>) {
+    let part = |corners: &[(f64, f64)], round: f64| {
+        let path = CGMutablePath::new();
+        add_corners(&path, corners);
+        shape(&path, color, round)
+    };
+    (
+        part(&ARROW, 0.9),
+        (0..4).map(|i| part(&line(i), 0.5)).collect(),
+    )
+}
+
+/// A white edge around all of it, to be seen on every background.
+fn edge(color: &CGColor) -> Retained<CAShapeLayer> {
+    let path = CGMutablePath::new();
+    add_corners(&path, &ARROW);
+    (0..4).for_each(|i| add_corners(&path, &line(i)));
+    shape(&path, color, 3.2)
 }
 
 impl Drawing {
@@ -334,16 +386,15 @@ impl Drawing {
 
         let pointer = CALayer::layer();
         pointer.setOpacity(0.0);
-        let shape = arrow();
-        shape.setFillColor(Some(&color));
-        shape.setStrokeColor(Some(&white));
-        shape.setLineWidth(1.6);
-        shape.setContentsScale(2.0);
-        shape.setShadowColor(Some(&black));
-        shape.setShadowOpacity(0.35);
-        shape.setShadowRadius(2.5);
-        shape.setShadowOffset(CGSize::new(0.0, 1.0));
-        pointer.addSublayer(&shape);
+        let edge = edge(&white);
+        edge.setShadowColor(Some(&black));
+        edge.setShadowOpacity(0.35);
+        edge.setShadowRadius(2.5);
+        edge.setShadowOffset(CGSize::new(0.0, 1.0));
+        pointer.addSublayer(&edge);
+        let (arrow, lines) = arrow(&color);
+        pointer.addSublayer(&arrow);
+        lines.iter().for_each(|line| pointer.addSublayer(line));
         let tag = CALayer::layer();
         tag.setBackgroundColor(Some(&color));
         tag.setCornerRadius(9.0);
@@ -442,7 +493,7 @@ impl Drawing {
             let size = self.text.preferredFrameSize();
             self.text.setFrame(rect(8.0, 2.0, size.width, size.height));
             self.tag
-                .setFrame(rect(16.0, 18.0, size.width + 16.0, size.height + 5.0));
+                .setFrame(rect(17.0, 23.0, size.width + 16.0, size.height + 5.0));
         });
     }
 
