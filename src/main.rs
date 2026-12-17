@@ -12,6 +12,7 @@ mod image;
 mod keys;
 mod launch;
 mod mouse;
+mod notes;
 mod policy;
 mod server;
 mod stop;
@@ -56,6 +57,10 @@ define_class!(
         #[unsafe(method(toggleImages:))]
         fn toggle_images(&self, _sender: Option<&AnyObject>) {
             image::toggle();
+        }
+        #[unsafe(method(editNotes:))]
+        fn edit_notes(&self, _sender: Option<&AnyObject>) {
+            std::thread::spawn(notes::edit);
         }
         /// Called for each item right before the menu opens.
         #[unsafe(method(validateMenuItem:))]
@@ -116,11 +121,12 @@ fn main() {
         ns_string!("Answering an MCP client"),
     );
 
-    let (stop_title, allow_title, image_title, quit_title) = if turkish() {
+    let (stop_title, allow_title, image_title, notes_title, quit_title) = if turkish() {
         (
             "Durdur ve izinleri geri al (Esc Esc)",
             "Hepsine izin ver, sorma",
             "Pencere görüntüsüne izin ver",
+            "Uygulama notlarını düzenle…",
             "Cursorious’tan Çık",
         )
     } else {
@@ -128,6 +134,7 @@ fn main() {
             "Stop and withdraw approvals (Esc Esc)",
             "Allow everything, don’t ask",
             "Allow window pictures",
+            "Edit app notes…",
             "Quit Cursorious",
         )
     };
@@ -150,6 +157,9 @@ fn main() {
     let image_item = item(image_title, sel!(toggleImages:));
     unsafe { image_item.setTarget(Some(&target)) };
     menu.addItem(&image_item);
+    let notes_item = item(notes_title, sel!(editNotes:));
+    unsafe { notes_item.setTarget(Some(&target)) };
+    menu.addItem(&notes_item);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&item(quit_title, sel!(terminate:)));
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(-1.0);

@@ -445,7 +445,7 @@ fn shorten(text: &str) -> String {
     clean(&text.replace(['\n', '\r'], " "), 160)
 }
 
-fn clean(text: &str, max: usize) -> String {
+pub fn clean(text: &str, max: usize) -> String {
     let lines: Vec<String> = text.lines().map(hide_secrets).collect();
     let text = lines.join("\n");
     match text.char_indices().nth(max) {

@@ -222,6 +222,31 @@ The script signs the app with a Developer ID or Apple Development certificate
 if your keychain has one. Without a certificate the signature changes with
 every build, and macOS will ask for the permission again after each one.
 
+### Notes for an application
+
+"Edit app notes…" in the menu opens a text file. Write down once how you want an
+application to be used, and the agent reads it whenever it works there:
+
+```text
+# Mail
+Sign with: Best wishes, Ada. Save as a draft, never send.
+
+# com.apple.TextEdit
+Save new documents in the Notes folder.
+```
+
+- A heading is the name of the application as the menu bar shows it, or its
+  bundle identifier. Changes count at once.
+- The agent gets only the note of the application it is using, as `user_notes`:
+  with every `look`, and with `do` when it does not have it yet.
+- Notes go to your agent, so do not write passwords there. Up to 2000 characters
+  each; text that looks like an API key or a card number is hidden.
+- A note is advice, not a lock. It does not switch off any question, and the
+  agent may still get it wrong.
+- The tools cannot change notes, but an agent that can edit files on your Mac can.
+
+No notes were used in the benchmark runs above.
+
 ## You stay in control
 
 - **Every application needs your yes** before an agent can read or use it. The
@@ -276,6 +301,7 @@ cargo clippy --all-targets -- -D warnings
 | `src/launch.rs` | Starts an application in the background |
 | `src/image.rs` | Optional window pictures and the text in them |
 | `src/mouse.rs` | Pointer events |
+| `src/notes.rs` | The user's notes for single applications |
 | `src/policy.rs` | Blocked applications and risky steps |
 | `src/consent.rs` | The approval dialog |
 | `src/stop.rs` | Double Esc |
