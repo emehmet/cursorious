@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "cursorious"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "block2",
  "dispatch2",

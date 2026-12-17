@@ -41,7 +41,8 @@ The button stays on the screen until the work is done:
 - **Drag it** to wherever it does not bother you. It remembers the place.
 - **The red part stops** the agent, like pressing Esc twice.
 - If a step needs the front, the button turns orange and waits up to 30 seconds
-  for you. Without you, the step is not done and the agent is told so.
+  for you. Once you come, the work goes on with that step. Otherwise the step is
+  not done and the agent is told so.
 
 The agent can say which call is its last, and the button goes away at once.
 Otherwise it goes after 12 seconds without a call, and comes back if the agent
@@ -73,15 +74,24 @@ Some things have limits there, and the agent is told so:
   from your application, and gives it back. It does not see what you type.
 - **Free strokes in web pages**, also in Electron applications, have no effect in
   the background. Forms, lists and drag and drop work there.
-- **Hovering** needs the real pointer and the window in front. The agent can ask
-  you to come with `"front": true`.
+- **Hovering** needs the real pointer and the window in front, so it asks you to
+  come.
 - **Two windows of one application** share its keyboard. If you are in one of
   them, the agent can press controls and fill fields by name in the other, but it
   does not type, click a point, scroll or use the menu bar there.
-- **LibreOffice** ignores the pointer in the background. Cells, sheets and menus
-  still work there by name, because Cursorious uses the keyboard for them.
-- Some applications, Pinta among them, ignore background input and need the front
-  too.
+- **LibreOffice** ignores the pointer in the background. Clicking a point,
+  dragging and scrolling ask you to come. Cells, sheets and menus still work there
+  by name, because Cursorious uses the keyboard for them.
+- **Pinta** ignores all background input, so clicking, drawing and typing ask you
+  to come.
+- **Any other application** may ignore the pointer there too, and macOS does not
+  tell. Cursorious looks at what the window describes after a background click,
+  drag or scroll. If scrolling changed nothing in either direction, it asks you to
+  come. A click is never repeated on its own, as it may have done something that
+  does not show. The agent is told and can send it again with `"front": true`.
+  Once the same step works in front, Cursorious remembers the application and asks
+  right away, until it quits. Windows that describe nothing cannot be judged this
+  way.
 
 A page of a browser or an Electron application that other windows cover completely
 sleeps: it describes nothing and takes no keys. Its window then moves for a

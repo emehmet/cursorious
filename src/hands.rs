@@ -5,7 +5,7 @@ use crate::{
     consent,
     cover::Cover,
     image, keys, mouse, policy, show, stop,
-    watch::Aside,
+    watch::{self, Aside},
 };
 use enigo::{Axis, Direction, Enigo, Keyboard, Mouse, Settings};
 use objc2_app_kit::NSRunningApplication;
@@ -839,6 +839,10 @@ struct Hands {
     may_front: bool,
     /// Real input of the current step has been sent.
     sent: bool,
+    /// The current step has used the pointer behind other windows.
+    pointed: bool,
+    /// Such a step seemed to have no effect.
+    ignored: bool,
     /// Approved applications that something may be dropped on.
     receivers: HashMap<String, i32>,
     enigo: Option<Enigo>,
@@ -847,14 +851,76 @@ struct Hands {
     office: bool,
     /// The window describes nothing. Such applications often use GTK.
     blind: bool,
+    /// One of `DEAF_APPS`.
+    deaf: bool,
 }
 
-const DEAF: &str = "LibreOffice ignores clicks while it is behind other windows. Nothing was sent. Press a cell or a sheet by its name, fill cells by name, use a menu step, or send \"front\": true to ask the user for that.";
+/// Applications that ignore the pointer and the keyboard behind other windows.
+const DEAF_APPS: &[&str] = &["com.ximian.pinta"];
+const DEAF: &str = "This application ignores such input while it is behind other windows. Nothing was sent. Use a menu step, or send \"front\": true to ask the user for that. In LibreOffice, pressing a cell or a sheet and filling cells by name works as well.";
+
+const NO_SCROLL: &str = "Scrolling behind other windows changed nothing here, so this application may ignore it. Send \"front\": true to ask the user for that.";
+
+/// What sort of input a step sends.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Input {
+    Keys,
+    Click,
+    Wheel,
+}
+impl Input {
+    /// The pointer input of a step, if it has any.
+    fn pointer(step: &Step) -> Option<Self> {
+        match step {
+            Step::Click(_) | Step::DoubleClick(_) | Step::Drag(_) | Step::DragTo(_) => {
+                Some(Self::Click)
+            }
+            Step::Scroll(_) => Some(Self::Wheel),
+            _ => None,
+        }
+    }
+}
+
+/// Whether an application takes pointer input behind other windows. macOS does
+/// not tell, so this is learned from what its windows show afterwards.
+#[derive(Clone, PartialEq, Debug)]
+enum Hearing {
+    Hears,
+    /// This step seemed to have no effect there.
+    Doubt(String),
+    /// The same step then worked in front.
+    Deaf,
+}
+impl Hearing {
+    /// What a step adds to it. Nothing when it proves nothing.
+    fn learn(known: Option<&Self>, step: &str, behind: bool, changed: bool) -> Option<Self> {
+        match (behind, changed) {
+            (true, true) => Some(Self::Hears),
+            (true, false) => Some(Self::Doubt(step.into())),
+            // Only the same step. Another one would have worked behind as well.
+            (false, true) if known == Some(&Self::Doubt(step.into())) => Some(Self::Deaf),
+            _ => None,
+        }
+    }
+}
+
+/// Kept until Cursorious quits, so a wrong guess does not stay forever.
+static HEARING: Mutex<Option<HashMap<(String, Input), Hearing>>> = Mutex::new(None);
+
+fn hearing(app: &str, input: Input) -> Option<Hearing> {
+    let known = HEARING.lock().unwrap_or_else(|e| e.into_inner());
+    known.as_ref()?.get(&(app.into(), input)).cloned()
+}
 
 /// The user has gone to another window at just that moment.
 const LEFT: &str =
     "The user has gone to another window meanwhile. The rest of this step was not sent.";
 const SHARED: &str = "The user is working in another window of this application, which would lose the keyboard. Nothing was sent. Press controls and fill fields by name, or send \"front\": true to ask the user for that.";
+
+/// All problems that end once the user comes say so in this way.
+fn needs_front(problem: &str) -> bool {
+    problem.contains("\"front\": true")
+}
 
 impl Hands {
     fn check(&self) -> Result<(), String> {
@@ -906,7 +972,7 @@ impl Hands {
 
     /// Gives the window the keyboard inside its application.
     fn keyboard(&self, target: &Target) -> Result<Active, String> {
-        self.not_shared()?;
+        self.reachable(Input::Keys)?;
         let active = target.focus()?;
         if self.wait_for(|| ax::has_keys(self.pid))? {
             return Ok(active);
@@ -921,6 +987,17 @@ impl Hands {
     fn not_shared(&self) -> Result<(), String> {
         match ax::has_focus(self.pid) {
             true => Err(SHARED.into()),
+            false => Ok(()),
+        }
+    }
+
+    /// Whether input behind other windows has an effect at all. LibreOffice
+    /// takes keys there, but not the pointer.
+    fn reachable(&self, input: Input) -> Result<(), String> {
+        self.not_shared()?;
+        let learned = || hearing(&bundle(self.pid), input) == Some(Hearing::Deaf);
+        match self.deaf || (input != Input::Keys && self.office) || learned() {
+            true => Err(DEAF.into()),
             false => Ok(()),
         }
     }
@@ -993,11 +1070,14 @@ impl Hands {
                     control.role,
                     "Button" | "CheckBox" | "RadioButton" | "Link" | "MenuItem"
                 );
+                self.sent |= button && count == 1;
                 if button && count == 1 && control.press() == Press::Done {
                     return Ok(());
                 }
             }
-            self.not_shared()?;
+            self.reachable(Input::Click)?;
+            self.pointed = true;
+            self.sent = true;
             return target.click(at, count, self.blind);
         }
         self.front()?;
@@ -1068,7 +1148,9 @@ impl Hands {
                     (ax + (bx - ax) * t, ay + (by - ay) * t)
                 }));
             }
-            self.not_shared()?;
+            self.reachable(Input::Click)?;
+            self.pointed = true;
+            self.sent = true;
             show::path(&fine);
             return target.drag(&fine, receiver, || self.check());
         }
@@ -1460,6 +1542,107 @@ impl Hands {
         Ok(glimpse)
     }
 
+    /// Runs a step, and learns from pointer input whether the application takes
+    /// it behind other windows.
+    fn act(&mut self, window: &mut Window, step: &Step) -> Result<(), String> {
+        self.pointed = false;
+        let Some(input) = Input::pointer(step) else {
+            return self.step(window, step);
+        };
+        let app = bundle(self.pid);
+        let known = hearing(&app, input);
+        if matches!(known, Some(Hearing::Hears | Hearing::Deaf)) {
+            return self.step(window, step);
+        }
+        let before = self.sight();
+        self.step(window, step)?;
+        // A window that describes nothing proves nothing.
+        let Some(before) = before else {
+            return Ok(());
+        };
+        let name = format!("{step:?}");
+        let doubted = known == Some(Hearing::Doubt(name.clone()));
+        if !self.pointed && !doubted {
+            return Ok(());
+        }
+        let mut changed = self.changes(&before)?;
+        if let (Step::Scroll([x, y, lines]), true, false) = (step, self.pointed, changed) {
+            // It may have been at its end already. Then the other way works.
+            self.step(window, &Step::Scroll([*x, *y, -lines]))?;
+            changed = self.changes(&before)?;
+            if changed {
+                self.step(window, step)?;
+            }
+        }
+        if let Some(new) = Hearing::learn(known.as_ref(), &name, self.pointed, changed) {
+            let mut list = HEARING.lock().unwrap_or_else(|e| e.into_inner());
+            list.get_or_insert_default().insert((app, input), new);
+        }
+        self.ignored |= self.pointed && !changed;
+        // Scrolling twice does no harm, so the user is asked once. Whether to
+        // repeat a click is up to the client, as it may have done something
+        // that does not show.
+        if self.pointed && !changed && input == Input::Wheel && known.is_none() {
+            self.sent = false;
+            return Err(NO_SCROLL.into());
+        }
+        Ok(())
+    }
+
+    /// What the window describes and where, independent of its own place.
+    fn sight(&self) -> Option<Vec<String>> {
+        let window = ax::read_window(self.pid, READ_LIMIT).ok()?;
+        if is_blank(&window) {
+            return None;
+        }
+        let at = |r: Option<Rect>| {
+            r.map(|r| ((r.x - window.rect.x) as i64, (r.y - window.rect.y) as i64))
+        };
+        let controls = window.controls.iter();
+        let controls = controls.map(|c| format!("{:?} {:?}", at(c.rect()), c.is_focused(self.pid)));
+        let texts = window.texts.iter().map(|(_, r)| format!("{:?}", at(*r)));
+        let areas = window.areas.iter();
+        let areas = areas.map(|(name, r)| format!("{name} {:?}", at(*r)));
+        let mut all = contents(&window);
+        all.push(window.title.clone());
+        all.extend(controls.chain(texts).chain(areas));
+        Some(all)
+    }
+
+    /// Whether the window comes to show something else within half a second.
+    fn changes(&self, before: &[String]) -> Result<bool, String> {
+        for _ in 0..5 {
+            self.pause(ms(100))?;
+            if self.sight().is_none_or(|now| now != before) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The user has come to the window, and may have moved it. Pinta describes
+    /// nothing for a moment while it comes to the front.
+    fn welcome(&mut self, window: &mut Window) -> Result<(), String> {
+        self.wait_for(|| ax::window_number(self.pid).is_some())?;
+        ax::raise_chosen(self.pid);
+        self.wait_for(|| ax::has_focus(self.pid) && ax::has_keys(self.pid))?;
+        let size = (self.rect.w, self.rect.h);
+        let until = Instant::now() + ms(3000);
+        *window = loop {
+            match settled(self.pid) {
+                Err(_) if Instant::now() < until => self.pause(ms(100))?,
+                result => break result?,
+            }
+        };
+        self.rect = window.rect;
+        match size == (self.rect.w, self.rect.h) {
+            true => Ok(()),
+            false => Err(
+                "The user has come, but the window has another size now. Look at it again.".into(),
+            ),
+        }
+    }
+
     /// Waits up to 400 ms.
     fn wait_for(&self, done: impl Fn() -> bool) -> Result<bool, String> {
         for _ in 0..20 {
@@ -1579,6 +1762,7 @@ impl Hands {
             return Err("A password field has focus. The user types passwords.".into());
         }
         if let Some(target) = behind {
+            self.sent = true;
             return target.characters(text, || self.check());
         }
         self.front()?;
@@ -1596,6 +1780,7 @@ impl Hands {
             let _cover = Cover::over(self.pid);
             let _glimpse = self.glimpse()?;
             let _active = self.keyboard(&target)?;
+            self.sent = true;
             return target.stroke(code, flags);
         }
         let keys = keys
@@ -1628,6 +1813,7 @@ impl Hands {
     fn press(&mut self, window: &mut Window, names: &[String]) -> Result<(), String> {
         for (i, name) in names.iter().enumerate() {
             self.check()?;
+            self.sent |= i > 0;
             if self.office && ax::cell_address(name).is_some() && !window.cells.is_empty() {
                 self.go_to(name)?;
                 continue;
@@ -1758,7 +1944,9 @@ impl Hands {
             Step::Scroll([x, y, lines]) => self.point([*x, *y]).and_then(|at| {
                 if let Some(target) = self.behind()? {
                     self.clear(at)?;
-                    self.not_shared()?;
+                    self.reachable(Input::Wheel)?;
+                    self.pointed = true;
+                    self.sent = true;
                     return target.scroll(at, lines.round() as i32);
                 }
                 self.front()?;
@@ -1801,9 +1989,12 @@ pub fn run(
         ticket,
         may_front,
         sent: false,
+        pointed: false,
+        ignored: false,
         receivers,
         enigo: None,
         office: bundle(pid).starts_with("org.libreoffice"),
+        deaf: DEAF_APPS.contains(&bundle(pid).as_str()),
         blind: window.seen,
     };
     if may_front && !steps.is_empty() {
@@ -1827,10 +2018,24 @@ pub fn run(
             guard = Some(Guard::start(pid));
         }
         hands.sent = false;
-        let mut result = fresh.and_then(|()| hands.step(&mut window, step));
+        let mut result = fresh.and_then(|()| hands.act(&mut window, step));
         if !hands.sent && result.as_ref().is_err_and(|e| e == LEFT) {
             // Nothing has happened yet, so the step goes the other way.
-            result = hands.step(&mut window, step);
+            result = hands.act(&mut window, step);
+        }
+        if let Err(e) = &result {
+            if !hands.sent && needs_front(e) && matches!(hands.behind(), Ok(Some(_))) {
+                result = match watch::call_user(ticket) {
+                    Ok(()) => {
+                        // It must not send away the window they came to.
+                        guard = None;
+                        hands.welcome(&mut window)?;
+                        hands.ignored = false;
+                        hands.act(&mut window, step)
+                    }
+                    Err(why) => Err(format!("{e} {why}")),
+                };
+            }
         }
         if let Err(e) = result {
             let e = format!("Step {} of {} failed: {e}", i + 1, steps.len());
@@ -1857,6 +2062,9 @@ pub fn run(
             if steps.iter().any(acts) && before == (window.title.clone(), contents(&window)) {
                 result["unchanged"] = json!("The window shows the same as before these steps. If they were meant to change something here, it needs another way, for example a command in one of the menus.");
             }
+            if hands.ignored {
+                result["background"] = json!("A click, drag or scroll of this call ran behind the user's window and changed nothing that shows. The application may ignore that. If you are sure that it had no effect, send the same step with \"front\": true, and the user is asked to come. If it works then, Cursorious remembers it and asks by itself from then on.");
+            }
             Ok(result)
         }
         // The steps may have closed it. That is no failure.
@@ -1871,6 +2079,21 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn learns_who_ignores_the_pointer() {
+        use super::Hearing::{self, *};
+        let doubt = Doubt("a".into());
+        assert_eq!(Hearing::learn(None, "a", true, true), Some(Hears));
+        assert_eq!(Hearing::learn(None, "a", true, false), Some(doubt.clone()));
+        assert_eq!(Hearing::learn(Some(&doubt), "a", false, true), Some(Deaf));
+        // Another step may only now have met something to act on.
+        assert_eq!(Hearing::learn(Some(&doubt), "b", false, true), None);
+        assert_eq!(Hearing::learn(Some(&doubt), "a", false, false), None);
+        assert_eq!(Hearing::learn(None, "a", false, true), None);
+        // Proof that it listens wins over an earlier doubt.
+        assert_eq!(Hearing::learn(Some(&doubt), "b", true, true), Some(Hears));
+    }
+
     use super::*;
     fn steps(v: Value) -> Result<Vec<Step>, String> {
         let s: Vec<Step> = serde_json::from_value(v).map_err(|e| e.to_string())?;

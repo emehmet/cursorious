@@ -152,18 +152,20 @@ pub fn end() {
 /// When the user last asked for the agent's window.
 static VISIT: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Whether the user is on the way there. The window then comes to the front
-/// because they want it, not on its own.
+/// Whether the user is on the way there, or has been asked to come. The window
+/// then comes to the front because they want it, not on its own.
 pub fn is_visit() -> bool {
-    guard(&VISIT).is_some_and(|at| at.elapsed() < Duration::from_millis(2500))
+    current().is_some_and(|work| work.waits)
+        || guard(&VISIT).is_some_and(|at| at.elapsed() < Duration::from_millis(2500))
 }
 
 /// Something needs the front while the user is elsewhere. The button says so,
 /// and this blocks until they come or some time has passed.
 pub fn call_user(ticket: u64) -> Result<(), String> {
+    let was_busy = current().is_some_and(|work| work.busy);
     let set = |waits: bool| {
         if let Some(work) = guard(&WORK).as_mut() {
-            (work.waits, work.busy, work.last) = (waits, waits, Instant::now());
+            (work.waits, work.busy, work.last) = (waits, waits || was_busy, Instant::now());
         }
     };
     set(true);
@@ -174,10 +176,11 @@ pub fn call_user(ticket: u64) -> Result<(), String> {
             break Err("Stopped by the user.".into());
         }
         if user_watches() {
+            *guard(&VISIT) = Some(Instant::now());
             break Ok(());
         }
         if Instant::now() > until {
-            break Err("This needs the window in front, and the user is working in another one. They were asked with the button on the screen and have not come. Nothing was done. Go on without \"front\", or tell the user to click that button.".into());
+            break Err("The user was asked to come, with the button on the screen, and is still working in another window. Tell them to click that button, or go on in another way.".into());
         }
         sleep(Duration::from_millis(100));
     };
