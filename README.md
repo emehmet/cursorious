@@ -200,8 +200,11 @@ returned row by row (`"A2=GNC-512 | D2=1248.6"`) with the names of the other
 sheets, and a web page in Chrome or a related browser with its address. The
 titles of the menus are listed too.
 
-**`do`** runs up to 60 steps in order, then returns what `look` returns. It
-stops at the first problem and says which step failed. If the window shows the
+**`do`** runs up to 60 steps in order, then returns what `look` returns. The
+first `do` in a LibreOffice workbook also returns its other sheets, up to 40
+filled rows each, as their rules are often there; the sheet and cell in view are
+selected again afterwards. It stops at the first problem and says which step
+failed. If the window shows the
 same as before, the answer says so under `unchanged`. A control or text that has
 been scrolled out of view is scrolled into view first. With `"open": true` it
 starts the application first, if it is not running or has no

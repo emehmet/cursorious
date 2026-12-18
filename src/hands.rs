@@ -353,11 +353,12 @@ fn describe(window: &Window, positions: bool, started: Instant) -> Value {
         result["url"] = json!(clean(url, 2000));
     }
     if !window.cells.is_empty() {
-        // The only radio buttons outside the toolbars are the sheets.
-        let sheets = window.controls.iter().filter(|c| c.role == "RadioButton");
-        let sheets: Vec<&str> = sheets.filter(|c| !c.tool).map(|c| &*c.name).collect();
+        let sheets = sheet_names(window);
         if sheets.len() > 1 {
             result["sheets"] = json!(sheets);
+            if !workbook_read(window, false) {
+                result["sheets_note"] = json!("Only the sheet in view is read here. The next call of do in this workbook also returns the other sheets, which often hold its rules.");
+            }
         }
         result["cells"] = json!(rows(window));
     }
@@ -366,6 +367,50 @@ fn describe(window: &Window, positions: bool, started: Instant) -> Value {
     }
     result
 }
+
+/// The sheets of a LibreOffice workbook, in order.
+fn sheet_names(window: &Window) -> Vec<&str> {
+    // The only radio buttons outside the toolbars are the sheets.
+    let sheets = window.controls.iter().filter(|c| c.role == "RadioButton");
+    sheets.filter(|c| !c.tool).map(|c| &*c.name).collect()
+}
+
+/// Which of `count` sheets is in view, from the status bar ("Sheet 1 of 2" in
+/// any language). The tabs do not tell it.
+fn sheet_in_view<'a>(texts: impl Iterator<Item = &'a str>, count: usize) -> Option<usize> {
+    texts
+        .filter_map(|text| {
+            let numbers: Vec<usize> = text
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            match numbers[..] {
+                [n, of] if of == count && (1..=count).contains(&n) => Some(n - 1),
+                _ => None,
+            }
+        })
+        .next()
+}
+
+fn in_view(window: &Window, i: usize, count: usize) -> bool {
+    sheet_in_view(window.texts.iter().map(|(t, _)| t.as_str()), count) == Some(i)
+}
+
+/// Whether the other sheets of this workbook have been read. `mark`: they are
+/// being read now.
+fn workbook_read(window: &Window, mark: bool) -> bool {
+    static READ: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
+    let read = read.get_or_insert_with(HashSet::new);
+    let name = window.title.trim_start_matches('*').trim().to_string();
+    match mark {
+        true => !read.insert(name),
+        false => read.contains(&name),
+    }
+}
+
+/// More filled rows than this, and a sheet is only named.
+const SMALL_SHEET: usize = 40;
 
 /// Everything the window shows, to compare it with a later reading.
 fn contents(window: &Window) -> Vec<String> {
@@ -1129,6 +1174,51 @@ impl Hands {
             .map(|_| ())
     }
 
+    /// The filled cells of the other sheets of a workbook, once per workbook.
+    /// The cell in view is selected again afterwards. Returns the sheets and
+    /// what went wrong on the way back.
+    fn other_sheets(&mut self, window: &Window) -> Option<(Value, Option<String>)> {
+        let names = sheet_names(window);
+        if window.cells.is_empty() || names.len() < 2 || workbook_read(window, false) {
+            return None;
+        }
+        let texts = window.texts.iter().map(|(t, _)| t.as_str());
+        let current = sheet_in_view(texts, names.len())?;
+        let cell = ax::focused_cell(self.pid)?;
+        workbook_read(window, true);
+        let quote = |name: &str| name.replace('\'', "''");
+        let mut sheets = serde_json::Map::new();
+        for (i, name) in names.iter().enumerate().filter(|(i, _)| *i != current) {
+            let arrived = self.go_to(&format!("$'{}'.A1", quote(name))).is_ok()
+                && self.sheet_shown(i, names.len());
+            let read = arrived.then(|| settled(self.pid).ok()).flatten();
+            let read = read.filter(|w| in_view(w, i, names.len()));
+            let value = match read.map(|w| rows(&w)) {
+                Some(rows) if rows.len() <= SMALL_SHEET => json!(rows),
+                Some(_) => json!("Too large to show here. Press its name to go there."),
+                None => json!("Could not be read. Press its name to go there."),
+            };
+            sheets.insert(name.to_string(), value);
+        }
+        let back = format!("$'{}'.{cell}", quote(names[current]));
+        let back = match self.go_to(&back) {
+            Ok(()) if self.sheet_shown(current, names.len()) => None,
+            Ok(()) => Some(format!(
+                "Sheet \"{}\" may not be in view again.",
+                names[current]
+            )),
+            Err(e) => Some(format!("Not back on sheet \"{}\": {e}", names[current])),
+        };
+        Some((Value::Object(sheets), back))
+    }
+
+    /// Waits for the status bar to tell that sheet `i` is in view, as it does
+    /// a moment after the cells.
+    fn sheet_shown(&self, i: usize, count: usize) -> bool {
+        let shown = || ax::read_window(self.pid, READ_LIMIT).is_ok_and(|w| in_view(&w, i, count));
+        self.wait_for(shown).unwrap_or(false)
+    }
+
     /// Shows the user which control is used now.
     fn show(&self, control: &Control, press: bool) {
         if let Some(rect) = show::active().then(|| control.rect()).flatten() {
@@ -1778,9 +1868,21 @@ pub fn run(
         }
     }
     ax::forget_closed(pid);
+    // The rules of a workbook are often on another sheet, which the client
+    // would not see unless it went there.
+    let others = match hands.office {
+        true => settled(pid).ok().and_then(|w| hands.other_sheets(&w)),
+        false => None,
+    };
     match settled(pid) {
         Ok(window) => {
             let mut result = report(pid, &window, positions, started);
+            if let Some((sheets, back)) = others {
+                result["other_sheets"] = sheets;
+                if let Some(back) = back {
+                    result["other_sheets_note"] = json!(back);
+                }
+            }
             // Clients tend to repeat what had no effect in another way.
             let acts = |s: &Step| {
                 !matches!(
@@ -1809,6 +1911,21 @@ mod tests {
     fn steps(v: Value) -> Result<Vec<Step>, String> {
         let s: Vec<Step> = serde_json::from_value(v).map_err(|e| e.to_string())?;
         validate(&s, false).map(|_| s)
+    }
+
+    #[test]
+    fn the_sheet_in_view_is_read_from_the_status_bar() {
+        let texts = ["Default", "Sheet 2 of 3", "100%"];
+        assert_eq!(sheet_in_view(texts.into_iter(), 3), Some(1));
+        let texts = ["Sayfa 1 / 2"];
+        assert_eq!(sheet_in_view(texts.into_iter(), 2), Some(0));
+        // Another count, or a number out of range, is something else.
+        assert_eq!(sheet_in_view(["Sheet 1 of 4"].into_iter(), 2), None);
+        assert_eq!(sheet_in_view(["Sheet 3 of 2"].into_iter(), 2), None);
+        assert_eq!(
+            sheet_in_view(["100%", "Average: ; Sum: 0"].into_iter(), 2),
+            None
+        );
     }
 
     #[test]
