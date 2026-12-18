@@ -797,6 +797,54 @@ fn same_value(shown: &str, typed: &str) -> bool {
         || number(shown).is_some_and(|n| number(typed) == Some(n))
 }
 
+/// The point of a click that names none.
+fn point_of(step: &Step) -> Option<[f64; 2]> {
+    match step {
+        Step::Click(Place::Point(p)) | Step::DoubleClick(Place::Point(p)) => Some(*p),
+        _ => None,
+    }
+}
+
+/// Whether the texts on the line of a point are no longer where the picture
+/// showed them. Rows that move after an entry would take the click elsewhere.
+/// Text that has only been added does not count.
+fn has_moved(pid: i32, pictured: &[(String, Option<Rect>)], at: (f64, f64)) -> bool {
+    let near = |r: &Rect| {
+        let (x, y) = r.center();
+        (y - at.1).abs() <= 9.0 && (x - at.0).abs() <= 200.0
+    };
+    let plain = |t: &str| -> String {
+        t.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let before: Vec<(String, Rect)> = pictured
+        .iter()
+        .filter_map(|(t, r)| r.filter(near).map(|r| (plain(t), r)))
+        .filter(|(t, _)| !t.is_empty())
+        .collect();
+    if before.is_empty() {
+        return false;
+    }
+    let Ok(now) = image::read(pid, true) else {
+        return false;
+    };
+    let kept = before
+        .iter()
+        .filter(|(t, r)| {
+            now.iter().any(|(n, q)| {
+                let n = plain(n);
+                let same = n == *t || (n.len().min(t.len()) >= 3 && (n.starts_with(t.as_str()) || t.starts_with(n.as_str())));
+                let (a, b) = (r.center(), q.center());
+                same && (a.0 - b.0).abs() <= 8.0 && (a.1 - b.1).abs() <= 6.0
+            })
+        })
+        .count();
+    // Recognition may read one word differently each time.
+    (kept as f64) < before.len() as f64 * 0.67
+}
+
 /// An unnamed click must not get around the approval a risky control needs.
 fn allowed(name: &str) -> Result<(), String> {
     if policy::is_risky_name(name) && !consent::allow_all() {
@@ -1298,15 +1346,45 @@ impl Hands {
         let shows =
             |c: &Control| c.read_value().unwrap_or_default().trim().to_lowercase() == wanted;
         self.press(window, &[name.to_string()])?;
-        self.pause(ms(150))?;
+        // An item pressed before its menu is ready is ignored without an error.
+        let until = Instant::now() + ms(1000);
+        loop {
+            self.pause(ms(60))?;
+            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            let open = pick(&window.controls, text).is_ok_and(|c| c.role == "MenuItem");
+            if open || Instant::now() > until {
+                break;
+            }
+        }
         if let Err(e) = self.press(window, &[text.to_string()]) {
             let _ = self.key("escape");
             return Err(e);
         }
-        let shown = self.wait_for(|| pick(&window.controls, name).is_ok_and(shows))?;
-        shown
-            .then_some(())
-            .ok_or(format!("\"{name}\" does not show \"{text}\"."))
+        // Pages show the new value a moment after the menu closes.
+        let until = Instant::now() + ms(1500);
+        loop {
+            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            if pick(&window.controls, name).is_ok_and(shows) {
+                return Ok(());
+            }
+            if Instant::now() > until {
+                return Err(format!("\"{name}\" does not show \"{text}\"."));
+            }
+            self.pause(ms(60))?;
+        }
+    }
+
+    /// Waits up to 1.5 seconds for the menu of a pressed item to close.
+    fn menu_gone(&self, window: &mut Window, name: &str) -> Result<(), String> {
+        let until = Instant::now() + ms(1500);
+        while Instant::now() < until {
+            self.pause(ms(40))?;
+            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            if !pick(&window.controls, name).is_ok_and(|c| c.role == "MenuItem") {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Waits up to 400 ms.
@@ -1510,6 +1588,7 @@ impl Hands {
                 continue;
             }
             self.show(control, true);
+            let item = control.role == "MenuItem";
             match control.press() {
                 Press::Done => {}
                 Press::Unsupported => {
@@ -1522,6 +1601,10 @@ impl Hands {
                 Press::Unclear(code) => {
                     return Err(format!("\"{name}\" was pressed but the application did not confirm it ({code}). Look before repeating. {done}"))
                 }
+            }
+            if item {
+                // A step sent while the menu is still open takes the choice back.
+                self.menu_gone(window, name)?;
             }
             sleep(ms(8));
         }
@@ -1642,8 +1725,23 @@ pub fn run(
         hands.front()?;
     }
     let before = (window.title.clone(), contents(&window));
+    // Points are taken from the picture the client has seen.
+    let pictured = window.seen.then(|| (window.rect, window.texts.clone()));
+    let mut acted = false;
     for (i, step) in steps.iter().enumerate() {
         ax::renew_chosen(pid);
+        if let (true, Some((rect, texts)), Some(p)) = (acted, &pictured, point_of(step)) {
+            let at = (rect.x + p[0], rect.y + p[1]);
+            if has_moved(pid, texts, at) {
+                let e = format!(
+                    "Step {} of {} was not sent: what was at {p:?} in the picture has moved or changed since an earlier step, so the point may now be on something else. Look again and give the point anew.",
+                    i + 1,
+                    steps.len()
+                );
+                let now = settled(pid).map(|w| report(pid, &w, positions, started));
+                return Err(now.map_or(e.clone(), |now| format!("{e}\nThe window now: {now}")));
+            }
+        }
         // The step before may have replaced controls that keep their names.
         let passive = |s: &Step| matches!(s, Step::WaitMs(_) | Step::WaitText(_));
         let fresh = if i > 0 && !passive(step) && quick {
@@ -1658,6 +1756,7 @@ pub fn run(
             hands.enigo = None;
             result = hands.step(&mut window, step);
         }
+        acted |= hands.sent || !passive(step);
         // What hovering has brought up stays only as long as the pointer does.
         if !passive(step) && !matches!(step, Step::Hover(_)) {
             mouse::give_back();
