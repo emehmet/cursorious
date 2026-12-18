@@ -807,11 +807,14 @@ fn point_of(step: &Step) -> Option<[f64; 2]> {
 
 /// Whether the texts on the line of a point are no longer where the picture
 /// showed them. Rows that move after an entry would take the click elsewhere.
-/// Text that has only been added does not count.
+/// Text that has only been added does not count, nor the text under the point
+/// itself, which an earlier click there may have changed.
 fn has_moved(pid: i32, pictured: &[(String, Option<Rect>)], at: (f64, f64)) -> bool {
     let near = |r: &Rect| {
         let (x, y) = r.center();
-        (y - at.1).abs() <= 9.0 && (x - at.0).abs() <= 200.0
+        let under = (r.x - 2.0..=r.x + r.w + 2.0).contains(&at.0)
+            && (r.y - 2.0..=r.y + r.h + 2.0).contains(&at.1);
+        (y - at.1).abs() <= 9.0 && (x - at.0).abs() <= 200.0 && !under
     };
     let plain = |t: &str| -> String {
         t.chars()

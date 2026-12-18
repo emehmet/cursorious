@@ -107,22 +107,25 @@ struct App {
 /// `None` when no such application is running.
 fn find_app(query: &str) -> Result<Option<App>, String> {
     let wanted = query.trim().to_lowercase();
-    let mut found: Vec<App> = NSWorkspace::sharedWorkspace()
-        .runningApplications()
-        .iter()
-        .filter(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
-        .filter_map(|a| {
-            Some(App {
-                pid: a.processIdentifier(),
-                name: a.localizedName()?.to_string(),
-                bundle: a
-                    .bundleIdentifier()
-                    .map(|b| b.to_string())
-                    .unwrap_or_default(),
+    // Each lookup makes new objects for every running application.
+    let mut found: Vec<App> = autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .iter()
+            .filter(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
+            .filter_map(|a| {
+                Some(App {
+                    pid: a.processIdentifier(),
+                    name: a.localizedName()?.to_string(),
+                    bundle: a
+                        .bundleIdentifier()
+                        .map(|b| b.to_string())
+                        .unwrap_or_default(),
+                })
             })
-        })
-        .filter(|a| a.name.to_lowercase() == wanted || a.bundle.to_lowercase() == wanted)
-        .collect();
+            .filter(|a| a.name.to_lowercase() == wanted || a.bundle.to_lowercase() == wanted)
+            .collect()
+    });
     match found.len() {
         0 => Ok(None),
         1 => {
@@ -140,16 +143,18 @@ fn find_app(query: &str) -> Result<Option<App>, String> {
 
 /// The names of the applications that may be used.
 fn running() -> Vec<String> {
-    let apps = NSWorkspace::sharedWorkspace().runningApplications();
-    let mut names: Vec<String> = apps
-        .iter()
-        .filter(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
-        .filter(|a| {
-            let bundle = a.bundleIdentifier().map(|b| b.to_string());
-            !policy::is_blocked(&bundle.unwrap_or_default())
-        })
-        .filter_map(|a| Some(a.localizedName()?.to_string()))
-        .collect();
+    let mut names: Vec<String> = autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .iter()
+            .filter(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
+            .filter(|a| {
+                let bundle = a.bundleIdentifier().map(|b| b.to_string());
+                !policy::is_blocked(&bundle.unwrap_or_default())
+            })
+            .filter_map(|a| Some(a.localizedName()?.to_string()))
+            .collect()
+    });
     names.sort();
     names.dedup();
     names
@@ -292,15 +297,18 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         allowed.1.insert(app.bundle.clone());
     }
     if let Some(found) = starting {
-        app.pid = tokio::task::spawn_blocking(move || launch::open(&found, ticket))
-            .await
-            .map_err(|_| "The application could not be started.".to_string())??;
+        app.pid =
+            tokio::task::spawn_blocking(move || autoreleasepool(|_| launch::open(&found, ticket)))
+                .await
+                .map_err(|_| "The application could not be started.".to_string())??;
     }
     let receivers = receivers.into_iter().map(|(n, a)| (n, a.pid)).collect();
     if let Some(steps) = &steps {
         let text_focused = {
             let pid = app.pid;
-            tokio::task::spawn_blocking(move || ax::focus_in(pid) == ax::Focus::Text)
+            tokio::task::spawn_blocking(move || {
+                autoreleasepool(|_| ax::focus_in(pid) == ax::Focus::Text)
+            })
                 .await
                 .unwrap_or(true)
                 // That window may have its focus elsewhere.
