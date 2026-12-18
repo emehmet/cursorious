@@ -835,7 +835,9 @@ fn has_moved(pid: i32, pictured: &[(String, Option<Rect>)], at: (f64, f64)) -> b
         .filter(|(t, r)| {
             now.iter().any(|(n, q)| {
                 let n = plain(n);
-                let same = n == *t || (n.len().min(t.len()) >= 3 && (n.starts_with(t.as_str()) || t.starts_with(n.as_str())));
+                let same = n == *t
+                    || (n.len().min(t.len()) >= 3
+                        && (n.starts_with(t.as_str()) || t.starts_with(n.as_str())));
                 let (a, b) = (r.center(), q.center());
                 same && (a.0 - b.0).abs() <= 8.0 && (a.1 - b.1).abs() <= 6.0
             })

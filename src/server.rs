@@ -5,6 +5,7 @@ use crate::{
     hands::{self, Step},
     image, launch, lock, notes, policy, show, stop, turkish,
 };
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -330,43 +331,47 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     let pid = app.pid;
     let always = steps.is_none();
     let client = told.name.get().cloned().unwrap_or_else(|| "AI".into());
+    // The objects macOS hands out for a moment are freed when the call ends,
+    // as these threads live on and would keep them all.
     let mut result: Result<Value, String> = tokio::task::spawn_blocking(move || {
-        let acts = steps.is_some();
-        // The whole screen belongs to the agent, so it always works in front.
-        let _hold = match acts {
-            true => Some(lock::Hold::start(&client, last)?),
-            false => {
-                lock::touch();
-                None
-            }
-        };
-        if acts {
-            // Before the window is read, as Electron applications say that they
-            // have the focus only after that. The steps check it.
-            ax::come_forward(pid);
-        }
-        let _chosen = window
-            .map(|name| hands::choose_window(pid, &name, acts))
-            .transpose()?;
-        if acts && !ax::raise_chosen(pid) {
-            return Err(ax::what_blocks(pid));
-        }
-        let _show = show::Session::start(pid, &client);
-        let mut result = match steps {
-            None => hands::look(pid, positions, Instant::now()),
-            Some(steps) => hands::run(pid, &steps, positions, front, receivers, ticket),
-        }?;
-        if with_image {
-            // The steps have already run, so a missing picture is no failure.
-            match image::take(pid, ticket) {
-                Ok(picture) => {
-                    result["image"] = json!(picture.data);
-                    result["image_scale"] = json!(picture.scale);
+        autoreleasepool(|_| {
+            let acts = steps.is_some();
+            // The whole screen belongs to the agent, so it always works in front.
+            let _hold = match acts {
+                true => Some(lock::Hold::start(&client, last)?),
+                false => {
+                    lock::touch();
+                    None
                 }
-                Err(e) => result["image_error"] = json!(e),
+            };
+            if acts {
+                // Before the window is read, as Electron applications say that they
+                // have the focus only after that. The steps check it.
+                ax::come_forward(pid);
             }
-        }
-        Ok(result)
+            let _chosen = window
+                .map(|name| hands::choose_window(pid, &name, acts))
+                .transpose()?;
+            if acts && !ax::raise_chosen(pid) {
+                return Err(ax::what_blocks(pid));
+            }
+            let _show = show::Session::start(pid, &client);
+            let mut result = match steps {
+                None => hands::look(pid, positions, Instant::now()),
+                Some(steps) => hands::run(pid, &steps, positions, front, receivers, ticket),
+            }?;
+            if with_image {
+                // The steps have already run, so a missing picture is no failure.
+                match image::take(pid, ticket) {
+                    Ok(picture) => {
+                        result["image"] = json!(picture.data);
+                        result["image_scale"] = json!(picture.scale);
+                    }
+                    Err(e) => result["image_error"] = json!(e),
+                }
+            }
+            Ok(result)
+        })
     })
     .await
     .map_err(|_| "The call failed unexpectedly.".to_string())?;
