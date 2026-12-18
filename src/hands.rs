@@ -253,7 +253,7 @@ pub fn choose_window(pid: i32, name: &str, restore: bool) -> Result<ax::Chosen, 
 
 /// The window as clients see it, and which others there are.
 fn report(pid: i32, window: &Window, positions: bool, started: Instant) -> Value {
-    let mut result = describe(window, positions || window.seen, started);
+    let mut result = describe(pid, window, positions || window.seen, started);
     let windows = ax::windows(pid);
     if windows.len() > 1 {
         let list = titles(&windows).into_iter().zip(&windows);
@@ -282,7 +282,7 @@ fn label(c: &Control) -> String {
     format!("{name} [{}]", c.role).trim().to_string()
 }
 
-fn describe(window: &Window, positions: bool, started: Instant) -> Value {
+fn describe(pid: i32, window: &Window, positions: bool, started: Instant) -> Value {
     let origin = window.rect;
     let place = |rect: Option<Rect>| {
         let (x, y) = rect?.center();
@@ -356,7 +356,7 @@ fn describe(window: &Window, positions: bool, started: Instant) -> Value {
         let sheets = sheet_names(window);
         if sheets.len() > 1 {
             result["sheets"] = json!(sheets);
-            if !workbook_read(window, false) {
+            if !workbook_read(pid, window, false) {
                 result["sheets_note"] = json!("Only the sheet in view is read here. The next call of do in this workbook also returns the other sheets, which often hold its rules.");
             }
         }
@@ -396,13 +396,14 @@ fn in_view(window: &Window, i: usize, count: usize) -> bool {
     sheet_in_view(window.texts.iter().map(|(t, _)| t.as_str()), count) == Some(i)
 }
 
-/// Whether the other sheets of this workbook have been read. `mark`: they are
-/// being read now.
-fn workbook_read(window: &Window, mark: bool) -> bool {
+/// Whether the other sheets of this workbook have been read since it was
+/// opened. `mark`: they are being read now.
+fn workbook_read(pid: i32, window: &Window, mark: bool) -> bool {
     static READ: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
     let read = read.get_or_insert_with(HashSet::new);
-    let name = window.title.trim_start_matches('*').trim().to_string();
+    // The same file in a new start of the application is new to the client.
+    let name = format!("{pid} {}", window.title.trim_start_matches('*').trim());
     match mark {
         true => !read.insert(name),
         false => read.contains(&name),
@@ -1179,13 +1180,13 @@ impl Hands {
     /// what went wrong on the way back.
     fn other_sheets(&mut self, window: &Window) -> Option<(Value, Option<String>)> {
         let names = sheet_names(window);
-        if window.cells.is_empty() || names.len() < 2 || workbook_read(window, false) {
+        if window.cells.is_empty() || names.len() < 2 || workbook_read(self.pid, window, false) {
             return None;
         }
         let texts = window.texts.iter().map(|(t, _)| t.as_str());
         let current = sheet_in_view(texts, names.len())?;
         let cell = ax::focused_cell(self.pid)?;
-        workbook_read(window, true);
+        workbook_read(self.pid, window, true);
         let quote = |name: &str| name.replace('\'', "''");
         let mut sheets = serde_json::Map::new();
         for (i, name) in names.iter().enumerate().filter(|(i, _)| *i != current) {
