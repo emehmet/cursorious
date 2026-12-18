@@ -69,39 +69,46 @@ with its own test app, prompts, checkers and witness, and Claude Sonnet 5.5 as
 the model.
 
 The benchmark has 15 tasks. Ten of them have published results on a Mac, from any
-tool, and those are the ten we ran, with the window in front and the screen
-reserved. Each cell shows how many runs passed and the time in seconds: for
-Cursorious that of the newest run, for the others the median of their runs.
+tool, and those are the ten we ran, five times each, with the window in front and
+the screen reserved. Each cell shows how many runs passed and the median time in
+seconds.
 
-| Task | Cursorious 0.15 | aside 1.26 | cua-driver 0.76.3 | cua-driver 0.47.10 | agent-desktop 1.2.0 | macos-harness 0.2.1 | codex-computer-use |
+| Task | Cursorious 0.15.10 | aside 1.26 | cua-driver 0.76.3 | cua-driver 0.47.10 | agent-desktop 1.2.0 | macos-harness 0.2.1 | codex-computer-use |
 |---|---|---|---|---|---|---|---|
-| Two-step form with a permission prompt (IR-01) | 2/2, 14 | 5/5, **13** | 5/5, 19 | 5/5, 16 | 5/5, 20 | 5/5, 18 | 5/5, 20 |
-| Reorder form with a notification (IR-02) | 2/2, **9** | 5/5, 12 | 5/5, 12 | 5/5, **9** | 5/5, 21 | 5/5, 13 | 5/5, 15 |
-| Two edits with "save changes?" prompts (IR-03) | 2/2, 20 | 5/5, **18** | 5/5, **18** | 5/5, 21 | 5/5, 23 | 5/5, 20 | 5/5, 20 |
-| Web sign-up with a cookie banner (IR-04) | 2/2, **12** | 5/5, 13 | 5/5, 14 | 5/5, 22 | 5/5, 21 | 5/5, 15 | 4/5, 19 |
-| Reorder a list by dragging (MB-09) | 2/2, **8** | 5/5, 12 | 5/5, 11 | 5/5, 20 | 5/5, 27 | 5/5, 21 | 2/5, 218 |
-| A button that only appears on hover (MB-10) | 3/3, **8** | 5/5, 12 | 5/5, 14 | 5/5, 15 | 5/5, 15 | 0/5 | 0/5 |
-| A tooltip (MB-11) | 3/4, **14** | 5/5, 17 | 5/5, 29 | 5/5, 40 | 5/5, 87 | 0/5 | 0/5 |
-| Replan a day from mail, chat, calendar and a sheet (CDB-G02) | 2/2, **40** | 5/5, 88 | 5/5, 155 | 3/5, 172 | 0/5 | 2/5, 221 | 0/5 |
-| Match payments in mail, GnuCash and a sheet (CDB-G03) | 1/3, **102** | 5/5, 139 | 0/5 | 0/5 | 0/5 | 0/5 | 0/5 |
-| Find duplicate reports in a browser and a log (CDB-G04) | 2/2, **60** | 5/5, 66 | 2/5, 67 | 5/5, 199 | 0/5 | 5/5, 113 | 5/5, 127 |
-| **Runs passed** | **21 of 24** | **50 of 50** | 42 of 50 | 43 of 50 | 35 of 50 | 32 of 50 | 26 of 50 |
+| Two-step form with a permission prompt (IR-01) | 5/5, **10** | 5/5, 13 | 5/5, 19 | 5/5, 16 | 5/5, 20 | 5/5, 18 | 5/5, 20 |
+| Reorder form with a notification (IR-02) | 5/5, **9** | 5/5, 12 | 5/5, 12 | 5/5, **9** | 5/5, 21 | 5/5, 13 | 5/5, 15 |
+| Two edits with "save changes?" prompts (IR-03) | 5/5, **12** | 5/5, 18 | 5/5, 18 | 5/5, 21 | 5/5, 23 | 5/5, 20 | 5/5, 20 |
+| Web sign-up with a cookie banner (IR-04) | 5/5, **12** | 5/5, 13 | 5/5, 14 | 5/5, 22 | 5/5, 21 | 5/5, 15 | 4/5, 19 |
+| Reorder a list by dragging (MB-09) | 5/5, **8** | 5/5, 12 | 5/5, 11 | 5/5, 20 | 5/5, 27 | 5/5, 21 | 2/5, 218 |
+| A button that only appears on hover (MB-10) | 5/5, **7** | 5/5, 12 | 5/5, 14 | 5/5, 15 | 5/5, 15 | 0/5 | 0/5 |
+| A tooltip (MB-11) | 5/5, **15** | 5/5, 17 | 5/5, 29 | 5/5, 40 | 5/5, 87 | 0/5 | 0/5 |
+| Replan a day from mail, chat, calendar and a sheet (CDB-G02) | 5/5, **34** | 5/5, 88 | 5/5, 155 | 3/5, 172 | 0/5 | 2/5, 221 | 0/5 |
+| Match payments in mail, GnuCash and a sheet (CDB-G03) | 4/5, **127** | 5/5, 139 | 0/5 | 0/5 | 0/5 | 0/5 | 0/5 |
+| Find duplicate reports in a browser and a log (CDB-G04) | 5/5, **32** | 5/5, 66 | 2/5, 67 | 5/5, 199 | 0/5 | 5/5, 113 | 5/5, 127 |
+| **Runs passed** | 49 of 50 | **50 of 50** | 42 of 50 | 43 of 50 | 35 of 50 | 32 of 50 | 26 of 50 |
 
-In its newest run Cursorious passed each of the ten, in 286 seconds together. The
-medians of aside add up to 390 seconds. Please read that with care:
+All 50 runs used Cursorious 0.15.10. Its medians add up to 264 seconds, those of
+aside to 390. Please read that with care:
 
-- **aside is the more reliable one here.** It passed all of its 50 runs. We have two
-  to four runs for each task, which says little about how often Cursorious fails.
-- **The tool was improved between the runs, after looking at what went wrong in
-  them.** The three failed runs are counted above. CDB-G03 failed with 0.15.3 and
-  0.15.4, because the sheet was out of reach behind a welcome window, and because a
-  formula was overwritten. MB-11 failed with 0.15.5, because applications show no
-  tooltip for a hidden pointer. 0.15.4, 0.15.5 and 0.15.6 fixed these in general,
-  not for the task.
-- **The newest runs are not all from one version.** MB-10 and MB-11 are from 0.15.7,
-  the other eight from 0.15.5. What changed between them concerns only hovering.
+- **aside is the more reliable one here.** It passed all of its 50 runs, Cursorious
+  49. The failed run was CDB-G03: the agent did the work in GnuCash right, but wrote
+  its own status and note into the sheet instead of the ones the task asks for.
+- **The windows have the benchmark's sizes, not its places.** The test Mac's screen
+  is 1496 by 967 points, smaller than the benchmark's 1920 by 1080, so a window that
+  did not fit was moved left or up, never made smaller. Before we did that, GnuCash
+  opened narrower and its Reconcile button was cut off the toolbar; aside's agent
+  used that button in all five of its runs.
+- **The tool was improved between series, after looking at what went wrong.** With
+  the narrower windows, 0.15.7 passed 48 of 50 and 0.15.8 45 of 50, and CDB-G03
+  alone passed 2 of 5 with 0.15.9 and 3 of 5 with 0.15.10. What failed was
+  fixed in general, not for the task: menus in Electron that were pressed before
+  they had opened, clicks by position after the rows had moved, and a second click
+  on a cell that the guard for moved rows refused. In the 0.15.8 series text
+  recognition stopped working in an app that had run for hours; after a restart it
+  worked again, and the cause is not known.
 - **The machines differ**, and we used a small runner of our own with the approval
-  questions off and window pictures on. This is not an official result.
+  questions off and window pictures on. GnuCash showed numbers in the Mac's own
+  regional format, not the English one. This is not an official result.
 - The other five tasks have no published Mac results, and we did not run them:
   CDB-S02 to CDB-S04 and WEB-01 and WEB-02.
 
