@@ -76,16 +76,16 @@ seconds. 🏆 and bold italics mark the best in a row. In CDB-G03, 🏆 marks th
 
 | Task | Cursorious 0.15.10 | aside 1.26 | cua-driver 0.76.3 | cua-driver 0.47.10 | agent-desktop 1.2.0 | macos-harness 0.2.1 | codex-computer-use |
 |---|---|---|---|---|---|---|---|
-| Two-step form with a permission prompt (IR-01) | 🏆 ***5/5, 10*** | 5/5, 13 | 5/5, 19 | 5/5, 16 | 5/5, 20 | 5/5, 18 | 5/5, 20 |
-| Reorder form with a notification (IR-02) | 🏆 ***5/5, 9*** | 5/5, 12 | 5/5, 12 | 🏆 ***5/5, 9*** | 5/5, 21 | 5/5, 13 | 5/5, 15 |
-| Two edits with "save changes?" prompts (IR-03) | 🏆 ***5/5, 12*** | 5/5, 18 | 5/5, 18 | 5/5, 21 | 5/5, 23 | 5/5, 20 | 5/5, 20 |
-| Web sign-up with a cookie banner (IR-04) | 🏆 ***5/5, 12*** | 5/5, 13 | 5/5, 14 | 5/5, 22 | 5/5, 21 | 5/5, 15 | 4/5, 19 |
-| Reorder a list by dragging (MB-09) | 🏆 ***5/5, 8*** | 5/5, 12 | 5/5, 11 | 5/5, 20 | 5/5, 27 | 5/5, 21 | 2/5, 218 |
-| A button that only appears on hover (MB-10) | 🏆 ***5/5, 7*** | 5/5, 12 | 5/5, 14 | 5/5, 15 | 5/5, 15 | 0/5 | 0/5 |
-| A tooltip (MB-11) | 🏆 ***5/5, 15*** | 5/5, 17 | 5/5, 29 | 5/5, 40 | 5/5, 87 | 0/5 | 0/5 |
-| Replan a day from mail, chat, calendar and a sheet (CDB-G02) | 🏆 ***5/5, 34*** | 5/5, 88 | 5/5, 155 | 3/5, 172 | 0/5 | 2/5, 221 | 0/5 |
-| Match payments in mail, GnuCash and a sheet (CDB-G03) | 4/5, ⚡ ***127*** | 🏆 ***5/5***, 139 | 0/5 | 0/5 | 0/5 | 0/5 | 0/5 |
-| Find duplicate reports in a browser and a log (CDB-G04) | 🏆 ***5/5, 32*** | 5/5, 66 | 2/5, 67 | 5/5, 199 | 0/5 | 5/5, 113 | 5/5, 127 |
+| Two-step form with a permission prompt (IR-01) | 🏆 ***5/5, 10 s*** | 5/5, 13 s | 5/5, 19 s | 5/5, 16 s | 5/5, 20 s | 5/5, 18 s | 5/5, 20 s |
+| Reorder form with a notification (IR-02) | 🏆 ***5/5, 9 s*** | 5/5, 12 s | 5/5, 12 s | 🏆 ***5/5, 9 s*** | 5/5, 21 s | 5/5, 13 s | 5/5, 15 s |
+| Two edits with "save changes?" prompts (IR-03) | 🏆 ***5/5, 12 s*** | 5/5, 18 s | 5/5, 18 s | 5/5, 21 s | 5/5, 23 s | 5/5, 20 s | 5/5, 20 s |
+| Web sign-up with a cookie banner (IR-04) | 🏆 ***5/5, 12 s*** | 5/5, 13 s | 5/5, 14 s | 5/5, 22 s | 5/5, 21 s | 5/5, 15 s | 4/5, 19 s |
+| Reorder a list by dragging (MB-09) | 🏆 ***5/5, 8 s*** | 5/5, 12 s | 5/5, 11 s | 5/5, 20 s | 5/5, 27 s | 5/5, 21 s | 2/5, 218 s |
+| A button that only appears on hover (MB-10) | 🏆 ***5/5, 7 s*** | 5/5, 12 s | 5/5, 14 s | 5/5, 15 s | 5/5, 15 s | 0/5 | 0/5 |
+| A tooltip (MB-11) | 🏆 ***5/5, 15 s*** | 5/5, 17 s | 5/5, 29 s | 5/5, 40 s | 5/5, 87 s | 0/5 | 0/5 |
+| Replan a day from mail, chat, calendar and a sheet (CDB-G02) | 🏆 ***5/5, 34 s*** | 5/5, 88 s | 5/5, 155 s | 3/5, 172 s | 0/5 | 2/5, 221 s | 0/5 |
+| Match payments in mail, GnuCash and a sheet (CDB-G03) | 4/5, ⚡ ***127 s*** | 🏆 ***5/5***, 139 s | 0/5 | 0/5 | 0/5 | 0/5 | 0/5 |
+| Find duplicate reports in a browser and a log (CDB-G04) | 🏆 ***5/5, 32 s*** | 5/5, 66 s | 2/5, 67 s | 5/5, 199 s | 0/5 | 5/5, 113 s | 5/5, 127 s |
 | **Runs passed** | 49 of 50 | 🏆 ***50 of 50*** | 42 of 50 | 43 of 50 | 35 of 50 | 32 of 50 | 26 of 50 |
 
 All 50 runs used Cursorious 0.15.10. Its medians add up to 264 seconds, those of
