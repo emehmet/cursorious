@@ -71,10 +71,9 @@ the model.
 The benchmark has 15 tasks. Ten of them have published results on a Mac, from any
 tool, and those are the ten we ran, five times each, with the window in front and
 the screen reserved. Each cell shows how many runs passed and the median time in
-seconds. 🏆 and bold italics mark the best in a row. In CDB-G03, 🏆 marks the most runs passed
-(aside) and ⚡ the fastest (Cursorious).
+seconds. 🏆 and bold italics mark the best in a row.
 
-| Task | Cursorious 0.15.10 | aside 1.26 | cua-driver 0.76.3 | cua-driver 0.47.10 | agent-desktop 1.2.0 | macos-harness 0.2.1 | codex-computer-use |
+| Task | Cursorious 0.15.10 and 0.15.12 | aside 1.26 | cua-driver 0.76.3 | cua-driver 0.47.10 | agent-desktop 1.2.0 | macos-harness 0.2.1 | codex-computer-use |
 |---|---|---|---|---|---|---|---|
 | Two-step form with a permission prompt (IR-01) | 🏆 ***5/5, 10 s*** | 5/5, 13 s | 5/5, 19 s | 5/5, 16 s | 5/5, 20 s | 5/5, 18 s | 5/5, 20 s |
 | Reorder form with a notification (IR-02) | 🏆 ***5/5, 9 s*** | 5/5, 12 s | 5/5, 12 s | 🏆 ***5/5, 9 s*** | 5/5, 21 s | 5/5, 13 s | 5/5, 15 s |
@@ -84,16 +83,26 @@ seconds. 🏆 and bold italics mark the best in a row. In CDB-G03, 🏆 marks th
 | A button that only appears on hover (MB-10) | 🏆 ***5/5, 7 s*** | 5/5, 12 s | 5/5, 14 s | 5/5, 15 s | 5/5, 15 s | 0/5 | 0/5 |
 | A tooltip (MB-11) | 🏆 ***5/5, 15 s*** | 5/5, 17 s | 5/5, 29 s | 5/5, 40 s | 5/5, 87 s | 0/5 | 0/5 |
 | Replan a day from mail, chat, calendar and a sheet (CDB-G02) | 🏆 ***5/5, 34 s*** | 5/5, 88 s | 5/5, 155 s | 3/5, 172 s | 0/5 | 2/5, 221 s | 0/5 |
-| Match payments in mail, GnuCash and a sheet (CDB-G03) | 4/5, ⚡ ***127 s*** | 🏆 ***5/5***, 139 s | 0/5 | 0/5 | 0/5 | 0/5 | 0/5 |
+| Match payments in mail, GnuCash and a sheet (CDB-G03) | 🏆 ***5/5, 134 s*** | 5/5, 139 s | 0/5 | 0/5 | 0/5 | 0/5 | 0/5 |
 | Find duplicate reports in a browser and a log (CDB-G04) | 🏆 ***5/5, 32 s*** | 5/5, 66 s | 2/5, 67 s | 5/5, 199 s | 0/5 | 5/5, 113 s | 5/5, 127 s |
-| **Runs passed** | 49 of 50 | 🏆 ***50 of 50*** | 42 of 50 | 43 of 50 | 35 of 50 | 32 of 50 | 26 of 50 |
+| **Runs passed** | 🏆 ***50 of 50*** | 🏆 ***50 of 50*** | 42 of 50 | 43 of 50 | 35 of 50 | 32 of 50 | 26 of 50 |
 
-All 50 runs used Cursorious 0.15.10. Its medians add up to 264 seconds, those of
-aside to 390. Please read that with care:
+Nine tasks were run with Cursorious 0.15.10 and CDB-G03 with 0.15.12. The medians
+add up to 271 seconds, those of aside to 390. Please read that with care:
 
-- **aside is the more reliable one here.** It passed all of its 50 runs, Cursorious
-  49. The failed run was CDB-G03: the agent did the work in GnuCash right, but wrote
-  its own status and note into the sheet instead of the ones the task asks for.
+- **CDB-G03 took five series to pass five times.** With windows of the benchmark's
+  sizes it passed 4 and 3 of 5 with 0.15.10, 4 and 3 of 5 with 0.15.11, and 5 of 5
+  with 0.15.12; the table shows the last series. In the lost runs the agent wrote
+  its own status words into the sheet, as the allowed ones are on a second sheet
+  it did not open (three times, once also changing a protected transaction), wrote
+  a wrong vendor name (twice), or gave up in GnuCash (once). 0.15.11 returns the
+  other sheets of a workbook with the first step in it. 0.15.12 tells when a
+  window opened and closed again within one call: there, GnuCash had asked whether
+  to save a changed transaction, the agent's own Return had answered Cancel, and
+  the agent took its clicks for lost. In the first 0.15.11 series the other sheets
+  came only in the first run, a fault fixed before the second. aside passed all
+  five of its runs; with five runs a series, 5 of 5 for both does not show that
+  one is more reliable than the other.
 - **The windows have the benchmark's sizes, not its places.** The test Mac's screen
   is 1496 by 967 points, smaller than the benchmark's 1920 by 1080, so a window that
   did not fit was moved left or up, never made smaller. Before we did that, GnuCash
@@ -101,12 +110,12 @@ aside to 390. Please read that with care:
   used that button in all five of its runs.
 - **The tool was improved between series, after looking at what went wrong.** With
   the narrower windows, 0.15.7 passed 48 of 50 and 0.15.8 45 of 50, and CDB-G03
-  alone passed 2 of 5 with 0.15.9 and 3 of 5 with 0.15.10. What failed was
-  fixed in general, not for the task: menus in Electron that were pressed before
-  they had opened, clicks by position after the rows had moved, and a second click
-  on a cell that the guard for moved rows refused. In the 0.15.8 series text
-  recognition stopped working in an app that had run for hours; after a restart it
-  worked again, and the cause is not known.
+  alone passed 2 of 5 with 0.15.9 and 3 of 5 with 0.15.10. What failed was fixed
+  in general, not for the task: menus in Electron that were pressed before they
+  had opened, clicks by position after the rows had moved, a second click on a
+  cell that the guard for moved rows refused, and the two changes above. In the
+  0.15.8 series text recognition stopped working in an app that had run for hours;
+  after a restart it worked again, and the cause is not known.
 - **The machines differ**, and we used a small runner of our own with the approval
   questions off and window pictures on. GnuCash showed numbers in the Mac's own
   regional format, not the English one. This is not an official result.
