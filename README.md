@@ -240,8 +240,13 @@ Points are measured from the top-left corner of the window.
 
 ## Install
 
-You need macOS, the Xcode command line tools and a recent stable
-[Rust](https://rustup.rs). There are no prebuilt downloads yet.
+Download `Cursorious-VERSION.zip` from the
+[latest release](https://github.com/emehmet/cursorious/releases/latest), open it
+and move **Cursorious** to Applications. It needs a Mac with Apple silicon and is
+notarized by Apple.
+
+To build it yourself instead, you need the Xcode command line tools and a recent
+stable [Rust](https://rustup.rs):
 
 ```bash
 git clone https://github.com/emehmet/cursorious.git
@@ -249,7 +254,7 @@ cd cursorious
 scripts/install.sh
 ```
 
-Then allow **Cursorious** in System Settings > Privacy & Security >
+Open it and allow **Cursorious** in System Settings > Privacy & Security >
 Accessibility. It does not need Screen Recording.
 
 ### Optional: window pictures
