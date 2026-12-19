@@ -73,7 +73,7 @@ tool, and those are the ten we ran, five times each, with the window in front an
 the screen reserved. Each cell shows how many runs passed and the median time in
 seconds. 🏆 and bold italics mark the best in a row.
 
-| Task | Cursorious 0.15.10 and 0.15.12 | aside 1.26 | cua-driver 0.76.3 | cua-driver 0.47.10 | agent-desktop 1.2.0 | macos-harness 0.2.1 | codex-computer-use |
+| Task | Cursorious 0.15.12 | aside 1.26 | cua-driver 0.76.3 | cua-driver 0.47.10 | agent-desktop 1.2.0 | macos-harness 0.2.1 | codex-computer-use |
 |---|---|---|---|---|---|---|---|
 | Two-step form with a permission prompt (IR-01) | 🏆 ***5/5, 10 s*** | 5/5, 13 s | 5/5, 19 s | 5/5, 16 s | 5/5, 20 s | 5/5, 18 s | 5/5, 20 s |
 | Reorder form with a notification (IR-02) | 🏆 ***5/5, 9 s*** | 5/5, 12 s | 5/5, 12 s | 🏆 ***5/5, 9 s*** | 5/5, 21 s | 5/5, 13 s | 5/5, 15 s |
