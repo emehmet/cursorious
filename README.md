@@ -90,11 +90,6 @@ seconds. 🏆 and bold italics mark the best in a row.
 Nine tasks were run with Cursorious 0.15.10 and CDB-G03 with 0.15.12. The medians
 add up to 271 seconds, those of aside to 390. Please read that with care:
 
-- **Our last CDB-G03 series, with 0.15.12, passed 5 of 5.** The series before it,
-  with 0.15.10 and 0.15.11, passed 3 or 4 of 5. 0.15.11 returns the other sheets
-  of a workbook, where the allowed status words were, and 0.15.12 tells when a
-  window opened and closed again within one call, as GnuCash's question whether to
-  save a changed transaction did.
 - **The windows have the benchmark's sizes, not its places.** The test Mac's screen
   is 1496 by 967 points, smaller than the benchmark's 1920 by 1080, so a window that
   did not fit was moved left or up, never made smaller. Before we did that, GnuCash
@@ -105,9 +100,11 @@ add up to 271 seconds, those of aside to 390. Please read that with care:
   alone passed 2 of 5 with 0.15.9 and 3 of 5 with 0.15.10. What failed was fixed
   in general, not for the task: menus in Electron that were pressed before they
   had opened, clicks by position after the rows had moved, a second click on a
-  cell that the guard for moved rows refused, and the two changes above. In the
-  0.15.8 series text recognition stopped working in an app that had run for hours;
-  after a restart it worked again, and the cause is not known.
+  cell that the guard for moved rows refused, sheets of a workbook that were never
+  opened, and a question that opened and closed again within one call without the
+  agent knowing. In the 0.15.8 series text recognition stopped working in an app
+  that had run for hours; after a restart it worked again, and the cause is not
+  known.
 - **The machines differ**, and we used a small runner of our own with the approval
   questions off and window pictures on. GnuCash showed numbers in the Mac's own
   regional format, not the English one. This is not an official result.
