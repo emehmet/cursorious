@@ -1,7 +1,8 @@
 #!/bin/bash
 # Builds the release of Cursorious: signed with a Developer ID, notarized by
 # Apple and stapled, so that it opens without a warning on any Mac. Leaves
-# dist/Cursorious-VERSION.zip and its SHA-256 checksum.
+# dist/Cursorious-VERSION.dmg, where the app is dragged to Applications, and its
+# SHA-256 checksum.
 #
 #   scripts/release.sh
 #
@@ -39,8 +40,19 @@ xcrun stapler staple "$APP"
 xcrun stapler validate "$APP"
 spctl --assess --type execute --verbose "$APP"
 
-ZIP="dist/Cursorious-$VERSION.zip"
-ditto -c -k --keepParent "$APP" "$ZIP"
-(cd dist && shasum -a 256 "$(basename "$ZIP")" > "$(basename "$ZIP").sha256")
-echo "Ready: $ZIP"
-cat "$ZIP.sha256"
+# The disk image holds the app and a link to Applications to drag it onto.
+DMG="dist/Cursorious-$VERSION.dmg"
+mkdir dist/image
+ditto "$APP" dist/image/Cursorious.app
+ln -s /Applications dist/image/Applications
+hdiutil create -volname Cursorious -srcfolder dist/image -fs HFS+ -format UDZO -ov "$DMG"
+rm -rf dist/image
+codesign --force --timestamp --sign "$SIGN" "$DMG"
+xcrun notarytool submit "$DMG" --keychain-profile "$PROFILE" --wait
+xcrun stapler staple "$DMG"
+xcrun stapler validate "$DMG"
+spctl --assess --type open --context context:primary-signature --verbose "$DMG"
+
+(cd dist && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
+echo "Ready: $DMG"
+cat "$DMG.sha256"

@@ -240,9 +240,9 @@ Points are measured from the top-left corner of the window.
 
 ## Install
 
-Download `Cursorious-VERSION.zip` from the
+Download `Cursorious-VERSION.dmg` from the
 [latest release](https://github.com/emehmet/cursorious/releases/latest), open it
-and move **Cursorious** to Applications. It needs a Mac with Apple silicon and is
+and drag **Cursorious** onto Applications. It needs a Mac with Apple silicon and is
 notarized by Apple.
 
 To build it yourself instead, you need the Xcode command line tools and a recent
