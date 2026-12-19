@@ -679,6 +679,17 @@ pub fn windows(pid: i32) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// The open windows with their numbers, which stay while titles change.
+pub fn window_numbers(pid: i32) -> Vec<(u32, String)> {
+    let Some(app) = application(pid) else {
+        return vec![];
+    };
+    open_windows(&app)
+        .iter()
+        .map(|(number, w)| (*number, w.string("AXTitle").unwrap_or_default()))
+        .collect()
+}
+
 /// From now on that window counts as the front window of the application.
 /// `index` is its place in `windows`.
 pub fn choose(pid: i32, index: usize) -> Option<Chosen> {

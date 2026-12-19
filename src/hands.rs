@@ -368,6 +368,44 @@ fn describe(pid: i32, window: &Window, positions: bool, started: Instant) -> Val
     result
 }
 
+/// Windows that steps opened: (step, number, title, step that closed it).
+#[derive(Default)]
+struct Flashes(Vec<(usize, u32, String, Option<usize>)>);
+impl Flashes {
+    fn after(&mut self, step: usize, at_start: &[u32], now: &[(u32, String)]) {
+        for (number, title) in now {
+            if !at_start.contains(number) && self.0.iter().all(|f| f.1 != *number) {
+                self.0.push((step, *number, title.clone(), None));
+            }
+        }
+        for flash in self.0.iter_mut().filter(|f| f.3.is_none()) {
+            if now.iter().all(|(n, _)| *n != flash.1) {
+                flash.3 = Some(step);
+            }
+        }
+    }
+
+    fn closed_again(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter_map(|(opened, _, title, closed)| {
+                let title = match title.trim() {
+                    "" => UNTITLED.to_string(),
+                    title => shorten(title),
+                };
+                closed.map(|closed| {
+                    let went = match closed - opened {
+                        0 => "It closed in the same step.".to_string(),
+                        1 => format!("Step {} went to it and it closed.", closed + 1),
+                        _ => format!("Steps {} to {} went to it and it closed.", opened + 2, closed + 1),
+                    };
+                    format!("Step {} opened the window \"{title}\". {went} Send the step that opens it alone to see it.", opened + 1)
+                })
+            })
+            .collect()
+    }
+}
+
 /// The sheets of a LibreOffice workbook, in order.
 fn sheet_names(window: &Window) -> Vec<&str> {
     // The only radio buttons outside the toolbars are the sheets.
@@ -1821,6 +1859,13 @@ pub fn run(
         hands.front()?;
     }
     let before = (window.title.clone(), contents(&window));
+    // A window may open and close again within these steps, such as a question
+    // that a later key answers. The client would not know it was there.
+    let at_start: Vec<u32> = ax::window_numbers(pid)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
+    let mut flashes = Flashes::default();
     // Points are taken from the picture the client has seen.
     let pictured = window.seen.then(|| (window.rect, window.texts.clone()));
     let mut acted = false;
@@ -1853,6 +1898,7 @@ pub fn run(
             result = hands.step(&mut window, step);
         }
         acted |= hands.sent || !passive(step);
+        flashes.after(i, &at_start, &ax::window_numbers(pid));
         // What hovering has brought up stays only as long as the pointer does.
         if !passive(step) && !matches!(step, Step::Hover(_)) {
             mouse::give_back();
@@ -1891,7 +1937,11 @@ pub fn run(
                     Step::WaitMs(_) | Step::WaitText(_) | Step::Scroll(_) | Step::Hover(_)
                 )
             };
-            if steps.iter().any(acts) && before == (window.title.clone(), contents(&window)) {
+            let flashed = flashes.closed_again();
+            if !flashed.is_empty() {
+                result["windows_closed_again"] = json!(flashed);
+            } else if steps.iter().any(acts) && before == (window.title.clone(), contents(&window))
+            {
                 result["unchanged"] = json!("The window shows the same as before these steps. If they were meant to change something here, it needs another way, for example a command in one of the menus.");
             }
             Ok(result)
@@ -1912,6 +1962,23 @@ mod tests {
     fn steps(v: Value) -> Result<Vec<Step>, String> {
         let s: Vec<Step> = serde_json::from_value(v).map_err(|e| e.to_string())?;
         validate(&s, false).map(|_| s)
+    }
+
+    #[test]
+    fn a_window_that_opens_and_closes_within_the_steps_is_told() {
+        let mut flashes = Flashes::default();
+        let start = [1];
+        flashes.after(0, &start, &[(1, "Book".into()), (7, "".into())]);
+        flashes.after(1, &start, &[(1, "Book".into()), (7, "".into())]);
+        flashes.after(2, &start, &[(1, "Book".into())]);
+        let told = flashes.closed_again();
+        assert_eq!(told.len(), 1);
+        assert!(told[0].starts_with("Step 1 opened the window \"(no title)\""));
+        assert!(told[0].contains("Steps 2 to 3 went to it"));
+        // One that stays open is in the list of windows, not here.
+        let mut stays = Flashes::default();
+        stays.after(0, &start, &[(1, "Book".into()), (8, "Save".into())]);
+        assert!(stays.closed_again().is_empty());
     }
 
     #[test]
