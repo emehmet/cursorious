@@ -279,6 +279,10 @@ claude mcp add --scope user cursorious -- /Applications/Cursorious.app/Contents/
 
 Other MCP clients can start the same command over stdio.
 
+Cursorious is also listed in the
+[Glama MCP directory](https://glama.ai/mcp/servers/emehmet/cursorious), where you
+can browse its tools. It runs only on a Mac, so it cannot be tried there online.
+
 The script signs the app with a Developer ID or Apple Development certificate
 if your keychain has one. Without a certificate the signature changes with
 every build, and macOS will ask for the permission again after each one.
