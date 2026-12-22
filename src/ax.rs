@@ -583,6 +583,8 @@ pub struct Window {
     pub url: Option<String>,
     /// The texts were recognized in a picture.
     pub seen: bool,
+    /// Nothing was left out. A large window is read only in part.
+    pub complete: bool,
 }
 
 impl Window {
@@ -1578,6 +1580,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
     let mut text_elements = Vec::new();
     let mut queue = VecDeque::from([(window, 0, "", false)]);
     let mut visited = 0;
+    let mut complete = true;
     while let Some((node, depth, parent, tool)) = queue.pop_front() {
         if parent == "table" && cells.len() < 3000 {
             if let Some(at) = node.filled("AXTitle").and_then(|n| cell_address(&n)) {
@@ -1592,6 +1595,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         }
         visited += 1;
         if visited > 4000 || controls.len() >= 400 || started.elapsed() > limit {
+            complete = false;
             break;
         }
         let role = node.string("AXRole").unwrap_or_default();
@@ -1623,6 +1627,11 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
             let tool = tool || role == "AXToolbar";
             let children = node.children().into_iter();
             queue.extend(children.map(|c| (c, depth + 1, parent, tool)));
+        } else {
+            complete = false;
+        }
+        if texts.len() >= 500 || areas.len() >= 40 {
+            complete = false;
         }
         if is_text {
             text_elements.push(node);
@@ -1648,6 +1657,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         cells,
         url,
         seen: false,
+        complete,
     })
 }
 

@@ -1269,19 +1269,36 @@ impl Hands {
             // Part of the window may stand outside the screen, where no application
             // answers for a point. The list of its controls knows them too.
             let window = ax::read_window(self.pid, READ_LIMIT)?;
-            known = !is_blank(&window);
+            known = window.complete && !is_blank(&window);
+            // A text or an area can be what takes the click too.
+            let named = window.texts.iter().chain(&window.areas);
+            let named = named.filter(|(_, r)| r.is_some_and(|r| r.contains(at)));
+            for (name, _) in named.filter(|_| !checked) {
+                allowed(name)?;
+            }
+            // An icon without a name may lie in a control that has one.
+            let around = |c: &&Control| c.rect().is_some_and(|r| r.contains(at));
+            for control in window.controls.iter().filter(around).filter(|_| !checked) {
+                allowed(&control.name)?;
+            }
             let size = |c: &Control| c.rect().filter(|r| r.contains(at)).map(|r| r.w * r.h);
             let around = window.controls.into_iter();
             let around = around.filter_map(|c| Some((size(&c)?, c)));
             found = around.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, c)| c);
         }
+        let is_named = found.as_ref().is_some_and(|c| !c.name.is_empty());
+        if !checked && !is_named && is_chromium(self.pid) && ax::is_covered(self.pid) {
+            // A page that describes nothing yet would hide what is there.
+            let window = ax::read_window(self.pid, READ_LIMIT)?;
+            known = known && !is_silent(&window, is_browser(&bundle(self.pid)));
+        }
         if !checked {
             match &found {
                 // An unnamed click must not get around the approval that a risky
                 // control needs.
-                Some(control) => allowed(&control.name)?,
+                Some(control) if known => allowed(&control.name)?,
                 None if known => {}
-                None => return Err("What is at that point could not be checked, so it was not clicked. Press it by name.".into()),
+                _ => return Err("What is at that point could not be checked, so it was not clicked. Press it by name.".into()),
             }
         }
         if let Some(control) = &found {
@@ -1889,7 +1906,7 @@ impl Hands {
         // One that shows nothing is a menu of commands. A web page would take the
         // letters for its shortcuts.
         if before.trim().is_empty() {
-            return Err(format!("\"{name}\" shows no choice, so it is a menu and cannot be filled. Nothing was sent. {ASK}"));
+            return Err(format!("\"{name}\" shows no choice, so it may be a menu of commands and was not filled. Nothing was sent. Ask the user, then send {{\"press\":[\"{name}\",\"{text}\"]}} with \"front\": true."));
         }
         needs_no_question(name, text)?;
         // Each letter may pick another item on the way, such as "Always Allow" for

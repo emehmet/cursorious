@@ -28,6 +28,10 @@ extern "C" {
 const AFTERWARDS: Duration = Duration::from_millis(900);
 /// Milliseconds. A busy application takes a while to come.
 const LATE: u64 = 3000;
+/// How long a click counts that was made before the guard began.
+const RECENT: u64 = 1000;
+/// How long an application may take to leave the front.
+const LEAVES: u64 = 500;
 /// Only the newest guard watches, as an older one would work against the next
 /// call.
 static NEWEST: AtomicU64 = AtomicU64::new(0);
@@ -125,7 +129,7 @@ struct Front {
     user: Option<i32>,
     /// Other applications that have been sent back once. One that comes again is
     /// wanted there.
-    sent_back: Vec<i32>,
+    sent_back: Vec<(i32, Instant)>,
 }
 impl Front {
     /// `above`: whether a window of the target lies above theirs.
@@ -155,8 +159,13 @@ impl Front {
             return self.user.map_or(Next::Nothing, Next::GiveBack);
         }
         if let Some(user) = self.user.filter(|user| *user != front) {
-            if !self.sent_back.contains(&front) && went(front) == Went::No {
-                self.sent_back.push(front);
+            let known = self.sent_back.iter().find(|(pid, _)| *pid == front);
+            // It takes several looks until it is gone.
+            let may_leave = known.is_none_or(|(_, at)| !has_come && within(Some(*at), LEAVES));
+            if may_leave && went(front) == Went::No {
+                if known.is_none() {
+                    self.sent_back.push((front, Instant::now()));
+                }
                 return Next::GiveBack(user);
             }
         }
@@ -221,7 +230,7 @@ impl Intent {
         let was_pressed = std::mem::replace(&mut self.is_down, is_pressed);
         let has_begun = is_pressed && !was_pressed;
         // What an older click was for has usually come by now.
-        let counts = |at: Instant| within(Some(at), if at < start { 1000 } else { LATE });
+        let counts = |at: Instant| within(Some(at), if at < start { RECENT } else { LATE });
         let heard = owners::last_press().filter(|(at, _)| counts(*at));
         let noticed = || {
             let place = mouse::location().filter(|_| has_begun);
@@ -238,7 +247,10 @@ impl Intent {
         };
         let press = heard.filter(|(at, _)| is_new(*at)).or_else(noticed);
         if let Some((at, place)) = press.filter(|(at, _)| is_new(*at)) {
-            self.pressed = Some(at);
+            // A button that has been down for long, as in a drag, opens nothing.
+            if !is_first || heard.is_some() {
+                self.pressed = Some(at);
+            }
             let found = cover::window_at(place);
             let click = found.map(|w| (at, w.pid, is_regular(w.pid) == Some(false)));
             // What was clicked before this began may be closed by now, and another
@@ -306,16 +318,18 @@ impl Intent {
         }
         // Such as a click on a link.
         let is_sure = |at: &Instant| self.began.is_some_and(|began| *at >= began);
-        let pressed = self.pressed.filter(is_sure).filter(|at| !was_held(*at));
-        let acted = |key, ms| within(key, ms) || within(pressed, ms);
+        let pressed = self.pressed.filter(|at| !was_held(*at));
+        // A click from just before counts for an application that is on its way, but
+        // is no reason for the target to come.
         if front != target {
-            return if acted(self.key, LATE) {
+            return if within(self.key, LATE) || within(pressed, LATE) {
                 Went::Yes
             } else {
                 Went::No
             };
         }
-        match (acted(self.opened, 1000), is_busy()) {
+        let acted = within(self.opened, 1000) || within(pressed.filter(is_sure), 1000);
+        match (acted, is_busy()) {
             (true, false) => Went::Opened,
             (true, true) => Went::Maybe,
             (false, false) => Went::Odd,
@@ -325,6 +339,13 @@ impl Intent {
 }
 fn within(at: Option<Instant>, ms: u64) -> bool {
     at.is_some_and(|at| at.elapsed() < Duration::from_millis(ms))
+}
+
+/// The application the user was in before the click that may still lead them on.
+/// They may have arrived already when the guard begins.
+fn started_in(press: Option<(Instant, i32)>, now: Option<i32>) -> Option<i32> {
+    let recent = press.filter(|(at, _)| within(Some(*at), RECENT));
+    recent.map(|(_, from)| from).or(now)
 }
 
 fn watch(pid: i32, before: Option<i32>, turn: u64, done: &AtomicBool) {
@@ -337,7 +358,7 @@ fn watch(pid: i32, before: Option<i32>, turn: u64, done: &AtomicBool) {
     };
     let mut intent = Intent::default();
     // The application the user is in.
-    let mut place = before;
+    let mut place = started_in(owners::press_from(), before);
     let mut ends: Option<Instant> = None;
     let mut last = None;
     while ends.is_none_or(|end| Instant::now() < end) && NEWEST.load(SeqCst) == turn {
@@ -373,7 +394,12 @@ fn watch(pid: i32, before: Option<i32>, turn: u64, done: &AtomicBool) {
         match next {
             Next::Nothing => {}
             Next::GiveBack(user) => {
-                if let Some(window) = ax::top_window(user) {
+                // A launcher may have no window to go back to.
+                let mut back = [Some(user), place.filter(|p| *p != pid)]
+                    .into_iter()
+                    .flatten();
+                let found = back.find_map(|pid| Some((pid, ax::top_window(pid)?)));
+                if let Some((user, window)) = found {
                     direct::give_front(user, window);
                 }
             }
@@ -420,6 +446,22 @@ mod tests {
         assert_eq!(next(&mut state, USER, true, true), Next::Nothing);
         assert_eq!(next(&mut state, APP, true, true), Next::Nothing);
         assert_eq!(next(&mut state, APP, false, true), Next::Nothing);
+    }
+    #[test]
+    fn who_is_slow_to_leave_is_not_taken_for_the_user() {
+        let mut state = front(Some(USER));
+        assert_eq!(next(&mut state, THIRD, false, false), Next::GiveBack(USER));
+        assert_eq!(next(&mut state, THIRD, false, false), Next::GiveBack(USER));
+        assert_eq!(next(&mut state, USER, false, false), Next::Nothing);
+        assert_eq!(state.user, Some(USER));
+    }
+    #[test]
+    fn a_click_just_before_tells_where_they_came_from() {
+        let now = Instant::now();
+        let old = now - Duration::from_millis(RECENT + 500);
+        assert_eq!(started_in(Some((now, THIRD)), Some(USER)), Some(THIRD));
+        assert_eq!(started_in(Some((old, THIRD)), Some(USER)), Some(USER));
+        assert_eq!(started_in(None, Some(USER)), Some(USER));
     }
     #[test]
     fn the_way_to_one_application_does_not_let_another_come() {
@@ -504,5 +546,13 @@ mod tests {
         assert_eq!(why(click(APP, false), APP, true, true), Went::No);
         assert_eq!(why(Intent::default(), APP, false, false), Went::Odd);
         assert_eq!(why(Intent::default(), THIRD, false, false), Went::No);
+        // Just before the guard began: a link they have clicked still opens.
+        let early = || Intent {
+            pressed: Some(Instant::now()),
+            began: Some(Instant::now() + Duration::from_millis(1)),
+            ..Intent::default()
+        };
+        assert_eq!(why(early(), THIRD, false, true), Went::Yes);
+        assert_eq!(why(early(), APP, false, true), Went::No);
     }
 }

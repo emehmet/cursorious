@@ -4,6 +4,7 @@
 //! It is decided once for every window, when it is first seen, and then stays,
 //! whoever goes where later. Nothing here asks an application, so the listener
 //! for input may wait for it.
+use crate::direct;
 use std::{
     sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -156,6 +157,8 @@ struct Input {
     held: Option<Instant>,
     /// The last of both, and where it was.
     press: Option<(Instant, (f64, f64))>,
+    /// The application that was in front at that moment.
+    from: Option<i32>,
     /// Calls whose steps run now, and when the last one ended.
     calls: usize,
     ended: Option<Instant>,
@@ -164,6 +167,7 @@ static INPUT: Mutex<Input> = Mutex::new(Input {
     passed: None,
     held: None,
     press: None,
+    from: None,
     calls: 0,
     ended: None,
 });
@@ -274,7 +278,9 @@ pub fn key_passed() {
 }
 /// The user has clicked at that point.
 pub fn pressed(is_held: bool, at: (f64, f64)) {
+    let from = direct::front_pid();
     let mut input = lock(&INPUT);
+    input.from = from;
     let now = Instant::now();
     input.press = Some((now, at));
     match is_held {
@@ -288,6 +294,11 @@ pub fn forget_press() {
 }
 pub fn last_press() -> Option<(Instant, (f64, f64))> {
     lock(&INPUT).press
+}
+/// When that was, and which application was in front then.
+pub fn press_from() -> Option<(Instant, i32)> {
+    let input = lock(&INPUT);
+    Some((input.press?.0, input.from?))
 }
 /// Whether the click at that moment was held back.
 pub fn was_held(at: Instant) -> bool {
