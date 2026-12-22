@@ -24,32 +24,51 @@ tool calls themselves, without the time your agent needs to think.
 | Press 7 Calculator keys and read the result | 1 | about 0.2 s |
 | Draw a clock with 12 numbers in Pinta | 1 | 1.8 s |
 
-## The screen is the agent's while it works
+## It works behind your window
 
-While the agent works, the whole screen is reserved for it. A sign at the bottom
-says so. Your clicks and keys reach no application, so nothing of yours ends up
-among its steps, and a click brings a warning. **Press Esc twice or click Stop** to
-end it at once. This also withdraws all approvals.
+The agent works in one window, and that window stays where it is, also when others
+cover it completely. Clicks, scrolling and keys go right to it. Your own window stays
+in front, and your pointer and keyboard stay with you.
 
-The screen stays reserved between two calls, while the agent thinks. It is yours
-again as soon as the agent says that a call is its last, when Cursorious asks you
-something, and otherwise eight seconds after the last call. The window for forcing
-an application to quit still opens with Command, Option and Escape. Cursorious
-holds your input back itself and keeps none of it, so if it quits, macOS gives the
-input back.
+**Only the window of the agent is kept from you while it works.** What you click,
+scroll or type there reaches nothing, so nothing of yours ends up among its steps, and
+a click brings a warning. Dialogs that its steps open belong to it as well. If a window
+opens just when both you and the agent have done something, it stays yours, and the
+agent stops until it has said which window it means. Everything else is yours: other
+applications, other windows of the same one, the Dock and the menu bar.
 
-The agent has a pointer of its own, and yours stays free to reach the Stop button.
-In applications of Apple, Chromium browsers, Electron applications and Pinta, clicks
-and scrolling go right to the window. Everywhere else they need the real pointer,
-because some applications, LibreOffice among them, would take such a click for one
-at the place where your pointer is. Dragging, hovering and opening a menu button at
-a point always need it. A step borrows the pointer then and puts it back. You do
-not see that: the real pointer is hidden meanwhile, and a drawing of yours stays
-where it is and follows your hand. Only hovering shows it for a moment as it
-arrives, because applications show no tooltip for a pointer that comes hidden.
+A sign in the corner says where the agent is working. **Click the sign, or the window
+itself, to watch:** the window comes to the front and the agent goes on. That click
+presses nothing in the window. **Press Esc twice or click Stop** to end the work at
+once and have the window back. This also withdraws all approvals.
 
-Up to version 0.14 the agent could also work behind your window. That is gone.
-`look` still reads a window without bringing it forward.
+The window stays reserved between two calls, while the agent thinks. It is yours again
+as soon as the agent says that a call is its last, when Cursorious asks you something,
+and otherwise eight seconds after the last call. Cursorious holds your input back
+itself and keeps none of it, so if it quits, macOS gives the input back.
+
+Some things do not work behind other windows:
+
+- **Hovering, dragging and opening a menu button** need the front. The agent then has
+  to ask for the whole screen with `"front": true`. The window comes to the front, all
+  your input is held back, and a sign at the bottom of the screen says so. A step
+  borrows the pointer and puts it back.
+- **Clicking at a point and scrolling** work in applications of Apple, Chromium
+  browsers, Electron and Qt applications, Word and Pinta. Some others, LibreOffice
+  among them, would take such a click for one at the place where your pointer is. There
+  Cursorious refuses it. Pressing by name, filling fields and menus still work.
+- **You in another window of the same application:** an application has one keyboard for
+  all its windows. While you are in it, the agent can press controls by name, but it
+  does not click or type.
+- **A web page that is covered completely** is not drawn by Chromium. The window moves
+  to a free place with a small part showing, and back when the call is over. If there
+  is no free place, the answer to the agent says that it may be old.
+
+An application that brings itself to the front meanwhile, for example with a dialog, is
+sent back at once. If you go to it yourself, with a click, the Dock, Command-Tab or
+Spotlight, you stay there. A file or link that you open in it while the agent works may
+need a second or third try. A click of the agent can change the order of the windows
+behind yours. Yours stays on top.
 
 ### See where it works
 
@@ -226,11 +245,11 @@ and keys go to that window only.
 | Fill cells in LibreOffice | `{"fill": {"B2": "paid", "C2": "12.50"}}` |
 | Choose from the menu bar, without opening it | `{"menu": ["File", "Save"]}` |
 | List what a menu holds | `{"menu": ["File"]}` |
-| Rest the pointer | `{"hover": "Actions"}` `{"hover": [120, 80]}` |
+| Rest the pointer (needs `"front": true`) | `{"hover": "Actions"}` `{"hover": [120, 80]}` |
 | Click, double-click | `{"click": [120, 80]}` `{"double_click": "notes.txt"}` |
-| Reorder a list by name | `{"move": {"item": "Milk", "above": "Bread"}}` |
-| Drag one stroke | `{"drag": [[10, 10], [200, 90]]}` |
-| Drag to another application | `{"drag_to": {"from": [80, 120], "app": "TextEdit", "to": [200, 150]}}` |
+| Reorder a list by name (needs `"front": true`) | `{"move": {"item": "Milk", "above": "Bread"}}` |
+| Drag one stroke (needs `"front": true`) | `{"drag": [[10, 10], [200, 90]]}` |
+| Drag to another application (needs `"front": true`) | `{"drag_to": {"from": [80, 120], "app": "TextEdit", "to": [200, 150]}}` |
 | Type, press a key | `{"type": "hello"}` `{"key": "cmd+z"}` |
 | Type around a circle | `{"type_ring": {"center": [300, 300], "radius": 180, "items": ["12", "1"]}}` |
 | Scroll | `{"scroll": [200, 200, 5]}` |
@@ -345,8 +364,17 @@ No notes were used in the benchmark runs above.
 - Some applications, Pinta among them, do not describe their controls to macOS.
   There the agent needs window pictures.
 - The screen has to be unlocked.
+- While a password field has the focus, or an application such as Terminal has Secure
+  Keyboard Entry on, macOS hides key presses from other programs. Esc twice does not
+  reach Cursorious then. Click Stop or use the menu bar icon instead.
+- Behind other windows an item of a pop-up button is picked by typing its name, and the
+  letters may pick another one on the way. Cursorious therefore does this only while its
+  questions are off. Otherwise the agent has to ask for the front.
+- The first time an application has to be read from pictures after an installation, macOS
+  prepares its text recognition. That can take from half a minute to a few minutes, and
+  no other call is taken meanwhile.
 - Input that is sent to a window uses functions that Apple does not document. A
-  macOS update can break them. The real pointer still works then.
+  macOS update can break them. With `"front": true` the real pointer still works then.
 - Only tested on one Mac so far. Windows and Linux are not supported.
 
 ## Development
@@ -360,9 +388,12 @@ cargo clippy --all-targets -- -D warnings
 |---|---|
 | `src/ax.rs` | Reads windows and presses controls through Accessibility |
 | `src/cursor.rs` | Hiding the real pointer while a step uses it |
-| `src/direct.rs` | Input for one window, without the real pointer |
+| `src/direct.rs` | Input for one window, also behind others |
+| `src/guard.rs` | Keeps the user's window in front |
+| `src/owners.rs` | Notes which windows of an application are the agent's and which are yours |
+| `src/cover.rs` | Keeps a dialog under the pointer from coming to the front |
 | `src/show.rs` | The frame and the pointer of the agent |
-| `src/lock.rs` | Reserves the screen while the agent works |
+| `src/lock.rs` | Reserves the window or the screen while the agent works |
 | `src/tap.rs` | Holds the user's clicks and keys back |
 | `src/hands.rs` | Runs the steps of a call |
 | `src/launch.rs` | Starts an application |

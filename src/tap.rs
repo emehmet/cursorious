@@ -35,11 +35,12 @@ extern "C" {
     fn CFRelease(value: *const c_void);
 }
 
+pub const LEFT_DOWN: u32 = 1;
 pub const KEY_DOWN: u32 = 10;
 pub const SCROLL: u32 = 22;
 const MOVED: u32 = 5;
 /// Press, release and drag of the left, the right and any other button.
-const BUTTON_EVENTS: [[u32; 3]; 3] = [[1, 2, 6], [3, 4, 7], [25, 26, 27]];
+const BUTTON_EVENTS: [[u32; 3]; 3] = [[LEFT_DOWN, 2, 6], [3, 4, 7], [25, 26, 27]];
 const SENDER: u32 = 41;
 pub const KEY_CODE: u32 = 9;
 const IS_REPEAT: u32 = 8;

@@ -2,8 +2,11 @@
 use crate::{
     ax::{self, Control, Focus, Press, Rect, Window},
     consent,
-    direct::Target,
-    image, keys, mouse, policy, show, stop,
+    cover::Cover,
+    direct::{self, Active, Target},
+    image, keys, mouse,
+    owners::{self, Owner},
+    policy, show, stop,
 };
 use enigo::{Axis, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use objc2_app_kit::NSRunningApplication;
@@ -236,7 +239,7 @@ pub fn choose_window(pid: i32, name: &str, restore: bool) -> Result<ax::Chosen, 
     let index = pick_index(&names, name).map_err(|e| {
         if is_missing(&e) {
             format!(
-                "No window is named \"{name}\". Open windows: {}.",
+                "No window is named \"{name}\". Open windows: {}. One on another desktop is not listed. To reach it, ask the user, then send do with \"front\": true.",
                 json!(titles)
             )
         } else {
@@ -268,7 +271,7 @@ fn report(pid: i32, window: &Window, positions: bool, started: Instant) -> Value
         result["menus"] = json!(ax::menus(pid));
     }
     if is_silent(window, is_browser(&bundle(pid))) && is_chromium(pid) && ax::is_covered(pid) {
-        result["note"] = json!("Other windows have covered this one completely since its page was loaded, and such a page describes nothing. Send do with the step {\"wait_ms\":100}, which brings it to the front.");
+        result["note"] = json!("Other windows have covered this one completely since its page was loaded, and such a page describes nothing. Send do with the step {\"wait_ms\":300}, which moves it so that a bit of it shows meanwhile. If that does not help, ask the user to let a part of it show.");
     }
     result
 }
@@ -563,13 +566,18 @@ fn is_browser(bundle: &str) -> bool {
 
 /// Whether its windows are web pages drawn by Chromium.
 fn is_chromium(pid: i32) -> bool {
-    let electron = || {
+    is_browser(&bundle(pid)) || has_framework(pid, "Electron Framework.framework")
+}
+
+/// Whether the application brings this framework with it.
+fn has_framework(pid: i32, name: &str) -> bool {
+    let find = || {
         let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
         let path = app.bundleURL()?.path()?.to_string();
         let frameworks = std::path::Path::new(&path).join("Contents/Frameworks");
-        Some(frameworks.join("Electron Framework.framework").exists())
+        Some(frameworks.join(name).exists())
     };
-    is_browser(&bundle(pid)) || electron() == Some(true)
+    find() == Some(true)
 }
 
 /// The page in the window has not described itself.
@@ -949,7 +957,9 @@ struct Hands {
     rect: Rect,
     /// The stop counter this call started with.
     ticket: u64,
-    /// The client wants the real pointer, as other input had no effect.
+    /// The window is in front and the screen reserved, so the real pointer and
+    /// keyboard are used. Otherwise all input goes right to the window, wherever
+    /// it is, and nothing of the user moves.
     real: bool,
     /// Real input of the current step has been sent.
     sent: bool,
@@ -960,6 +970,10 @@ struct Hands {
     office: bool,
     /// The window describes nothing. Such applications often use GTK.
     blind: bool,
+    /// Held to the end, so that the answer shows what the steps have changed.
+    glimpse: Option<ax::Glimpse>,
+    /// It has ended early, as the user came to look.
+    was_home: bool,
 }
 
 /// Whether a click that is sent to the window arrives where it should. Some
@@ -967,8 +981,45 @@ struct Hands {
 /// one where the real pointer is. A click would then hit whatever is there, so
 /// only those count that are known to do it right.
 fn takes_direct(pid: i32) -> bool {
+    const TRIED: &[&str] = &["com.ximian.pinta", "com.microsoft.word"];
     let app = bundle(pid);
-    app.starts_with("com.apple.") || app == "com.ximian.pinta" || is_chromium(pid)
+    app.starts_with("com.apple.")
+        || TRIED.contains(&app.as_str())
+        || is_chromium(pid)
+        || has_framework(pid, "QtCore.framework")
+}
+
+const NO_POINTER: &str = "It is not known whether this application takes a click or scrolling behind other windows at the right place, so nothing was sent. Press controls by name, fill fields or use a menu step. If that is not enough, ask the user, then send the step with \"front\": true.";
+const NEEDS_FRONT: &str = "Hovering and dragging need the real pointer and the window in front, so nothing was sent. Ask the user, as this reserves the whole screen, then send the step with \"front\": true.";
+const HALFWAY: &str = "The user went to another window of this application, which took the keyboard, so this step stopped halfway. What came before that was already entered, and a field or cell may still be open. Look again and send only the rest, once the user has left that application.";
+const SHARED: &str = "The user is working in another window of this application, which would lose the keyboard, so nothing was sent. Press controls by name, or ask the user to leave that application.";
+
+/// Only the press of a risky item asks the user.
+fn needs_no_question(name: &str, item: &str) -> Result<(), String> {
+    match policy::is_risky_name(item) && !consent::allow_all() {
+        true => Err(format!("\"{item}\" needs the approval of the user, so it was not chosen. Send {{\"press\":[\"{name}\",\"{item}\"]}} with \"front\": true, which asks them.")),
+        false => Ok(()),
+    }
+}
+
+pub fn is_unclear(title: &str) -> String {
+    let title = match title.trim() {
+        "" => UNTITLED.to_string(),
+        title => shorten(title),
+    };
+    format!("The window \"{title}\" has opened while you were at work, but the user did something at the same moment that may have opened it, in this application or in another one. Nothing more was sent, as it may be theirs. If it comes from your own step, send its title as \"window\". Otherwise send the title of your window.")
+}
+
+fn menu_needs_front(control: &Control) -> String {
+    let name = &control.name;
+    // Only a button that shows what is chosen can be filled.
+    let has_value = control.read_value().is_some_and(|v| !v.trim().is_empty());
+    let can_fill = control.role == "PopUpButton" && has_value && consent::allow_all();
+    let way = match can_fill && !name.is_empty() {
+        true => format!("Choose an item with {{\"fill\":{{\"{name}\":\"item\"}}}}"),
+        false => "Look for the same command in the menu bar with a menu step".into(),
+    };
+    format!("An open menu would take the keyboard from the user, so nothing was pressed. {way}, or ask the user, then send the step with \"front\": true.")
 }
 
 /// What the line holds once it has followed to the new cell.
@@ -985,6 +1036,7 @@ fn held_by(line: &ax::InputLine) -> String {
     text
 }
 
+const BACKSPACE: u16 = 51;
 /// Another application has come to the front at just that moment.
 const LEFT: &str =
     "Another application has taken the keyboard meanwhile. The rest of this step was not sent.";
@@ -1039,14 +1091,99 @@ impl Hands {
         self.front()
     }
 
-    /// The window, when pointer input can go right to it. The pointer of the user
-    /// then stays where it is.
-    fn direct(&mut self) -> Result<Option<Target>, String> {
-        if self.real || !takes_direct(self.pid) {
-            return Ok(None);
+    /// The window, when input goes right to it. `None` with the real pointer.
+    fn behind(&self) -> Result<Option<Target>, String> {
+        self.check()?;
+        match self.real {
+            true => Ok(None),
+            false => {
+                let target = self.target()?;
+                self.sure()?;
+                Ok(Some(target))
+            }
         }
-        self.front()?;
-        self.target().map(Some)
+    }
+
+    /// Nothing is sent once a window has opened that may be the user's or the
+    /// agent's. Going on in the old one could be as wrong as in the new one.
+    fn sure(&self) -> Result<(), String> {
+        if self.real {
+            return Ok(());
+        }
+        ax::unclear(self.pid).map_or(Ok(()), |title| Err(is_unclear(&title)))
+    }
+
+    /// The keyboard of the application is still in a window of the agent. This
+    /// asks for the window only, as the focus moves within it.
+    fn stays(&self) -> Result<(), String> {
+        self.check()?;
+        self.not_shared()?;
+        let owner = ax::focused_owner(self.pid);
+        self.sure()?;
+        match owner {
+            None | Some(Owner::Agent) => Ok(()),
+            _ => Err("Another window of this application has taken the keyboard, so this step stopped halfway. Look again and send only the rest.".into()),
+        }
+    }
+
+    /// An application has one keyboard for all its windows.
+    fn not_shared(&self) -> Result<(), String> {
+        match direct::in_front(self.pid) && !ax::has_keys(self.pid) {
+            true if self.sent => Err(HALFWAY.into()),
+            true => Err(SHARED.into()),
+            false => Ok(()),
+        }
+    }
+
+    /// Gives the window the keyboard inside its application, for as long as the
+    /// returned value lives.
+    fn hold_keys(&self, target: &Target) -> Result<Option<Active>, String> {
+        self.not_shared()?;
+        let active = target.activate(true)?;
+        if self.wait_for(|| ax::has_keys(self.pid))? {
+            return Ok(active);
+        }
+        Err(match ax::focused_title(self.pid) {
+            Some(title) => format!("The window {title:?} of this application has the keyboard and does not give it away. Nothing was typed. Finish or close that one first, then send these steps again."),
+            None => "The chosen window did not take the keyboard. Nothing was typed. Use fill or press.".into(),
+        })
+    }
+
+    /// Whether text may be sent on. The user may have gone to another window, a
+    /// Return may have closed this one, and a Tab may lead to a password.
+    fn may_type(&self) -> Result<(), String> {
+        self.check()?;
+        self.not_shared()?;
+        if !self.wait_for(|| ax::has_keys(self.pid))? {
+            return Err("The window does not have the keyboard any more. The rest was not typed. Look again before going on.".into());
+        }
+        self.sure()?;
+        if ax::focus_in(self.pid) == Focus::Secret {
+            return Err("A password field has focus. The user types passwords.".into());
+        }
+        Ok(())
+    }
+
+    /// Input at a point reaches whatever window of the application is on top, such
+    /// as a popover. The answer is that window.
+    fn clear(&self, target: &Target, at: (f64, f64)) -> Result<Target, String> {
+        let reached = || ax::reached_at(self.pid, at.0, at.1);
+        // It may be raised among them. The window of the user goes back on top at
+        // once, and the keyboard never leaves it.
+        if reached().is_none() && !direct::in_front(self.pid) {
+            let user = direct::front_pid();
+            ax::lift_chosen(self.pid);
+            if let Some(user) = user {
+                ax::raise_top(user);
+            }
+            self.wait_for(|| reached().is_some())?;
+        }
+        let (window, origin) = reached().ok_or("Another window of the same application covers that point of the chosen window. No input was sent. Press controls by name. If that is not enough, ask the user, then send the step with \"front\": true.")?;
+        Ok(Target {
+            window,
+            origin,
+            ..*target
+        })
     }
 
     fn target(&self) -> Result<Target, String> {
@@ -1094,17 +1231,12 @@ impl Hands {
     }
 
     fn click(&mut self, at: (f64, f64), count: i64, checked: bool) -> Result<(), String> {
-        let found = ax::inside(self.pid, at.0, at.1);
-        // Their menu follows the real pointer.
-        let menu = found.is_some_and(|c| matches!(c.role, "PopUpButton" | "MenuButton"));
-        let direct = self.direct()?.filter(|_| !menu);
+        if let Some(target) = self.behind()? {
+            return self.click_behind(&target, at, count, checked);
+        }
         self.front()?;
         self.uncovered(at, !checked)?;
         show::point(self.pid, at, true);
-        if let Some(target) = direct {
-            self.sent = true;
-            return target.click(at, count, self.blind);
-        }
         self.go(at)?;
         sleep(ms(12));
         for n in 1..=count {
@@ -1118,8 +1250,152 @@ impl Hands {
         Ok(())
     }
 
+    /// A click that goes right to the window, whatever lies above it.
+    fn click_behind(
+        &mut self,
+        target: &Target,
+        at: (f64, f64),
+        count: i64,
+        checked: bool,
+    ) -> Result<(), String> {
+        let target = self.clear(target, at)?;
+        self.not_shared()?;
+        let mut found = ax::inside(self.pid, Some(target.window), at.0, at.1);
+        let mut known = found.is_some() || self.blind;
+        // A popover or the like has a window of its own, and the controls of the
+        // chosen one say nothing about it.
+        let is_chosen = ax::window_number(self.pid) == Some(target.window);
+        if !known && is_chosen {
+            // Part of the window may stand outside the screen, where no application
+            // answers for a point. The list of its controls knows them too.
+            let window = ax::read_window(self.pid, READ_LIMIT)?;
+            known = window.complete && !is_blank(&window);
+            // A text or an area can be what takes the click too.
+            let named = window.texts.iter().chain(&window.areas);
+            let named = named.filter(|(_, r)| r.is_some_and(|r| r.contains(at)));
+            for (name, _) in named.filter(|_| !checked) {
+                allowed(name)?;
+            }
+            // An icon without a name may lie in a control that has one.
+            let around = |c: &&Control| c.rect().is_some_and(|r| r.contains(at));
+            for control in window.controls.iter().filter(around).filter(|_| !checked) {
+                allowed(&control.name)?;
+            }
+            let size = |c: &Control| c.rect().filter(|r| r.contains(at)).map(|r| r.w * r.h);
+            let around = window.controls.into_iter();
+            let around = around.filter_map(|c| Some((size(&c)?, c)));
+            found = around.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, c)| c);
+        }
+        let is_named = found.as_ref().is_some_and(|c| !c.name.is_empty());
+        if !checked && !is_named && is_chromium(self.pid) && ax::is_covered(self.pid) {
+            // A page that describes nothing yet would hide what is there.
+            let window = ax::read_window(self.pid, READ_LIMIT)?;
+            known = known && !is_silent(&window, is_browser(&bundle(self.pid)));
+        }
+        if !checked {
+            match &found {
+                // An unnamed click must not get around the approval that a risky
+                // control needs.
+                Some(control) if known => allowed(&control.name)?,
+                None if known => {}
+                _ => return Err("What is at that point could not be checked, so it was not clicked. Press it by name.".into()),
+            }
+        }
+        if let Some(control) = &found {
+            if matches!(control.role, "PopUpButton" | "MenuButton") {
+                return Err(menu_needs_front(control));
+            }
+        }
+        let _cover = Cover::over(self.pid);
+        if takes_direct(self.pid) {
+            show::point(self.pid, at, true);
+            self.sent = true;
+            return target.click(at, count, self.blind);
+        }
+        // LibreOffice confirms a press and ignores it.
+        let button = found.filter(|c| {
+            let role = matches!(c.role, "Button" | "CheckBox" | "RadioButton" | "Link");
+            role && count == 1 && !self.office
+        });
+        let button = button.ok_or(NO_POINTER)?;
+        show::point(self.pid, at, true);
+        self.sent = true;
+        match button.press() {
+            Press::Unsupported => Err(NO_POINTER.into()),
+            Press::Done => Ok(()),
+            Press::Unclear(code) => Err(format!("\"{}\" was pressed but the application did not confirm it ({code}). Look before repeating.", button.name)),
+        }
+    }
+
+    fn scroll(&mut self, at: (f64, f64), lines: i32) -> Result<(), String> {
+        if let Some(target) = self.behind()? {
+            let target = self.clear(&target, at)?;
+            if !takes_direct(self.pid) {
+                return Err(NO_POINTER.into());
+            }
+            show::point(self.pid, at, false);
+            self.sent = true;
+            return target.scroll(at, lines);
+        }
+        self.front()?;
+        self.uncovered(at, false)?;
+        show::point(self.pid, at, false);
+        self.go(at)?;
+        self.sent = true;
+        self.front()?
+            .scroll(lines, Axis::Vertical)
+            .map_err(|e| e.to_string())
+    }
+
+    fn needs_front(&self) -> Result<(), String> {
+        match self.real {
+            true => Ok(()),
+            false => Err(NEEDS_FRONT.into()),
+        }
+    }
+
+    /// A page of Chromium that other windows cover completely does not draw, so
+    /// nobody learns what a step has changed in it, and it takes no keys. While
+    /// this is held, a bit of its window shows in a free place.
+    fn glimpse(&self) -> Result<Option<ax::Glimpse>, String> {
+        if self.real || !is_chromium(self.pid) || !ax::is_covered(self.pid) {
+            return Ok(None);
+        }
+        let glimpse = ax::glimpse(self.pid);
+        if glimpse.is_some() {
+            self.pause(ms(250))?;
+        }
+        Ok(glimpse)
+    }
+
+    /// Between steps or while nothing is sent: a window that was moved for the
+    /// glimpse goes back when the user has come to look at it, and may be moved
+    /// again when they have left.
+    fn place_window(&mut self, window: &mut Window) -> Result<(), String> {
+        if self.glimpse.is_none() && !self.was_home {
+            return Ok(());
+        }
+        // They may also be in another window of the same application.
+        let is_here =
+            direct::in_front(self.pid) && ax::focused_owner(self.pid) == Some(Owner::Agent);
+        if self.glimpse.is_some() && is_here {
+            self.glimpse = None;
+            self.was_home = true;
+        } else if self.was_home && !is_here && ax::is_covered(self.pid) {
+            // Only one try, as looking for a place moves the window about.
+            self.was_home = false;
+            self.glimpse = self.glimpse()?;
+        } else {
+            return Ok(());
+        }
+        *window = ax::read_window(self.pid, READ_LIMIT)?;
+        self.rect = window.rect;
+        Ok(())
+    }
+
     /// Applications notice a pointer that travels, not one that jumps.
     fn hover(&mut self, at: (f64, f64)) -> Result<(), String> {
+        self.needs_front()?;
         self.front()?;
         self.uncovered(at, false)?;
         show::point(self.pid, at, false);
@@ -1137,6 +1413,7 @@ impl Hands {
     }
 
     fn drag_to(&mut self, step: &Handover) -> Result<(), String> {
+        self.needs_front()?;
         let receiver = *self.receivers.get(&step.app).ok_or("Unknown receiver.")?;
         let from = self.point(step.from)?;
         let rect =
@@ -1152,6 +1429,7 @@ impl Hands {
     }
 
     fn drag(&mut self, path: &[(f64, f64)], receiver: i32) -> Result<(), String> {
+        self.needs_front()?;
         self.front()?;
         let last = path.len() - 1;
         for (i, at) in path.iter().enumerate() {
@@ -1195,8 +1473,29 @@ impl Hands {
 
     /// Chooses an item of the menu bar. No menu opens.
     fn menu(&mut self, path: &[String]) -> Result<(), String> {
-        self.front()?;
-        let item = ax::menu_item(self.pid, path)?;
+        let behind = self.behind()?;
+        match &behind {
+            None => self.front().map(|_| ())?,
+            // The menu bar belongs to the window the user is in.
+            Some(_) => self.not_shared()?,
+        }
+        let _cover = behind.as_ref().map(|_| Cover::over(self.pid));
+        let mut item = ax::menu_item(self.pid, path)?;
+        let mut _active = None;
+        if let Some(target) = behind {
+            // An item acts on the window with the keyboard, and many are only
+            // available while the application is active.
+            if !item.enabled || !ax::has_keys(self.pid) {
+                _active = self.hold_keys(&target)?;
+                item = ax::menu_item(self.pid, path)?;
+                // Many applications update their menus only a second after that.
+                let until = Instant::now() + ms(1500);
+                while !item.enabled && Instant::now() < until {
+                    self.pause(ms(40))?;
+                    item = ax::menu_item(self.pid, path)?;
+                }
+            }
+        }
         if !item.enabled {
             return Err(format!("\"{}\" is disabled.", path.join(" > ")));
         }
@@ -1281,37 +1580,67 @@ impl Hands {
         const DELETE: u16 = 117;
         const ESCAPE: u16 = 53;
         // Every key is checked, as one in the wrong cell replaces what it holds.
-        self.keyboard()?;
-        let target = self.target()?;
+        let behind = self.behind()?;
+        let _cover = behind.as_ref().map(|_| Cover::over(self.pid));
+        let (target, _active) = match behind {
+            Some(target) => (target, self.hold_keys(&target)?),
+            None => {
+                self.keyboard()?;
+                (self.target()?, None)
+            }
+        };
         let writes = cells.iter().any(|(_, text)| text.is_some());
         let line = writes.then(|| ax::InputLine::find(self.pid)).flatten();
         let mut formulas = Vec::new();
+        let mut done: Option<&str> = None;
         for (address, text) in cells {
-            self.keyboard()?;
+            match self.real {
+                true => self.keyboard().map(|_| ())?,
+                false => self.not_shared()?,
+            }
+            let told = |e: String| match done {
+                Some(done) if e == HALFWAY => format!("{e} The last finished cell is {done}."),
+                _ => e,
+            };
+            self.sent = true;
+            // The user can go to another workbook at any moment.
+            let go_on = || {
+                self.check()?;
+                match self.real {
+                    true => Ok(()),
+                    false => self.not_shared().map_err(told),
+                }
+            };
+            // A key that ends an entry replaces what a cell holds, so it is also
+            // checked that no other workbook has opened.
+            let stays = || match self.real {
+                true => go_on(),
+                false => self.stays().map_err(told),
+            };
+            let tap = |code, flags| stays().and_then(|()| target.tap(code, flags));
             if let Some(rect) = show::active().then(|| place(address)).flatten() {
                 show::point(self.pid, rect.center(), false);
             }
             let there = || ax::focused_cell(self.pid);
             let in_box = || ax::focused_text(self.pid);
-            target.tap(to_box, flags)?;
+            tap(to_box, flags)?;
             if !self.wait_for(|| in_box().is_some())? {
                 return Err(format!(
                     "The box for the address of {address} did not open. Nothing was typed."
                 ));
             }
             // It does not always select the old address itself.
-            target.tap(select_all, command)?;
-            target.characters(address, || self.check())?;
+            tap(select_all, command)?;
+            target.characters(address, go_on)?;
             // It may have completed the address to the name of a range.
-            target.tap(DELETE, 0)?;
+            tap(DELETE, 0)?;
             if !self.wait_for(|| in_box().as_deref() == Some(address))? {
-                stop::sent_escape();
-                target.tap(ESCAPE, 0)?;
+                tap(ESCAPE, 0)?;
                 return Err(format!(
                     "{address} could not be entered. Nothing was typed there."
                 ));
             }
-            target.tap(RETURN, 0)?;
+            tap(RETURN, 0)?;
             let cell = address.rsplit('.').next().unwrap_or(address);
             if !self.wait_for(|| there().as_deref() == Some(cell))? {
                 return Err(format!(
@@ -1326,13 +1655,14 @@ impl Hands {
                     continue;
                 }
                 if !text.is_empty() {
-                    target.characters(text, || self.check())?;
+                    target.characters(text, go_on)?;
                 }
                 // Removes what LibreOffice has added from the cells above, or
                 // the content of a cell that is to be empty.
-                target.tap(DELETE, 0)?;
-                target.tap(RETURN, 0)?;
+                tap(DELETE, 0)?;
+                tap(RETURN, 0)?;
             }
+            done = Some(address);
         }
         Ok(formulas)
     }
@@ -1427,7 +1757,10 @@ impl Hands {
 
     /// Replaces what a field holds, then reads it back.
     fn fill(&mut self, window: &mut Window, name: &str, text: &str) -> Result<(), String> {
-        self.front()?;
+        let behind = self.behind()?;
+        if behind.is_none() {
+            self.front()?;
+        }
         if window.seen {
             return self.fill_seen(window, name, text);
         }
@@ -1452,6 +1785,9 @@ impl Hands {
             self.wait_for(|| field.rect().is_some())?;
         }
         self.show(field, false);
+        if let Some(target) = behind {
+            return self.fill_behind(&target, field, name, text);
+        }
         field.request_focus();
         if !self.wait_for(|| field.is_focused(self.pid))? {
             let at = field.rect().ok_or(format!("\"{name}\" has no position."))?;
@@ -1474,8 +1810,165 @@ impl Hands {
         Err(format!("\"{name}\" now holds \"{}\".", shorten(&holds())))
     }
 
+    /// Puts a text into a field without a key. It is asked for again and again,
+    /// as a page that nobody can see reports its changes late.
+    fn put(&self, field: &Control, text: &str) -> Result<bool, String> {
+        let is_filled = || field.read_value().unwrap_or_default().trim() == text.trim();
+        field.set_value(text);
+        for _ in 0..4 {
+            field.reveal();
+            if self.wait_for(is_filled)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The same for a window behind others.
+    fn fill_behind(
+        &mut self,
+        target: &Target,
+        field: &Control,
+        name: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let holds = || field.read_value().unwrap_or_default();
+        let is_filled = || holds().trim() == text.trim();
+        // Then the keyboard of this application is with the user.
+        if let Err(why) = self.not_shared() {
+            self.sent = true;
+            return match self.put(field, text)? {
+                true => Ok(()),
+                false => Err(why),
+            };
+        }
+        // Held until the field is done, as some pages take the focus from a field
+        // when their window stops being active.
+        let mut _active = self.hold_keys(target)?;
+        field.request_focus();
+        if !self.wait_for(|| field.is_focused(self.pid))? {
+            if takes_direct(self.pid) {
+                let at = field.rect().ok_or(format!("\"{name}\" has no position."))?;
+                drop(_active.take());
+                self.click(at.center(), 1, true)?;
+                _active = self.hold_keys(target)?;
+            }
+            if !self.wait_for(|| field.is_focused(self.pid))? {
+                self.sent = true;
+                return match self.put(field, text)? {
+                    true => Ok(()),
+                    false => Err(format!(
+                        "\"{name}\" did not take the focus. Nothing was typed."
+                    )),
+                };
+            }
+        }
+        self.may_type()?;
+        self.sent = true;
+        let (code, flags) = keys::to_code(&keys::parse("cmd+a")?)?;
+        target.stroke(code, flags)?;
+        if text.is_empty() {
+            target.stroke(BACKSPACE, 0)?;
+        } else {
+            let mut rest = text;
+            while !rest.is_empty() {
+                let end = rest.char_indices().nth(20).map_or(rest.len(), |(i, _)| i);
+                let (part, after) = rest.split_at(end);
+                self.stays()?;
+                target.characters(part, || self.check().and_then(|()| self.not_shared()))?;
+                rest = after;
+            }
+        }
+        if self.wait_for(is_filled)? || self.put(field, text)? {
+            return Ok(());
+        }
+        Err(format!("\"{name}\" now holds \"{}\".", shorten(&holds())))
+    }
+
+    /// Picks an item of a pop-up button without opening its menu, which would
+    /// take the keyboard from the user. Typing the name of an item into the
+    /// closed button picks it too.
+    fn choose_behind(
+        &mut self,
+        target: &Target,
+        button: &Control,
+        name: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        const ASK: &str = "Its items are only listed while the menu is open. For that ask the user, then send the step with \"front\": true.";
+        let wanted = text.trim().to_lowercase();
+        let value = || button.read_value().unwrap_or_default();
+        let is_chosen = || value().trim().to_lowercase() == wanted;
+        let before = value();
+        if is_chosen() {
+            return Ok(());
+        }
+        // One that shows nothing is a menu of commands. A web page would take the
+        // letters for its shortcuts.
+        if before.trim().is_empty() {
+            return Err(format!("\"{name}\" shows no choice, so it may be a menu of commands and was not filled. Nothing was sent. Ask the user, then send {{\"press\":[\"{name}\",\"{text}\"]}} with \"front\": true."));
+        }
+        needs_no_question(name, text)?;
+        // Each letter may pick another item on the way, such as "Always Allow" for
+        // "Always". Nobody could be asked about it, as the items are not known.
+        if !consent::allow_all() {
+            return Err(format!("\"{text}\" was not chosen. Behind other windows it is picked by typing, which may pick an item that needs the approval of the user. {ASK}"));
+        }
+        let web = is_chromium(self.pid);
+        self.show(button, true);
+        let _cover = Cover::over(self.pid);
+        let _active = self.hold_keys(target)?;
+        button.request_focus();
+        if !self.wait_for(|| button.is_focused(self.pid))? {
+            return Err(format!(
+                "\"{name}\" did not take the focus. Nothing was chosen. {ASK}"
+            ));
+        }
+        self.sent = true;
+        let choose = |item: &str| {
+            // A space would open the menu, but not in the middle of a name that is
+            // typed into a page.
+            let word = match web {
+                true => item.trim(),
+                false => item.split_whitespace().next().unwrap_or_default(),
+            };
+            target.characters(word, || self.check().and_then(|()| self.not_shared()))
+        };
+        choose(text)?;
+        // macOS applies it once the typing has paused for a second.
+        for _ in 0..6 {
+            if self.wait_for(is_chosen)? {
+                return Ok(());
+            }
+        }
+        let now = value();
+        if now == before {
+            return Err(format!(
+                "\"{name}\" still shows \"{}\". {ASK}",
+                shorten(&now)
+            ));
+        }
+        // Another item begins with the same word.
+        choose(&before)?;
+        for _ in 0..6 {
+            if self.wait_for(|| value() == before)? {
+                return Err(format!("\"{text}\" could not be told from \"{}\", so \"{name}\" shows \"{}\" again. {ASK}", shorten(&now), shorten(&before)));
+            }
+        }
+        Err(format!(
+            "\"{name}\" now shows \"{}\" instead of \"{}\". {ASK}",
+            shorten(&value()),
+            shorten(&before)
+        ))
+    }
+
     /// Picks an item of a pop-up button.
     fn choose(&mut self, window: &mut Window, name: &str, text: &str) -> Result<(), String> {
+        if let Some(target) = self.behind()? {
+            let button = pick(&window.controls, name)?;
+            return self.choose_behind(&target, button, name, text);
+        }
+        needs_no_question(name, text)?;
         let wanted = text.trim().to_lowercase();
         let shows =
             |c: &Control| c.read_value().unwrap_or_default().trim().to_lowercase() == wanted;
@@ -1596,6 +2089,7 @@ impl Hands {
 
     /// Drags a list item to just above or below another one.
     fn reorder(&mut self, window: &mut Window, step: &Move) -> Result<(), String> {
+        self.needs_front()?;
         // After an earlier move the items are still sliding to their places.
         *window = settled(self.pid)?;
         let (next_to, share) = match (&step.above, &step.below) {
@@ -1612,6 +2106,9 @@ impl Hands {
 
     /// In parts, so that little is lost if another window takes the keyboard.
     fn write(&mut self, text: &str) -> Result<(), String> {
+        if !self.real {
+            return self.write_part(text);
+        }
         let mut rest = text;
         while !rest.is_empty() {
             let end = rest.char_indices().nth(20).map_or(rest.len(), |(i, _)| i);
@@ -1623,6 +2120,28 @@ impl Hands {
     }
 
     fn write_part(&mut self, text: &str) -> Result<(), String> {
+        if let Some(target) = self.behind()? {
+            let _cover = Cover::over(self.pid);
+            let _active = self.hold_keys(&target)?;
+            let first = target.window;
+            for line in text.split_inclusive(['\n', '\t']) {
+                let mut rest = line;
+                while !rest.is_empty() {
+                    let end = rest.char_indices().nth(20).map_or(rest.len(), |(i, _)| i);
+                    let (part, after) = rest.split_at(end);
+                    self.may_type()?;
+                    // The one before may have closed a dialog.
+                    let target = self.target()?;
+                    if target.window != first && ax::was_open(self.pid, target.window) {
+                        return Err("The window closed while this was typed. The rest was not typed, as it would have gone to another window that was already open. Look again before going on.".into());
+                    }
+                    self.sent = true;
+                    target.characters(part, || self.check().and_then(|()| self.not_shared()))?;
+                    rest = after;
+                }
+            }
+            return Ok(());
+        }
         self.keyboard()?;
         if ax::focus_in(self.pid) == Focus::Secret {
             return Err("A password field has focus. The user types passwords.".into());
@@ -1651,6 +2170,13 @@ impl Hands {
 
     fn key(&mut self, combo: &str) -> Result<(), String> {
         let keys = keys::parse(combo)?;
+        if let Some(target) = self.behind()? {
+            let (code, flags) = keys::to_code(&keys)?;
+            let _cover = Cover::over(self.pid);
+            let _active = self.hold_keys(&target)?;
+            self.sent = true;
+            return target.stroke(code, flags);
+        }
         if keys.contains(&keys::Named::Escape) {
             stop::sent_escape();
         }
@@ -1684,6 +2210,7 @@ impl Hands {
     fn press(&mut self, window: &mut Window, names: &[String]) -> Result<(), String> {
         for (i, name) in names.iter().enumerate() {
             self.check()?;
+            self.sure()?;
             self.sent |= i > 0;
             if self.office && ax::cell_address(name).is_some() && !window.cells.is_empty() {
                 self.go_to(name)?;
@@ -1704,6 +2231,12 @@ impl Hands {
                         .visible(window, name)
                         .map_err(|e| format!("{e} {done}"))?
                         .center();
+                    // A row can be selected without a click.
+                    if !self.real && ax::select_row(self.pid, at.0, at.1) {
+                        show::point(self.pid, at, true);
+                        self.sent = true;
+                        continue;
+                    }
                     self.click(at, 1, false)
                         .map_err(|e| format!("{e} {done}"))?;
                     continue;
@@ -1721,9 +2254,15 @@ impl Hands {
                 *window = settled(self.pid)?;
                 continue;
             }
+            if !self.real && matches!(control.role, "PopUpButton" | "MenuButton") {
+                return Err(format!("{} {done}", menu_needs_front(control)));
+            }
             self.show(control, true);
             let item = control.role == "MenuItem";
-            match control.press() {
+            let cover = (!self.real).then(|| Cover::over(self.pid));
+            let pressed = control.press();
+            drop(cover);
+            match pressed {
                 Press::Done => {}
                 Press::Unsupported => {
                     let at = self
@@ -1750,6 +2289,7 @@ impl Hands {
         let wanted = text.to_lowercase();
         loop {
             self.check()?;
+            self.place_window(window)?;
             *window = ax::read_window(self.pid, READ_LIMIT)?;
             recognize(self.pid, window, false);
             if window
@@ -1805,21 +2345,21 @@ impl Hands {
             }),
             Step::Type(text) => self.write(text),
             Step::Key(combo) => self.key(combo),
-            Step::Scroll([x, y, lines]) => self.point([*x, *y]).and_then(|at| {
-                self.front()?;
-                self.uncovered(at, false)?;
-                show::point(self.pid, at, false);
-                if let Some(target) = self.direct()? {
-                    self.sent = true;
-                    return target.scroll(at, lines.round() as i32);
-                }
-                self.go(at)?;
-                self.front()?
-                    .scroll(lines.round() as i32, Axis::Vertical)
-                    .map_err(|e| e.to_string())
-            }),
+            Step::Scroll([x, y, lines]) => self
+                .point([*x, *y])
+                .and_then(|at| self.scroll(at, lines.round() as i32)),
             Step::WaitText(text) => self.wait_text(window, text),
-            Step::WaitMs(n) => self.pause(ms(*n)),
+            Step::WaitMs(n) => {
+                let until = Instant::now() + ms(*n);
+                loop {
+                    let left = until.saturating_duration_since(Instant::now());
+                    self.pause(left.min(ms(200)))?;
+                    if left <= ms(200) {
+                        return Ok(());
+                    }
+                    self.place_window(window)?;
+                }
+            }
         }
     }
 }
@@ -1828,7 +2368,7 @@ pub fn run(
     pid: i32,
     steps: &[Step],
     positions: bool,
-    // With the real pointer, as the client has asked for it.
+    // In front with the real pointer, as the client has asked for it.
     real: bool,
     receivers: HashMap<String, i32>,
     ticket: u64,
@@ -1854,9 +2394,16 @@ pub fn run(
         enigo: None,
         office: bundle(pid).starts_with("org.libreoffice"),
         blind: window.seen,
+        glimpse: None,
+        was_home: false,
     };
-    if !steps.is_empty() {
+    if real && !steps.is_empty() {
         hands.front()?;
+    }
+    hands.glimpse = hands.glimpse()?;
+    if hands.glimpse.is_some() {
+        window = ax::read_window(pid, READ_LIMIT)?;
+        hands.rect = window.rect;
     }
     let before = (window.title.clone(), contents(&window));
     // A window may open and close again within these steps, such as a question
@@ -1866,11 +2413,16 @@ pub fn run(
         .map(|(n, _)| n)
         .collect();
     let mut flashes = Flashes::default();
+    let mut work = None;
     // Points are taken from the picture the client has seen.
     let pictured = window.seen.then(|| (window.rect, window.texts.clone()));
     let mut acted = false;
     for (i, step) in steps.iter().enumerate() {
         ax::renew_chosen(pid);
+        if !real {
+            ax::remember_windows(pid);
+        }
+        let placed = hands.place_window(&mut window);
         if let (true, Some((rect, texts)), Some(p)) = (acted, &pictured, point_of(step)) {
             let at = (rect.x + p[0], rect.y + p[1]);
             if has_moved(pid, texts, at) {
@@ -1891,7 +2443,14 @@ pub fn run(
             Ok(())
         };
         hands.sent = false;
-        let mut result = fresh.and_then(|()| hands.step(&mut window, step));
+        // What opens from now on may be the work of this step.
+        if !real && !passive(step) {
+            owners::step(pid);
+            work.get_or_insert_with(owners::Work::start);
+        }
+        let mut result = placed
+            .and(fresh)
+            .and_then(|()| hands.step(&mut window, step));
         if !hands.sent && result.as_ref().is_err_and(|e| e == LEFT) {
             // Nothing has happened yet, so the window may come back once.
             hands.enigo = None;
@@ -1903,7 +2462,11 @@ pub fn run(
         if !passive(step) && !matches!(step, Step::Hover(_)) {
             mouse::give_back();
         }
-        if let Err(e) = result {
+        if let Err(mut e) = result {
+            // A wait does not find what is in such a window.
+            if let Some(title) = ax::unclear(pid).filter(|_| !real && passive(step)) {
+                e = format!("{e} {}", is_unclear(&title));
+            }
             let e = format!("Step {} of {} failed: {e}", i + 1, steps.len());
             if stop::count() != ticket {
                 return Err(e);
@@ -1938,11 +2501,20 @@ pub fn run(
                 )
             };
             let flashed = flashes.closed_again();
+            let unclear = ax::unclear(pid).filter(|_| !real);
+            if let Some(title) = &unclear {
+                result["new_window"] = json!(is_unclear(title));
+            }
             if !flashed.is_empty() {
                 result["windows_closed_again"] = json!(flashed);
-            } else if steps.iter().any(acts) && before == (window.title.clone(), contents(&window))
+            } else if unclear.is_none()
+                && steps.iter().any(acts)
+                && before == (window.title.clone(), contents(&window))
             {
                 result["unchanged"] = json!("The window shows the same as before these steps. If they were meant to change something here, it needs another way, for example a command in one of the menus.");
+            }
+            if !real && is_chromium(pid) && ax::is_covered(pid) {
+                result["note"] = json!("Other windows cover this one completely, so its page may show old content here although the steps have reached it. Ask the user to let a part of the window show before you repeat a step.");
             }
             Ok(result)
         }

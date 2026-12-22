@@ -4,8 +4,10 @@ compile_error!("Cursorious runs on macOS only.");
 
 mod ax;
 mod consent;
+mod cover;
 mod cursor;
 mod direct;
+mod guard;
 mod hands;
 mod image;
 mod keys;
@@ -13,6 +15,7 @@ mod launch;
 mod lock;
 mod mouse;
 mod notes;
+mod owners;
 mod policy;
 mod server;
 mod show;

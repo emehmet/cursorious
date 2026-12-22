@@ -1,11 +1,16 @@
 //! macOS Accessibility: reading a window and pressing its controls without
 //! moving the pointer. Derived from OpenDive.
+use crate::{
+    direct,
+    owners::{self, Owner, Seen},
+};
 use objc2_core_foundation::CGRect;
 use std::{
     cell::RefCell,
     collections::VecDeque,
     ffi::{c_char, c_void, CStr, CString},
     ptr,
+    sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -274,6 +279,9 @@ impl Rect {
     pub fn center(&self) -> (f64, f64) {
         (self.x + self.w / 2.0, self.y + self.h / 2.0)
     }
+    pub fn contains(&self, (x, y): (f64, f64)) -> bool {
+        (self.x..self.x + self.w).contains(&x) && (self.y..self.y + self.h).contains(&y)
+    }
 }
 
 pub fn is_trusted() -> bool {
@@ -441,13 +449,13 @@ fn window_around(element: &Cf) -> Option<u32> {
 }
 
 /// What one application has at a screen point, even if another window covers it.
-/// `None` when that is another window than the chosen one.
-pub fn inside(pid: i32, x: f64, y: f64) -> Option<Control> {
+/// `None` when that is in another window than `number`.
+pub fn inside(pid: i32, number: Option<u32>, x: f64, y: f64) -> Option<Control> {
     let app = application(pid)?;
     let mut out = ptr::null();
     let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut out) };
     let element = (err == OK).then(|| Cf::owned(out)).flatten()?;
-    if with_choice(Some(pid), |_| ()).is_some() && window_around(&element) != window_number(pid) {
+    if with_choice(Some(pid), |_| ()).is_some() && window_around(&element) != number {
         return None;
     }
     let role = role_name(&element.string("AXRole")?).unwrap_or("Other");
@@ -527,6 +535,12 @@ impl Control {
     pub fn is_clipped(&self) -> bool {
         self.element.is_clipped()
     }
+    /// Changes the text without any key press.
+    pub fn set_value(&self, text: &str) {
+        if let (Some(key), Some(text)) = (Cf::text("AXValue"), Cf::text(text)) {
+            unsafe { AXUIElementSetAttributeValue(self.element.0, key.0, text.0) };
+        }
+    }
     pub fn request_focus(&self) {
         if let Some(key) = Cf::text("AXFocused") {
             unsafe { AXUIElementSetAttributeValue(self.element.0, key.0, kCFBooleanTrue) };
@@ -569,6 +583,8 @@ pub struct Window {
     pub url: Option<String>,
     /// The texts were recognized in a picture.
     pub seen: bool,
+    /// Nothing was left out. A large window is read only in part.
+    pub complete: bool,
 }
 
 impl Window {
@@ -635,6 +651,11 @@ struct Choice {
     number: u32,
     /// The windows that were there when it was chosen.
     known: Vec<u32>,
+    /// The client has named none, so this was the front one. Once it is closed
+    /// the next one follows.
+    unnamed: bool,
+    /// The user may be working in another window of the same application.
+    shared: bool,
 }
 thread_local! {
     static CHOICE: RefCell<Option<Choice>> = const { RefCell::new(None) };
@@ -706,8 +727,90 @@ pub fn choose(pid: i32, index: usize) -> Option<Chosen> {
         window,
         number,
         known,
+        unnamed: false,
+        shared: false,
     }));
     Some(Chosen(()))
+}
+
+fn sheets(window: &Cf) -> impl Iterator<Item = Cf> {
+    let all = window.children().into_iter();
+    all.filter(|c| c.string("AXRole").as_deref() == Some("AXSheet"))
+}
+/// The user may stay in the application. From now on it is noted for every window
+/// whether it is theirs or the agent's.
+pub fn share_chosen(pid: i32) {
+    let own = with_choice(Some(pid), |c| {
+        let sheets = sheets(&c.window).filter_map(|s| s.window());
+        let own: Vec<u32> = [c.number].into_iter().chain(sheets).collect();
+        (own, c.known.clone())
+    });
+    let (own, known) = own.unwrap_or_else(|| {
+        let known = window_numbers(pid).into_iter().map(|(n, _)| n);
+        (window_number(pid).into_iter().collect(), known.collect())
+    });
+    let theirs = known.into_iter().chain(on_other_desktops(pid));
+    let theirs = theirs.filter(|n| !own.contains(n)).collect();
+    let focused = application(pid).and_then(|app| focused_window(&app)?.window());
+    owners::begin(pid, own, theirs, focused, direct::in_front(pid));
+    CHOICE.with_borrow_mut(|c| c.iter_mut().for_each(|c| c.shared = true));
+    // Already here, as they may leave before the first step.
+    remember_windows(pid);
+}
+
+/// The title of a dialog that has to be finished before any other window of the
+/// application reacts, if that is not the chosen one.
+pub fn blocking_dialog(pid: i32) -> Option<String> {
+    let window = focused_window(&application(pid)?)?;
+    let modal = window.flag("AXModal") == Some(true)
+        && window.string("AXRole").as_deref() == Some("AXWindow");
+    if !modal || window.window() == window_number(pid) {
+        return None;
+    }
+    window.filled("AXTitle").or(Some("(no title)".into()))
+}
+
+/// Stays with the window that is the front one now, even if the user goes to
+/// another one of the same application.
+pub fn choose_front(pid: i32) -> Option<Chosen> {
+    let number = window_number(pid)?;
+    let list = open_windows(&application(pid)?);
+    let is_it = |(n, w): &(u32, Cf)| {
+        // A sheet is not listed itself.
+        *n == number || sheets(w).any(|s| s.window() == Some(number))
+    };
+    let chosen = choose(pid, list.iter().position(is_it)?);
+    CHOICE.with_borrow_mut(|c| c.iter_mut().for_each(|c| c.unnamed = true));
+    chosen
+}
+
+/// Puts the chosen window above all others. The keyboard does not move.
+pub fn lift_chosen(pid: i32) {
+    let current = application(pid).and_then(|app| newest(&mut open_windows(&app), pid));
+    with_choice(Some(pid), |c| {
+        if let Some(action) = Cf::text("AXRaise") {
+            let window = current.as_ref().unwrap_or(&c.window);
+            unsafe { AXUIElementPerformAction(window.0, action.0) };
+        }
+    });
+}
+
+/// Shows the windows of a hidden application again, without activating it.
+pub fn unhide(pid: i32) {
+    use objc2_app_kit::NSRunningApplication;
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+    if let Some(app) = app.filter(|app| app.isHidden()) {
+        app.unhide();
+    }
+}
+
+/// Brings a minimized window back.
+pub fn restore_chosen(pid: i32) {
+    with_choice(Some(pid), |c| {
+        if c.window.flag("AXMinimized") == Some(true) {
+            c.window.set("AXMinimized", false);
+        }
+    });
 }
 
 /// Pinta describes the same window by a new element once it has come to the
@@ -730,7 +833,13 @@ pub fn renew_chosen(pid: i32) {
 /// Forgets a chosen window that has been closed.
 pub fn forget_closed(pid: i32) {
     renew_chosen(pid);
-    if with_choice(Some(pid), |c| c.window.rect().is_none()) == Some(true) {
+    let is_closed = with_choice(Some(pid), |c| c.window.rect().is_none()) == Some(true);
+    // The agent may have gone on in another one.
+    if is_closed
+        && application(pid)
+            .and_then(|app| front_window(&app))
+            .is_none()
+    {
         CHOICE.take();
     }
 }
@@ -784,12 +893,17 @@ pub fn has_keys(pid: i32) -> bool {
     if with_choice(Some(pid), |_| ()).is_none() {
         return true;
     }
-    let number = application(pid).and_then(|app| {
-        app.get("AXFocusedUIElement")
-            .and_then(|e| e.window())
-            .or_else(|| focused_window(&app)?.window())
-    });
-    number.is_some() && number == window_number(pid)
+    let (Some(app), Some(wanted)) = (application(pid), window_number(pid)) else {
+        return false;
+    };
+    let element = app.get("AXFocusedUIElement").and_then(|e| e.window());
+    let is_listed = |n: &u32| with_choice(Some(pid), |c| c.known.contains(n)) == Some(true);
+    match element {
+        Some(number) if number == wanted => true,
+        Some(number) if is_listed(&number) => false,
+        // The content of an open or save dialog has a hidden window of its own.
+        _ => focused_window(&app).and_then(|w| w.window()) == Some(wanted),
+    }
 }
 
 /// Whether the chosen window stays above all normal ones, as notifications and
@@ -802,10 +916,33 @@ pub fn floats(pid: i32) -> bool {
     })
 }
 
-/// The other windows of the application, if one was chosen.
+/// The open windows of the application that have nothing to do with the one the
+/// agent works in.
 pub fn others(pid: i32) -> Vec<u32> {
-    let list = |c: &Choice| c.known.iter().copied().filter(|n| *n != c.number).collect();
-    with_choice(Some(pid), list).unwrap_or_default()
+    let list = application(pid).map(|app| open_windows(&app));
+    let list = list.unwrap_or_default();
+    let mut own: Vec<u32> = with_choice(Some(pid), |c| c.number).into_iter().collect();
+    // The agent may have gone on in another one.
+    if let Some(number) = window_number(pid) {
+        let has_sheet = |w: &Cf| sheets(w).any(|s| s.window() == Some(number));
+        let base = list.iter().find(|(_, w)| has_sheet(w)).map(|(n, _)| *n);
+        own.extend(base.into_iter().chain([number]));
+    }
+    let known = with_choice(Some(pid), |c| c.known.clone())
+        .unwrap_or_else(|| list.iter().map(|(n, _)| *n).collect());
+    known.into_iter().filter(|n| !own.contains(n)).collect()
+}
+
+/// The windows of the application on other desktops, which Accessibility does
+/// not list.
+fn on_other_desktops(pid: i32) -> Vec<u32> {
+    let here = window_list(1, 0);
+    let is_here = |w: &Listed| here.iter().any(|h| h.number == w.number);
+    let all = window_list(0, 0).into_iter();
+    all.filter(|w| w.owner == i64::from(pid) && w.level == 0 && !is_here(w))
+        .filter_map(|w| u32::try_from(w.number).ok())
+        .filter(|n| direct::is_on_a_desktop(*n))
+        .collect()
 }
 
 /// Behind the lock screen macOS describes no windows to other programs.
@@ -826,7 +963,7 @@ pub fn screen_locked() -> bool {
 pub fn no_window(pid: i32) -> String {
     match with_choice(Some(pid), |_| ()) {
         Some(()) => "The chosen window is not open any more.".into(),
-        None => "The application has no open window.".into(),
+        None => "The application has no open window here. One on another desktop is not listed. To reach it, ask the user, then send do with \"front\": true.".into(),
     }
 }
 
@@ -835,19 +972,34 @@ fn focused_window(app: &Cf) -> Option<Cf> {
         .or_else(|| app.get("AXMainWindow"))
 }
 
+fn seen(pid: i32, window: &Cf) -> Option<Seen> {
+    Some(Seen {
+        number: window.window()?,
+        parent: window.get("AXParent").and_then(|p| p.window()),
+        is_plain: window.string("AXSubrole").as_deref() == Some("AXStandardWindow")
+            && window.flag("AXModal") != Some(true),
+        in_front: direct::in_front(pid),
+    })
+}
+
+/// The window, or its sheet, which has to be finished first.
+fn with_sheet(window: &Cf) -> Cf {
+    sheets(window).next().unwrap_or_else(|| window.again())
+}
+
 /// The chosen window, or the one the application itself considers the front.
 fn front_window(app: &Cf) -> Option<Cf> {
     let focused = focused_window(app);
     let chosen = with_choice(app.pid(), |choice| {
+        if choice.shared {
+            return shared_window(app, choice, focused.as_ref());
+        }
         // A dialog that has opened since then comes first.
         let is_new = |w: &Cf| w.window().is_some_and(|n| !choice.known.contains(&n));
         if let Some(new) = focused.as_ref().filter(|w| is_new(w)) {
             return Some(new.again());
         }
-        choice.window.rect()?;
-        let sheet = choice.window.children().into_iter();
-        let mut sheet = sheet.filter(|c| c.string("AXRole").as_deref() == Some("AXSheet"));
-        Some(sheet.next().unwrap_or_else(|| choice.window.again()))
+        (choice.window.rect().is_some()).then(|| with_sheet(&choice.window))
     });
     match chosen {
         Some(window) => window,
@@ -857,6 +1009,268 @@ fn front_window(app: &Cf) -> Option<Cf> {
             list.find(|w| w.flag("AXMinimized") != Some(true))
         }),
     }
+}
+
+/// The window the agent has come to last, of those that are still open.
+fn newest(list: &mut Vec<(u32, Cf)>, pid: i32) -> Option<Cf> {
+    let mut own = owners::of_agent(pid).into_iter().rev();
+    let at = own.find_map(|number| list.iter().position(|(n, _)| *n == number))?;
+    Some(list.swap_remove(at).1)
+}
+
+/// Brings the window the agent works in to the front, for the user to see. False
+/// when it is not found. Another window of the application, which may be the
+/// user's, does not come instead.
+pub fn come_to_agent(pid: i32) -> bool {
+    let Some(app) = application(pid) else {
+        return false;
+    };
+    unhide(pid);
+    let mut list = open_windows(&app);
+    // One on another desktop is not listed, but its number is known.
+    let elsewhere = on_other_desktops(pid);
+    let mut away = elsewhere.clone();
+    if list.is_empty() {
+        // A busy application does not answer, but macOS knows what is there.
+        let here = window_list(1, 0).into_iter();
+        let here = here.filter(|w| w.owner == i64::from(pid) && w.level == 0);
+        away.extend(here.filter_map(|w| u32::try_from(w.number).ok()));
+    }
+    let listed: Vec<u32> = list.iter().map(|(n, _)| *n).collect();
+    let Some(number) = latest(&owners::of_agent(pid), &listed, &away) else {
+        return false;
+    };
+    let at = listed.iter().position(|n| *n == number);
+    let mut number = number;
+    let window = match at {
+        Some(at) => Some(list.swap_remove(at).1),
+        // Only raising it takes the user to another desktop. A sheet is not among
+        // those that are remembered, but its window is.
+        None if elsewhere.contains(&number) => {
+            let Some((found, window)) = remembered_on(pid, &elsewhere) else {
+                return false;
+            };
+            number = found;
+            Some(window)
+        }
+        None => None,
+    };
+    if let Some(window) = &window {
+        if window.flag("AXMinimized") == Some(true) {
+            window.set("AXMinimized", false);
+        }
+    }
+    // One that is there already keeps its focus, such as a sheet.
+    if at.is_none() || !direct::in_front(pid) || focused_owner(pid) != Some(Owner::Agent) {
+        direct::give_front(pid, number);
+    }
+    // This is also what takes them to another desktop.
+    if let (Some(window), Some(action)) = (window, Cf::text("AXRaise")) {
+        unsafe { AXUIElementPerformAction(window.0, action.0) };
+    }
+    true
+}
+/// A window for any thread. Accessibility may be asked from all of them.
+struct Shared(Cf);
+unsafe impl Send for Shared {}
+/// The windows of the agent as they were last listed: application, number and
+/// window. Once the user is on another desktop they are not listed any more.
+static REMEMBERED: Mutex<Vec<(i32, u32, Shared)>> = Mutex::new(Vec::new());
+fn remembered() -> MutexGuard<'static, Vec<(i32, u32, Shared)>> {
+    REMEMBERED.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn remember(pid: i32, number: u32, window: Cf) {
+    let mut kept = remembered();
+    kept.retain(|(of, n, _)| *of == pid && *n != number);
+    kept.push((pid, number, Shared(window)));
+}
+/// Keeps the windows of the agent for when the user is on another desktop.
+pub fn remember_windows(pid: i32) {
+    let own = owners::of_agent(pid);
+    let list = application(pid).map(|app| open_windows(&app));
+    remembered().retain(|(of, number, _)| *of == pid && own.contains(number));
+    for (number, window) in list.into_iter().flatten().filter(|(n, _)| own.contains(n)) {
+        remember(pid, number, window);
+    }
+}
+/// The newest window of the agent among these, which are not listed.
+fn remembered_on(pid: i32, away: &[u32]) -> Option<(u32, Cf)> {
+    let own = owners::of_agent(pid);
+    let kept: Vec<(u32, Cf)> = {
+        // Not held while the application is asked.
+        let kept = remembered();
+        let of_pid = kept.iter().filter(|(of, ..)| *of == pid);
+        of_pid.map(|(_, n, w)| (*n, w.0.again())).collect()
+    };
+    let is_open = |n: u32| {
+        let (_, window) = kept.iter().find(|(kept, _)| *kept == n)?;
+        (away.contains(&n) && window.rect().is_some()).then(|| (n, window.again()))
+    };
+    own.into_iter().rev().find_map(is_open)
+}
+/// The newest window of the agent that is still open.
+fn latest(own: &[u32], listed: &[u32], away: &[u32]) -> Option<u32> {
+    let is_open = |n: &&u32| listed.contains(n) || away.contains(n);
+    own.iter().rev().find(is_open).copied()
+}
+
+/// The title of a window that has opened meanwhile and may be the user's.
+pub fn unclear(pid: i32) -> Option<String> {
+    let number = owners::unclear(pid)?;
+    let mut list = window_numbers(pid).into_iter();
+    list.find(|(n, _)| *n == number).map(|(_, title)| title)
+}
+
+/// The window the agent has come to last while the user is in one of theirs. It
+/// may be on another desktop. An older one must not take its input.
+fn current(app: &Cf, choice: &Choice) -> Option<Cf> {
+    let pid = choice.pid;
+    let mut list = open_windows(app);
+    let own = owners::of_agent(pid);
+    let listed = |n: &u32| list.iter().any(|(number, _)| number == n);
+    let is_newest_listed = own.last().is_some_and(listed);
+    if !is_newest_listed && remembered().iter().any(|(_, n, _)| !listed(n)) {
+        let newer = |n: u32| own.iter().rev().take_while(|o| !listed(o)).any(|o| *o == n);
+        let away = on_other_desktops(pid).into_iter().filter(|n| newer(*n));
+        if let Some((_, window)) = remembered_on(pid, &away.collect::<Vec<_>>()) {
+            return Some(window);
+        }
+    }
+    let there = || choice.window.rect().is_some();
+    newest(&mut list, pid).or_else(|| there().then(|| choice.window.again()))
+}
+
+/// The window the agent works in, while the user may be in another one of the
+/// same application.
+fn shared_window(app: &Cf, choice: &Choice, focused: Option<&Cf>) -> Option<Cf> {
+    let pid = choice.pid;
+    let owner = focused.and_then(|w| owners::see(pid, seen(pid, w)?));
+    let own = match focused.filter(|_| owner == Some(Owner::Agent)) {
+        Some(window) => {
+            // A sheet is not listed later either, so its window is kept by the steps.
+            let is_window = window.string("AXRole").as_deref() == Some("AXWindow");
+            if let Some(number) = window.window().filter(|_| is_window) {
+                remember(pid, number, window.again());
+            }
+            Some(window.again())
+        }
+        None => current(app, choice),
+    };
+    let own = own.or_else(|| {
+        // The window is closed, and the client has named none. The next one
+        // follows, unless the user is there or has opened it meanwhile.
+        let is_next = |n: &u32| choice.known.contains(n) && !direct::in_front(pid);
+        let next = focused.filter(|_| choice.unnamed)?;
+        next.window().filter(is_next)?;
+        Some(next.again())
+    })?;
+    let window = with_sheet(&own);
+    if let Some(number) = window.window() {
+        owners::adopt(pid, number);
+    }
+    Some(window)
+}
+
+/// Whether that window was already open when the call began.
+pub fn was_open(pid: i32, number: u32) -> bool {
+    with_choice(Some(pid), |c| c.known.contains(&number)) == Some(true)
+}
+
+/// Whose window has the keyboard inside the application.
+pub fn focused_owner(pid: i32) -> Option<Owner> {
+    let window = focused_window(&application(pid)?)?;
+    owners::see(pid, seen(pid, &window)?)
+}
+
+/// Finds the sheets of the agent's windows, which open without the keyboard
+/// while the user is in another window of the application.
+pub fn note_sheets(pid: i32) {
+    let own = owners::of_agent(pid);
+    let list = application(pid).map(|app| open_windows(&app));
+    for (_, window) in list.into_iter().flatten().filter(|(n, _)| own.contains(n)) {
+        for number in sheets(&window).filter_map(|s| s.window()) {
+            owners::adopt(pid, number);
+        }
+    }
+}
+
+/// The title of the window that has the keyboard inside its application.
+pub fn focused_title(pid: i32) -> Option<String> {
+    focused_window(&application(pid)?)?.filled("AXTitle")
+}
+
+/// The application with the keyboard. Spotlight and the like take it without
+/// coming to the front. Some applications do not answer.
+pub fn focused_pid() -> Option<i32> {
+    let system = Cf::owned(unsafe { AXUIElementCreateSystemWide() })?;
+    system.get("AXFocusedApplication")?.pid()
+}
+
+/// Whether the application itself believes that it is the active one. `None`
+/// when it does not answer.
+pub fn believes_active(pid: i32) -> Option<bool> {
+    application(pid)?.flag("AXFrontmost")
+}
+
+/// The window of the application that input at that point reaches, and where it
+/// is. `None` when that is not the chosen one or something that belongs to it,
+/// such as a popover.
+pub fn reached_at(pid: i32, x: f64, y: f64) -> Option<(u32, (f64, f64))> {
+    let holds =
+        |[left, top, w, h]: [f64; 4]| (left..left + w).contains(&x) && (top..top + h).contains(&y);
+    let mut list = window_list(1 | 16, 0).into_iter();
+    let found = list.find(|w| w.owner == i64::from(pid) && w.visible && holds(w.bounds))?;
+    let number = u32::try_from(found.number).ok()?;
+    let current = window_number(pid);
+    let is_other =
+        (was_open(pid, number) || owners::owner(pid, number).is_some()) && current != Some(number);
+    (!is_other).then_some((number, (found.bounds[0], found.bounds[1])))
+}
+
+/// The application that a window belongs to, and its level.
+pub fn window_owner(number: isize) -> Option<(i32, i64)> {
+    let number = u32::try_from(number).ok().filter(|n| *n != 0)?;
+    // 8: only this window.
+    let list = window_list(8, number);
+    let found = list.first()?;
+    Some((i32::try_from(found.owner).ok()?, found.level))
+}
+
+/// The normal windows on the screen, front to back.
+fn normal_windows() -> impl Iterator<Item = Listed> {
+    let list = window_list(1 | 16, 0).into_iter();
+    list.filter(|w| w.level == 0 && w.visible)
+}
+/// The uppermost window of an application.
+pub fn top_window(pid: i32) -> Option<u32> {
+    let found = normal_windows().find(|w| w.owner == i64::from(pid))?;
+    u32::try_from(found.number).ok()
+}
+/// Whether a window of `pid` lies above all those of `other`, if it has any.
+pub fn is_above(pid: i32, other: i32) -> bool {
+    let (pid, other) = (i64::from(pid), i64::from(other));
+    let mut order = normal_windows().map(|w| w.owner);
+    order.find(|w| *w == pid || *w == other) == Some(pid) && order.any(|w| w == other)
+}
+/// Brings the uppermost window of an application above all others. The keyboard
+/// does not move.
+pub fn raise_top(pid: i32) {
+    let (Some(number), Some(app)) = (top_window(pid), application(pid)) else {
+        return;
+    };
+    let window = open_windows(&app).into_iter().find(|(n, _)| *n == number);
+    if let (Some((_, window)), Some(action)) = (window, Cf::text("AXRaise")) {
+        unsafe { AXUIElementPerformAction(window.0, action.0) };
+    }
+}
+
+/// Selects the row of a list at that point without a click. False when the list
+/// does not take it.
+pub fn select_row(pid: i32, x: f64, y: f64) -> bool {
+    let Some(row) = around(pid, x, y, &["AXRow"]) else {
+        return false;
+    };
+    row.set("AXSelected", true) && row.flag("AXSelected") == Some(true)
 }
 
 /// Whether windows of other applications hide the whole window. Chromium stops
@@ -1042,7 +1456,7 @@ fn window_list(options: u32, window: u32) -> Vec<Listed> {
 
 /// The element at the point or around it that has one of these roles.
 fn around(pid: i32, x: f64, y: f64, roles: &[&str]) -> Option<Cf> {
-    let mut node = inside(pid, x, y)?.element;
+    let mut node = inside(pid, window_number(pid), x, y)?.element;
     for _ in 0..8 {
         if roles.contains(&node.string("AXRole")?.as_str()) {
             return Some(node);
@@ -1166,6 +1580,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
     let mut text_elements = Vec::new();
     let mut queue = VecDeque::from([(window, 0, "", false)]);
     let mut visited = 0;
+    let mut complete = true;
     while let Some((node, depth, parent, tool)) = queue.pop_front() {
         if parent == "table" && cells.len() < 3000 {
             if let Some(at) = node.filled("AXTitle").and_then(|n| cell_address(&n)) {
@@ -1180,6 +1595,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         }
         visited += 1;
         if visited > 4000 || controls.len() >= 400 || started.elapsed() > limit {
+            complete = false;
             break;
         }
         let role = node.string("AXRole").unwrap_or_default();
@@ -1211,6 +1627,11 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
             let tool = tool || role == "AXToolbar";
             let children = node.children().into_iter();
             queue.extend(children.map(|c| (c, depth + 1, parent, tool)));
+        } else {
+            complete = false;
+        }
+        if texts.len() >= 500 || areas.len() >= 40 {
+            complete = false;
         }
         if is_text {
             text_elements.push(node);
@@ -1236,6 +1657,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         cells,
         url,
         seen: false,
+        complete,
     })
 }
 
@@ -1251,6 +1673,14 @@ fn visible(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_newest_open_window_of_the_agent_comes() {
+        // 3 has been closed, 2 is on another desktop.
+        assert_eq!(latest(&[1, 2, 3], &[1, 9], &[2]), Some(2));
+        assert_eq!(latest(&[1, 2], &[1, 2, 9], &[]), Some(2));
+        // 9 is of the user.
+        assert_eq!(latest(&[3], &[9], &[]), None);
+    }
     #[test]
     fn own_process_is_never_read() {
         assert!(application(std::process::id() as i32).is_none());
