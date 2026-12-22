@@ -1,8 +1,9 @@
-//! Input that goes to one window of one process, so that the real pointer stays
-//! where the user has it.
+//! Input that goes to one window of one process, also behind other windows. The
+//! real pointer and the keyboard stay where the user has them.
 //!
-//! macOS has no public way to do this completely. The event fields follow the
-//! open source Cua Driver (MIT, Cua AI, Inc.).
+//! macOS has no public way to do this completely. The event fields and the
+//! focus record follow the open source Cua Driver (MIT, Cua AI, Inc.).
+use crate::ax;
 use std::{
     ffi::{c_char, c_int, c_void, CString},
     sync::{
@@ -10,7 +11,7 @@ use std::{
         OnceLock,
     },
     thread::sleep,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Ref = *const c_void;
@@ -38,6 +39,8 @@ extern "C" {
     fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
     fn CGEventSetFlags(event: Ref, flags: u64);
     fn CGEventSetType(event: Ref, kind: u32);
+    fn GetProcessForPID(pid: c_int, psn: *mut c_void) -> i32;
+    fn GetProcessPID(psn: *const c_void, pid: *mut c_int) -> i32;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
@@ -54,6 +57,9 @@ struct Private {
     post: unsafe extern "C" fn(c_int, Ref),
     set_window_location: unsafe extern "C" fn(Ref, f64, f64),
     set_field: unsafe extern "C" fn(Ref, u32, i64),
+    post_record: unsafe extern "C" fn(Ref, *const u8) -> i32,
+    get_front: unsafe extern "C" fn(*mut c_void) -> i32,
+    set_front: unsafe extern "C" fn(Ref, u32, u32) -> i32,
 }
 
 pub fn find_private(name: &str) -> Option<*mut c_void> {
@@ -69,6 +75,27 @@ pub fn find_private(name: &str) -> Option<*mut c_void> {
         dlsym(-2isize as *mut c_void, name.as_ptr())
     };
     (!found.is_null()).then_some(found)
+}
+
+/// Whether a window that is not on the screen is on another desktop. One that an
+/// application only keeps hidden, or a tab in the background, is on none.
+pub fn is_on_a_desktop(window: u32) -> bool {
+    use objc2::rc::Retained;
+    use objc2_foundation::{NSArray, NSNumber};
+    type Connection = unsafe extern "C" fn() -> c_int;
+    type Desktops = unsafe extern "C" fn(c_int, c_int, *const NSArray<NSNumber>) -> *mut NSArray;
+    let found = find_private("SLSMainConnectionID").zip(find_private("SLSCopySpacesForWindows"));
+    let Some((connection, desktops)) = found else {
+        return false;
+    };
+    let windows = NSArray::from_retained_slice(&[NSNumber::new_u32(window)]);
+    // 7: all kinds of desktops.
+    let list = unsafe {
+        let connection = std::mem::transmute::<*mut c_void, Connection>(connection);
+        let desktops = std::mem::transmute::<*mut c_void, Desktops>(desktops);
+        Retained::from_raw(desktops(connection(), 7, &*windows))
+    };
+    list.is_some_and(|list| !list.is_empty())
 }
 
 fn private() -> Result<&'static Private, String> {
@@ -87,10 +114,22 @@ fn private() -> Result<&'static Private, String> {
                     *mut c_void,
                     unsafe extern "C" fn(Ref, u32, i64),
                 >(find_private("SLEventSetIntegerValueField")?),
+                post_record: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Ref, *const u8) -> i32,
+                >(find_private("SLPSPostEventRecordTo")?),
+                get_front: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(*mut c_void) -> i32,
+                >(find_private("_SLPSGetFrontProcess")?),
+                set_front: std::mem::transmute::<
+                    *mut c_void,
+                    unsafe extern "C" fn(Ref, u32, u32) -> i32,
+                >(find_private("SLPSSetFrontProcessWithOptions")?),
             })
         })
         .as_ref()
-        .ok_or_else(|| "This macOS version does not support input without the real pointer. Send \"front\": true to use it.".into())
+        .ok_or_else(|| "This macOS version does not support input behind other windows. Send \"front\": true to use the real pointer.".into())
 }
 
 struct Event(Ref);
@@ -120,6 +159,103 @@ fn source() -> Ref {
     *SOURCE.get_or_init(|| unsafe { CGEventSourceCreate(1) } as usize) as Ref
 }
 
+/// How macOS numbers a process.
+type Serial = [u8; 8];
+fn serial(pid: i32) -> Option<Serial> {
+    let mut serial = [0u8; 8];
+    (unsafe { GetProcessForPID(pid, serial.as_mut_ptr().cast()) } == 0).then_some(serial)
+}
+
+/// The application in front. The window server tells it at once, while asking
+/// through Accessibility fails for some applications, Electron ones among them.
+pub fn front_pid() -> Option<i32> {
+    let functions = private().ok()?;
+    let mut serial = [0u8; 8];
+    let mut pid = 0;
+    unsafe {
+        ((functions.get_front)(serial.as_mut_ptr().cast()) == 0
+            && GetProcessPID(serial.as_ptr().cast(), &mut pid) == 0
+            && pid > 0)
+            .then_some(pid)
+    }
+}
+pub fn in_front(pid: i32) -> bool {
+    match front_pid() {
+        Some(front) => front == pid,
+        None => ax::has_focus(pid),
+    }
+}
+
+/// Puts the user into a window: back into their own, after another application
+/// has activated itself, or into that of the agent, when they want to see it.
+pub fn give_front(pid: i32, window: u32) {
+    let (Ok(functions), Some(serial)) = (private(), serial(pid)) else {
+        return;
+    };
+    // 0x200: as if the user had asked for it.
+    unsafe { (functions.set_front)(serial.as_ptr().cast(), window, 0x200) };
+    let user = Peer { serial, window };
+    user.tell(1, 0);
+    user.tell(2, 0);
+}
+
+/// One window of one process, as the window server knows it.
+struct Peer {
+    serial: Serial,
+    window: u32,
+}
+impl Peer {
+    /// Kind 0x0D is an event of AppKit itself: 1 activated, 2 deactivated. Kinds
+    /// 1 and 2 are the pair that makes a window the key window.
+    fn tell(&self, kind: u8, subtype: u8) -> bool {
+        let record = record(self.window, kind, subtype);
+        private().is_ok_and(
+            |p| unsafe { (p.post_record)(self.serial.as_ptr().cast(), record.as_ptr()) } == 0,
+        )
+    }
+}
+fn record(window: u32, kind: u8, subtype: u8) -> [u8; 0xF8] {
+    let mut record = [0u8; 0xF8];
+    record[0x04] = 0xF8;
+    record[0x08] = kind;
+    record[0x3C..0x40].copy_from_slice(&window.to_le_bytes());
+    if kind == 0x0D {
+        record[0x8A] = subtype;
+    } else {
+        record[0x3A] = 0x10;
+        record[0x20..0x30].fill(0xFF);
+    }
+    record
+}
+
+/// An application that counts itself active while it stays in the background.
+/// It would bring its next dialog to the front, so this ends when it is dropped.
+pub struct Active {
+    pid: i32,
+    peer: Peer,
+}
+impl Active {
+    /// A busy application may take its time.
+    fn wait_until(&self, active: bool) {
+        let until = Instant::now() + Duration::from_millis(800);
+        while ax::believes_active(self.pid) != Some(active) && Instant::now() < until {
+            pause(4);
+        }
+    }
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        // The user has gone there meanwhile, so now it really is active.
+        if in_front(self.pid) {
+            return;
+        }
+        self.peer.tell(0x0D, 2);
+        self.wait_until(false);
+        // It says so a little before it has finished handling it.
+        pause(30);
+    }
+}
+
 /// One window, and where it is on the screen.
 #[derive(Clone, Copy)]
 pub struct Target {
@@ -141,6 +277,38 @@ fn pause(ms: u64) {
 }
 
 impl Target {
+    /// Tells the application that it is active. Without that, most ignore the
+    /// first click into a list or a text, and some come to the front. The window
+    /// of the user is not told anything and keeps the keyboard. `key`: this
+    /// window gets the keyboard within its application.
+    ///
+    /// `None` when the application really is in front.
+    pub fn activate(&self, key: bool) -> Result<Option<Active>, String> {
+        if in_front(self.pid) {
+            return Ok(None);
+        }
+        let serial = serial(self.pid).ok_or("The application is not running.")?;
+        let peer = Peer {
+            serial,
+            window: self.window,
+        };
+        if !peer.tell(0x0D, 1) {
+            return Err("The window could not be prepared for input behind other windows.".into());
+        }
+        let active = Active {
+            pid: self.pid,
+            peer,
+        };
+        active.wait_until(true);
+        pause(20);
+        if key {
+            active.peer.tell(1, 0);
+            active.peer.tell(2, 0);
+            pause(20);
+        }
+        Ok(Some(active))
+    }
+
     /// `phase` is 2 for a move, 1 and 2 for the priming click, 3 for the real one.
     fn mouse(
         &self,
@@ -195,6 +363,7 @@ impl Target {
     /// `gtk` drops clicks into a window that the pointer has not come to, so it
     /// is told that the pointer is there.
     pub fn click(&self, at: (f64, f64), count: i64, gtk: bool) -> Result<(), String> {
+        let _active = self.activate(false)?;
         let gesture = self.prime(at)?;
         if gtk {
             self.mouse(ENTERED, at, 0, 2, gesture)?;
@@ -281,5 +450,25 @@ impl Target {
         }
         pause(30);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_window_that_does_not_exist_is_on_no_desktop() {
+        assert!(!is_on_a_desktop(u32::MAX));
+    }
+    #[test]
+    fn a_record_names_its_window() {
+        let active = record(0x0102_0304, 0x0D, 1);
+        assert_eq!(active[0x3C..0x40], [4, 3, 2, 1]);
+        assert_eq!((active[0x04], active[0x08], active[0x8A]), (0xF8, 0x0D, 1));
+        let key = record(7, 1, 0);
+        assert_eq!(
+            (key[0x3A], key[0x20], key[0x2F], key[0x8A]),
+            (0x10, 0xFF, 0xFF, 0)
+        );
     }
 }

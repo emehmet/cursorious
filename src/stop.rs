@@ -72,8 +72,8 @@ pub fn escape_pressed() -> bool {
     is_stop
 }
 
-/// The same while the screen is reserved. There the user's own presses are told
-/// apart from those of the client, so nothing else has to be considered.
+/// The same while the screen or a window is reserved. There the user's own presses
+/// are told apart from those of the client, so nothing else has to be considered.
 pub fn escape_of_user() -> bool {
     static LAST: AtomicU64 = AtomicU64::new(0);
     ESCAPES.fetch_add(1, SeqCst);

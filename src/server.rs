@@ -1,7 +1,8 @@
 //! MCP over a private socket. `cursorious --mcp` is what a client starts; it
 //! only passes lines to the running application, which holds the permission.
 use crate::{
-    ax, consent,
+    ax, consent, direct,
+    guard::{self, Guard},
     hands::{self, Step},
     image, launch, lock, notes, policy, show, stop, turkish,
 };
@@ -93,8 +94,8 @@ fn tools() -> Value {
         {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, named areas, the filled cells of a LibreOffice sheet, the address of a web page, and the menus of the menu bar. Fast, takes no screenshot and does not bring the window forward. An application that describes nothing, such as GnuCash, is read with text recognition instead; every text then comes with its position. The application has to be running.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"positions":positions,"image":image}},
          "annotations":{"readOnlyHint":true}},
-        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. Add #2 to a name for the second control with that name.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button, and checks the result. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The screen is reserved for you while you work: the window comes to the front, and the user cannot click or type until you are done.",
-         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Use the real pointer and keyboard for all steps. Only when steps had no effect; what is known to need it, such as hover, uses it by itself."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The user then has the screen and your windows back at once. Without it that takes 8 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
+        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. Add #2 to a name for the second control with that name.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button (unless the user has switched the questions off, that needs \"front\": true), and checks the result. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move and drag_to need \"front\": true.",
+         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the window to the front and use the real pointer and keyboard. This reserves the whole screen, and the user can do nothing else meanwhile, so ask them first. Only for hover, drag, move and drag_to, or when an answer says that a step needs it."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The user then has the window or the screen back at once. Without it that takes 8 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
     ]})
 }
 
@@ -296,6 +297,9 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         }
         allowed.1.insert(app.bundle.clone());
     }
+    // Some applications take the front when they start.
+    let mut user = direct::front_pid();
+    let was_started = starting.is_some();
     if let Some(found) = starting {
         app.pid =
             tokio::task::spawn_blocking(move || autoreleasepool(|_| launch::open(&found, ticket)))
@@ -336,7 +340,14 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     if stop::count() != ticket {
         return Err("Stopped by the user.".into());
     }
+    // They may have gone elsewhere while the application started or a question was
+    // open, also to the window it is about.
+    let now = direct::front_pid();
+    if !was_started || now != Some(app.pid) {
+        user = now;
+    }
     let pid = app.pid;
+    let name = app.name.clone();
     let always = steps.is_none();
     let client = told.name.get().cloned().unwrap_or_else(|| "AI".into());
     // The objects macOS hands out for a moment are freed when the call ends,
@@ -344,25 +355,52 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     let mut result: Result<Value, String> = tokio::task::spawn_blocking(move || {
         autoreleasepool(|_| {
             let acts = steps.is_some();
-            // The whole screen belongs to the agent, so it always works in front.
-            let _hold = match acts {
-                true => Some(lock::Hold::start(&client, last)?),
-                false => {
-                    lock::touch();
-                    None
-                }
+            let _last = last.then_some(lock::Last);
+            if !acts {
+                lock::touch();
+            }
+            if acts && front {
+                guard::end_all();
+            }
+            let _screen = match acts && front {
+                true => Some(lock::Hold::screen(&client, last)?),
+                false => None,
             };
-            if acts {
+            if acts && front {
                 // Before the window is read, as Electron applications say that they
                 // have the focus only after that. The steps check it.
                 ax::come_forward(pid);
             }
-            let _chosen = window
-                .map(|name| hands::choose_window(pid, &name, acts))
-                .transpose()?;
-            if acts && !ax::raise_chosen(pid) {
+            let _guard = (acts && !front).then(|| Guard::start(pid, user));
+            if acts && !front {
+                ax::unhide(pid);
+            }
+            if window.is_none() && acts && !front {
+                // An earlier call has ended with it.
+                if let Some(title) = ax::unclear(pid) {
+                    return Err(hands::is_unclear(&title));
+                }
+            }
+            let _chosen = match window {
+                Some(name) => Some(hands::choose_window(pid, &name, acts)?),
+                None if acts && !front => ax::choose_front(pid),
+                None => None,
+            };
+            if acts && front && !ax::raise_chosen(pid) {
                 return Err(ax::what_blocks(pid));
             }
+            let _window = match acts && !front {
+                true => {
+                    ax::restore_chosen(pid);
+                    ax::share_chosen(pid);
+                    if let Some(title) = ax::blocking_dialog(pid) {
+                        return Err(format!("The dialog \"{title}\" of the same application has to be finished first, as no other window of it reacts until then. Send its title as \"window\"."));
+                    }
+                    let claim = lock::Claim { pid, app: name };
+                    Some(lock::Hold::window(claim, &client, last)?)
+                }
+                false => None,
+            };
             let _show = show::Session::start(pid, &client);
             let mut result = match steps {
                 None => hands::look(pid, positions, Instant::now()),
