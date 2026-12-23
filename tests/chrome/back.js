@@ -5,7 +5,8 @@
 // the page before was there before the extension was attached. With OPENED the page
 // opens its document anew, which takes away all that listens: `after` the look and
 // right before it goes back, `first` the same with listeners of its own that come
-// first, `before` everything and `borrowed` the same with what a new frame has.
+// first, `before` everything, `borrowed` the same with what a new frame has, and
+// `leaving` with listeners that a frame adds while it is taken away by that.
 import { tools } from './tools.mjs';
 
 const { TRIES = 60, GRID = '1:5,1:10,1:15,1:19,1:20,1:21,1:22,1:25,2:0,2:0.4,2:1,2:3', BEFORE, KIND, SAME, OPENED, FOR = 40 } = process.env;
@@ -22,14 +23,21 @@ const REOPEN = `{
     ({ open } = frame.contentWindow.Document.prototype);
     frame.remove();
   }
+  const listen = () => {
+    for (const type of ['beforeunload', 'keydown', 'pointerdown', 'beforeinput', 'cursorious']) {
+      window.addEventListener(type, event => event.stopImmediatePropagation(), true);
+    }
+  };
+  if (${OPENED === 'leaving'}) {
+    const { contentWindow } = document.body.appendChild(document.createElement('iframe'));
+    for (const type of ['pagehide', 'unload']) contentWindow.addEventListener(type, listen, true);
+  }
   open.call(document);
   document.write('<title>Hostile</title><body>');
   document.close();
   document.body.append(...keep);
   activeElement.focus();
-  if (${OPENED !== 'after'}) for (const type of ['beforeunload', 'keydown', 'pointerdown', 'beforeinput', 'cursorious']) {
-    window.addEventListener(type, event => event.stopImmediatePropagation(), true);
-  }
+  if (${!/^(after|leaving)$/.test(OPENED)}) listen();
 }`;
 const [first, last] = /^(after|first)$/.test(OPENED) ? ['', REOPEN] : [OPENED ? REOPEN : '', ''];
 
