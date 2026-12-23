@@ -213,6 +213,8 @@ pub struct Element {
     pub secret: bool,
     /// There is a secret field in the same form.
     pub secret_form: bool,
+    /// By what it is in the DOM: input, textarea or contenteditable. Never by its
+    /// role alone, which a page can give to anything.
     pub editable: bool,
     pub canvas: bool,
     /// The whole address, as Chrome would open it.
@@ -440,8 +442,15 @@ impl Element {
             return Err(UNSAVED.into());
         }
 
-        // A press there only moves the keyboard, so what it is for does not matter.
+        // A press there only moves the keyboard, so what it is for does not matter,
+        // unless it also reaches something around it.
+        let presses = ["button", "link", "menuitem", "option"];
+        let is_inside = self.around.iter().any(|(role, _)| {
+            let mut roles = presses.iter();
+            roles.any(|one| role.eq_ignore_ascii_case(one))
+        });
         let only_focus = by == By::Press
+            && !is_inside
             && self.editable
             && self.is_field()
             && self.href.is_none()
@@ -581,35 +590,92 @@ fn leads(href: &str, download: bool) -> Result<Option<String>, String> {
 /// Words in addresses that do something as soon as they are opened.
 const ADDRESS_WORDS: &[&str] = &["logout", "signout", "delete", "unsubscribe", "remove"];
 
-/// Only whole parts count, so that an article about deleting files does not.
+/// What stands behind these is looked for, and not done.
+const SEARCH_KEYS: &[&str] = &["q", "query", "search", "s", "text", "keyword", "arama"];
+
+/// Only the beginning of a part counts, so that an article about how to delete
+/// files does not.
 fn address_word(url: &Url) -> Option<&'static str> {
     let is_part = |c: char| c.is_alphanumeric() || "-_ ".contains(c);
-    let find = |text: &str| {
-        text.split(|c| !is_part(c)).find_map(|part| {
-            // "Log-Out" is the same.
-            let part = part.chars().flat_map(char::to_lowercase);
-            let part: String = part.filter(|c| c.is_alphanumeric()).collect();
-            ADDRESS_WORDS.iter().find(|word| **word == part).copied()
-        })
-    };
-    let places = [Some(url.path()), url.query(), url.fragment()];
-    places.into_iter().flatten().find_map(|place| {
-        let mut text = place.to_string();
+    let find = |text: &str| text.split(|c| !is_part(c)).find_map(begins_with_word);
+    let places = [
+        (Some(url.path()), false),
+        (url.query(), true),
+        (url.fragment(), true),
+    ];
+    places.into_iter().find_map(|(place, has_keys)| {
+        let kept = |text: &str| match has_keys {
+            true => without_searches(text),
+            false => text.to_string(),
+        };
+        let mut text = kept(place?);
         // An address inside another one is encoded more than once.
         (0..3).find_map(|_| {
             let pairs = form_urlencoded::parse(text.as_bytes());
             let decoded: Vec<_> = pairs.flat_map(|(key, value)| [key, value]).collect();
-            let decoded = decoded.join("&");
+            let decoded = kept(&decoded.join("&"));
             text = decoded;
             find(&text)
         })
     })
 }
 
+/// "delete", "delete-account", "deleteAccount" and "Log-Out", but not "deleted".
+fn begins_with_word(part: &str) -> Option<&'static str> {
+    let mut read = String::new();
+    let mut was_small = false;
+    let is_word = |read: &str| ADDRESS_WORDS.iter().find(|word| **word == read).copied();
+    for c in part.chars() {
+        let ends = !c.is_alphanumeric() || (was_small && c.is_uppercase());
+        if let (true, Some(word)) = (ends, is_word(&read)) {
+            return Some(word);
+        }
+        was_small = c.is_lowercase();
+        read.extend(c.to_lowercase().filter(|c| c.is_alphanumeric()));
+    }
+    is_word(&read)
+}
+
+/// Before anything is decoded, or a value could end too early or too late.
+fn without_searches(text: &str) -> String {
+    let is_search = |pair: &&str| {
+        let key = pair.split_once('=').map_or("", |(key, _)| key);
+        SEARCH_KEYS.iter().any(|one| key.eq_ignore_ascii_case(one))
+    };
+    let pairs = text.split(['?', '&', '#', ';']);
+    let pairs: Vec<&str> = pairs.filter(|pair| !is_search(pair)).collect();
+    pairs.join("&")
+}
+
 // What a name says, however it is written.
 
 /// Extra words for pages. Windows do not ask for these.
-const PAGE_WORDS: &[&str] = &["confirm", "onaylıyorum", "tamamla"];
+const PAGE_WORDS: &[&str] = &[
+    "confirm",
+    "onaylıyorum",
+    "tamamla",
+    "silin",
+    "silinsin",
+    "siliyorum",
+    "discard",
+    "deactivate",
+];
+/// Whole words, as "Sipariş verileri" are only data.
+const PAGE_PHRASES: &[&str] = &[
+    "cancel subscription",
+    "cancel order",
+    "cancel membership",
+    "end subscription",
+    "aboneliği iptal",
+    "üyeliği iptal",
+    "siparişi iptal",
+    "order now",
+    "sipariş ver",
+    "hemen al",
+    "close account",
+    "hesabı kapat",
+    "oturumu kapat",
+];
 /// Refusing a request is never the risky answer.
 const HARMLESS: &[&str] = &["don't allow", "izin verme"];
 /// Names that only look like two words.
@@ -624,32 +690,48 @@ const SIGNS: &str = "‹›«»<>←→↑↓⟨⟩❮❯…⋯⋮☰≡▾▸�
 /// The risky names as `fold` writes them, with the way they are shown.
 struct Risky {
     words: HashMap<String, &'static str>,
-    phrases: Vec<(Vec<String>, &'static str)>,
+    phrases: Vec<Phrase>,
+}
+struct Phrase {
+    words: Vec<String>,
+    shown: &'static str,
+    /// The last word may go on, as in windows: "Satın alın".
+    goes_on: bool,
 }
 static RISKY: LazyLock<Risky> = LazyLock::new(|| {
-    let phrases = || RISKY_PHRASES.iter().map(|p| (fold(p, false), *p));
+    let phrases = |list: &'static [&'static str], goes_on| {
+        list.iter().map(move |shown| Phrase {
+            words: fold(shown, false),
+            shown,
+            goes_on,
+        })
+    };
+    let phrases = phrases(RISKY_PHRASES, true).chain(phrases(PAGE_PHRASES, false));
+    let phrases: Vec<Phrase> = phrases.collect();
     let words = RISKY_WORDS.iter().chain(PAGE_WORDS);
     Risky {
         // "Logout" is as good as "Log out".
         words: words
             .map(|word| (fold(word, false).concat(), *word))
-            .chain(phrases().map(|(words, shown)| (words.concat(), shown)))
+            .chain(phrases.iter().map(|p| (p.words.concat(), p.shown)))
             .collect(),
-        phrases: phrases().collect(),
+        phrases,
     }
 });
 impl Risky {
     fn find(&self, words: &[String]) -> Option<&'static str> {
         let get = |word: &str| self.words.get(word).copied();
         let word = words.iter().find_map(|word| get(word));
-        // The last word may go on: "Satın alın".
         let phrase = || {
-            self.phrases.iter().find_map(|(phrase, shown)| {
-                let (last, first) = phrase.split_last()?;
+            self.phrases.iter().find_map(|phrase| {
+                let (last, first) = phrase.words.split_last()?;
                 let is_it = |found: &[String]| {
-                    found[..first.len()] == *first && found[first.len()].starts_with(last)
+                    let end = &found[first.len()];
+                    found[..first.len()] == *first
+                        && (end == last || (phrase.goes_on && end.starts_with(last)))
                 };
-                words.windows(phrase.len()).any(is_it).then_some(*shown)
+                let mut found = words.windows(phrase.words.len());
+                found.any(is_it).then_some(phrase.shown)
             })
         };
         // "Shut down", "De-lete". Short words come about by chance: "Year's end".
@@ -675,9 +757,9 @@ impl Risky {
         let (last, first) = (one.last()?, other.first()?);
         let word = self.words.get(&format!("{last}{first}")).copied();
         word.or_else(|| {
-            self.phrases.iter().find_map(|(phrase, shown)| {
-                let is_it = |at| one.ends_with(&phrase[..at]) && other.starts_with(&phrase[at..]);
-                (1..phrase.len()).any(is_it).then_some(*shown)
+            self.phrases.iter().find_map(|Phrase { words, shown, .. }| {
+                let is_it = |at| one.ends_with(&words[..at]) && other.starts_with(&words[at..]);
+                (1..words.len()).any(is_it).then_some(*shown)
             })
         })
     }
@@ -1709,6 +1791,201 @@ mod tests {
                 !text.contains("a@b.c") && !text.contains("Ignore"),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_field_only_takes_the_keyboard_where_nothing_else_is_pressed() {
+        let inside =
+            |role: &str| field(json!({"name": "Delete account", "around": [[role, "Bold"]]}));
+        check(vec![
+            (field(json!({"name": "Delete account"})), Press, Go),
+            (inside("Label"), Press, Go),
+            (inside("Button"), Press, Ask),
+            (inside("Link"), Press, Ask),
+            (inside("MenuItem"), Press, Ask),
+            (inside("Option"), Press, Ask),
+            (inside("option"), Press, Ask),
+            // By its role alone it is no field.
+            (
+                field(json!({"name": "Delete account", "editable": false})),
+                Press,
+                Ask,
+            ),
+            (field(json!({"name": "", "editable": false})), Press, Ask),
+            (field(json!({"editable": false})), Press, Go),
+            (field(json!({"around": [["Option", "Bold"]]})), Press, Go),
+        ]);
+    }
+
+    #[test]
+    fn pages_have_more_words_that_need_a_yes() {
+        for name in [
+            "Silin",
+            "Hesabı silin",
+            "SİLİNSİN",
+            "Evet, siliyorum",
+            "Discard",
+            "Discard draft",
+            "Cancel subscription",
+            "Cancel order",
+            "Cancel membership",
+            "End subscription",
+            "Aboneliği iptal et",
+            "Üyeliği iptal et",
+            "ÜYELİĞİ İPTAL ET",
+            "Siparişi iptal et",
+            "Order now",
+            "Place order",
+            "Sipariş ver",
+            "Hemen al",
+            "Satın al",
+            "Buy now",
+            "Deactivate",
+            "Close account",
+            "Hesabı kapat",
+            "Log out",
+            "Sign out",
+            "Çıkış yap",
+            "Oturumu kapat",
+            "Oturumu kapat (Ayşe)",
+        ] {
+            check(vec![
+                (button(name), Press, Ask),
+                (json!({"text": name}), Press, Ask),
+            ]);
+        }
+        check(vec![
+            (json!({"name": "Close", "text": "account"}), Press, Ask),
+            (
+                json!({"name": "Hesabı", "around": [["Button", "kapat"]]}),
+                Press,
+                Ask,
+            ),
+        ]);
+        // Windows do not know them.
+        for name in ["Silin", "Discard", "Cancel subscription", "Hesabı kapat"] {
+            assert!(!is_risky_name(name), "{name}");
+        }
+        for name in [
+            "Cancel",
+            "İptal",
+            "Vazgeç",
+            "Close",
+            "Kapat",
+            "Close menu",
+            "My orders",
+            "Orders",
+            "Order history",
+            "Order by date",
+            "Siparişlerim",
+            "Sipariş takibi",
+            "Sipariş verileri",
+            "Subscriptions",
+            "Aboneliklerim",
+            "Account",
+            "Hesabım",
+            "Log in",
+            "Giriş yap",
+            "Oturum aç",
+            "Sign up",
+            "Now playing",
+            "Hemen başla",
+            "Hemen alışverişe başla",
+            "Discover",
+            "Discount",
+            "Active",
+            "Images",
+            "Haritalar",
+            "Sepetim",
+            "Favorilere ekle",
+            "Add to cart",
+            "Watch later",
+            "Pull requests",
+            "Issues",
+            "Code",
+            "Random article",
+            "Privacy policy",
+            "Türkçe",
+            "Tümünü gör",
+            "Sonraki sayfa",
+            "En yeniler",
+            "Show replies",
+            "Follow",
+        ] {
+            check(vec![
+                (button(name), Press, Go),
+                (json!({"text": name}), Press, Go),
+            ]);
+        }
+    }
+
+    #[test]
+    fn addresses_may_go_on_after_the_word() {
+        let of = |address: &str| kind(&judge_address(&Url::parse(address).unwrap()));
+        for rest in [
+            "/delete-account",
+            "/remove_item",
+            "/logout.php",
+            "/deleteAccount",
+            "/DeleteAccount",
+            "/log-out-everywhere",
+            "/logOutUser",
+            "/api/deleteUser/5",
+            "/a?remove_item=5",
+            "/a?deleteId=5",
+            "/a?do=delete-account",
+            "/a?do=deleteAccount",
+            "/#/delete-account",
+            "/a?q=shoes&do=delete",
+            "/a?q=shoes;delete=1",
+            "/delete?q=shoes",
+            "/a?q&delete",
+            "/a?next=%2Fdelete-account",
+            "/a?b=c#q=x&action=delete",
+            "/a?query_delete=1&do=logout",
+            "/q=delete",
+        ] {
+            let address = format!("https://site.example{rest}");
+            assert_eq!(of(&address), Ask, "{address}");
+            check(vec![(link(&address), Press, Ask)]);
+        }
+        for key in ["q", "query", "search", "s", "text", "keyword", "arama", "Q"] {
+            for value in [
+                "delete",
+                "delete+account",
+                "logout",
+                "a%26delete%3D1",
+                "%2Flogout",
+            ] {
+                let address = format!("https://site.example/find?a=1&{key}={value}&page=2");
+                assert_eq!(of(&address), Go, "{address}");
+            }
+        }
+        for address in [
+            "https://www.google.com/search?q=delete+account&hl=tr",
+            "https://www.google.com/#q=delete",
+            "https://site.example/#/search?q=delete",
+            "https://site.example/login?next=%2Fsearch%3Fq%3Ddelete",
+            "https://duckduckgo.com/?q=logout",
+            "https://www.trendyol.com/sr?q=silgi",
+            "https://www.hepsiburada.com/ara?q=remove",
+            "https://github.com/rust-lang/rust/pull/1",
+            "https://github.com/rust-lang/rust/issues?q=is%3Aopen",
+            "https://en.wikipedia.org/wiki/File_deletion",
+            "https://tr.wikipedia.org/wiki/Anasayfa",
+            "https://stackoverflow.com/questions/2003505/how-do-i-delete-a-git-branch-locally",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://docs.rs/url/latest/url/struct.Url.html",
+            "https://news.ycombinator.com/item?id=1",
+            "https://www.bbc.com/news/articles/c0l1deleted",
+            "https://site.example/how-to-delete-files",
+            "https://site.example/deletes",
+            "https://site.example/removed-items",
+            "https://site.example/undoDelete",
+            "https://site.example/signoutside",
+        ] {
+            assert_eq!(of(address), Go, "{address}");
         }
     }
 }
