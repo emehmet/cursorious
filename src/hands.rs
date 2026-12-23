@@ -1276,6 +1276,19 @@ impl<'a> Hands<'a> {
     fn page_writes(&self, text: &str) -> Result<(), String> {
         self.web.as_ref().map_or(Ok(()), |web| web.writes(text))
     }
+    /// Whether the next letter may go on. It was decided about the first one.
+    fn page_letters(&self) -> impl Fn() -> Result<(), String> + 'a {
+        let web = self.web.clone();
+        let begun = web.as_ref().and_then(|web| (web.focus)());
+        let is_first = Cell::new(true);
+        move || match &web {
+            Some(web) if !is_first.replace(false) => {
+                sleep(window::LETTER);
+                web.goes_on(begun.as_ref())
+            }
+            _ => Ok(()),
+        }
+    }
     /// How much of a text is sent at once.
     fn cut(&self, text: &str) -> usize {
         match self.web {
@@ -2168,7 +2181,12 @@ impl<'a> Hands<'a> {
             let (part, after) = rest.split_at(self.cut(rest));
             self.stays()?;
             self.page_writes(part)?;
-            target.characters(part, || self.check().and_then(|()| self.not_shared()))?;
+            let goes_on = self.page_letters();
+            target.characters(part, || {
+                self.check()?;
+                self.not_shared()?;
+                goes_on()
+            })?;
             rest = after;
         }
         Ok(())
@@ -2500,7 +2518,12 @@ impl<'a> Hands<'a> {
                         return Err("The window closed while this was typed. The rest was not typed, as it would have gone to another window that was already open. Look again before going on.".into());
                     }
                     self.sent = true;
-                    target.characters(part, || self.check().and_then(|()| self.not_shared()))?;
+                    let goes_on = self.page_letters();
+                    target.characters(part, || {
+                        self.check()?;
+                        self.not_shared()?;
+                        goes_on()
+                    })?;
                     rest = after;
                 }
             }
@@ -2517,9 +2540,18 @@ impl<'a> Hands<'a> {
             if !plain.is_empty() {
                 self.take_for(Pressed::of_text(plain))?;
             }
-            let enigo = self.keyboard()?;
-            if !plain.is_empty() {
-                enigo.text(plain).map_err(|e| e.to_string())?;
+            let goes_on = self.page_letters();
+            let mut rest = plain;
+            while !rest.is_empty() {
+                // A page gets one letter at a time, see `Web::goes_on`.
+                let end = match self.web {
+                    Some(_) => rest.chars().next().map_or(0, char::len_utf8),
+                    None => rest.len(),
+                };
+                goes_on()?;
+                let sent = self.keyboard()?.text(&rest[..end]);
+                sent.map_err(|e| e.to_string())?;
+                rest = &rest[end..];
             }
             // As characters these two are ignored by most applications.
             let key = match part.chars().last() {

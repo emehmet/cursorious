@@ -38,6 +38,9 @@ pub const OUT_OF_SIGHT: &str = "This window is hidden or minimized and does not 
 const UNKNOWN: &str =
     "It could not be checked which page that belongs to, so nothing was sent. Press a control by name.";
 const MOVED_FOCUS: &str = "The keyboard has gone to something else meanwhile, so the key was not sent. Look again before going on.";
+/// What a page does with a letter is told some 10 ms later.
+pub const LETTER: Duration = Duration::from_millis(10);
+const LEFT_TEXT: &str = "The page has moved the keyboard on while this was typed, so only the beginning of the text was sent. Look again before going on.";
 /// What stands in the place of the title of another page.
 pub const HIDDEN: &str = "(tab)";
 /// The same for a name in the bookmarks bar.
@@ -1113,6 +1116,19 @@ impl Web<'_> {
         }
         self.may_take(&element, Pressed::of_text(text))
     }
+    /// Between two letters of a text, as a page may move the focus after any of them,
+    /// also into a frame of another site. `begun`: what had it at the first one. The
+    /// window was looked at before that part of the text.
+    pub fn goes_on(&self, begun: Option<&Element>) -> Result<(), String> {
+        let now = (self.focus)().filter(|now| self.may_use(now).is_ok());
+        let is_fine = now.is_some_and(|now| {
+            let was_bar = begun.is_some_and(Element::is_address_bar);
+            // A code often has a field for every digit.
+            let may_write = now.text.is_some() || begun.is_some_and(|b| now.is(b));
+            now.is_address_bar() == was_bar && may_write
+        });
+        is_fine.then_some(()).ok_or_else(|| LEFT_TEXT.into())
+    }
     /// Right before the key is sent. The answer of the user was for `expected`.
     pub fn still(&self, expected: &Element) -> Result<(), String> {
         match self.focused()?.is(expected) {
@@ -2172,6 +2188,34 @@ mod tests {
     }
 
     #[test]
+    fn a_text_stops_when_the_page_moves_the_focus_to_another_site() {
+        let user = User::that_may(SHOP);
+        let field = |name: &str, around: &[&str]| Element {
+            text: Some(String::new()),
+            ..control("AXTextField", name, around)
+        };
+        let goes_on = |begun: &Element, now: &Element| {
+            user.with(&showing(SHOP), now, |web| web.goes_on(Some(begun)))
+        };
+        let code = field("Code 1", &[SHOP]);
+        let filled = Element {
+            text: Some("1".into()),
+            ..code.clone()
+        };
+        assert_eq!(goes_on(&code, &filled), Ok(()));
+        assert_eq!(goes_on(&code, &field("Code 2", &[SHOP])), Ok(()));
+        // A space would press a button.
+        let button = control("AXButton", "Pay", &[SHOP]);
+        assert_eq!(goes_on(&button, &button), Ok(()));
+        for now in [field("Code 2", &[BANK, SHOP]), button, bar("shop.example")] {
+            assert_eq!(goes_on(&code, &now).unwrap_err(), LEFT_TEXT);
+        }
+        assert_eq!(goes_on(&bar(""), &bar("shop")), Ok(()));
+        assert_eq!(goes_on(&bar(""), &code).unwrap_err(), LEFT_TEXT);
+        assert!(user.asked().is_empty());
+    }
+
+    #[test]
     fn words_that_may_follow_a_keyword_are_always_asked_for() {
         let user = User::that_may(SHOP);
         for (text, questions) in [
@@ -2407,7 +2451,11 @@ mod tests {
                 ("AXApplication", None),
             ]
         };
-        let bars = [("AXTextField", None), ("AXGroup", None), ("AXToolbar", None)];
+        let bars = [
+            ("AXTextField", None),
+            ("AXGroup", None),
+            ("AXToolbar", None),
+        ];
         for page in [SHOP, "chrome://newtab/"] {
             let found = around(&[&bars[..], &outside(page)].concat());
             assert_eq!(found, vec![], "{page}");
