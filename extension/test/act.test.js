@@ -416,6 +416,32 @@ test('a page that comes back without a request gets its guard and its gate', asy
   assert.ok(shuts);
 });
 
+test('a frame on top that lets presses through is not in the way', async () => {
+  await open();
+  frame('s');
+  await until('it is prepared', isRunning('s'));
+  const answer = answers['Page.getFrameTree'];
+  answers['Page.getFrameTree'] = (params, tab, session) => {
+    if (session) return { frameTree: { frame: { id: 's', url: 'https://ad.example/', securityOrigin: 'https://ad.example', loaderId: 'S', parentId: 'main 7' } } };
+    return answer(params, tab, session);
+  };
+  const evaluate = answers['Runtime.callFunctionOn'];
+  answers['Runtime.callFunctionOn'] = params => (/^function isShown/.test(params.functionDeclaration) ? { result: { value: true } } : evaluate(params));
+  answers['DOM.getFrameOwner'] = () => ({ backendNodeId: 99 });
+  answers['DOM.getBoxModel'] = () => ({ model: { content: [0, 0, 500, 0, 500, 500, 0, 500], border: [0, 0, 500, 0, 500, 500, 0, 500], width: 500, height: 500 } });
+  answers['Page.getLayoutMetrics'] = () => ({ cssLayoutViewport: { pageX: 0, pageY: 1000 } });
+  answers['DOM.getNodeForLocation'] = ({ x, y }) => ({ backendNodeId: x === 50 && y === 1040 ? 99 : 1, frameId: 'main 7' });
+  assert.ok((await aim()).ok.token);
+  // Below the button it is still asked for.
+  answers['DOM.getNodeForLocation'] = () => ({ backendNodeId: 5, frameId: 'main 7' });
+  assert.deepEqual((await aim()).ok, { page: SITE, site: SITE, under: 'https://ad.example' });
+  // Where that cannot be told as well.
+  answers['DOM.getNodeForLocation'] = () => {
+    throw new Error('No node found at given location');
+  };
+  assert.equal((await aim()).ok.under, 'https://ad.example');
+});
+
 test('a field is filled in parts, each after a look at the keyboard', async () => {
   await open();
   Object.assign(page.facts, { isInput: true, editable: true });

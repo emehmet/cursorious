@@ -127,24 +127,49 @@ async function innermost(at, point, from = at.all[0]) {
 }
 
 /**
- * The sites of all other frames that lie at a point, whatever the page has laid
+ * Whether a frame lies on top at a point and lets presses through to what is below.
+ * `outer` is the frame itself or one around it, in a frame of the way to the press.
+ */
+async function isOnTop(at, outer, parent, point) {
+  const base = at.all.find(f => f.session === parent.session);
+  const { cssLayoutViewport: seen } = await at.say(base, 'Page.getLayoutMetrics');
+  const [x, y] = into(await at.place(base), point);
+  // Measured from the top of the document.
+  const place = { x: Math.floor(x + seen.pageX), y: Math.floor(y + seen.pageY) };
+  const [top, owner] = await Promise.all([
+    at.say(parent, 'DOM.getNodeForLocation', { ...place, ignorePointerEventsNone: true }),
+    at.say(parent, 'DOM.getFrameOwner', { frameId: outer.frame }),
+  ]);
+  for (let one = at.all.find(f => f.frame === top.frameId); one; one = at.all.find(f => f.frame === one.parent)) if (one === outer) return true;
+  // Of one with a process of its own only the element that holds it is known here.
+  return top.backendNodeId === owner.backendNodeId;
+}
+
+/**
+ * The sites of all other frames that lie under a point, whatever the page has laid
  * over them or done to them. They are found by their places, as nothing in the
  * page can be asked: a closed shadow root hides a frame, and `pointer-events` too.
+ * One on top gets nothing of the press, as the gate keeps it out of there.
  */
 async function under(at, { frame, point }) {
   if (!point) return [];
+  const parentOf = one => at.all.find(f => f.frame === one.parent);
   const chain = new Set();
-  for (let one = frame; one; one = at.all.find(f => f.frame === one.parent)) chain.add(one);
+  for (let one = frame; one; one = parentOf(one)) chain.add(one);
   const sites = await Promise.all(at.all.filter(one => !chain.has(one)).map(async one => {
     // One without a place is not drawn.
     const place = await at.place(one).catch(() => null);
     const [left, top, width, height] = place?.seen ?? [0, 0, 0, 0];
     const [x, y] = point;
     if (!(x >= left && y >= top && x < left + width && y < top + height)) return null;
-    const parent = at.all.find(f => f.frame === one.parent);
+    const parent = parentOf(one);
     const { backendNodeId } = await at.say(parent, 'DOM.getFrameOwner', { frameId: one.frame });
     const owner = await at.resolve(parent, backendNodeId, await at.world(parent));
-    return (await at.call(parent, isShown, owner)) ? siteOfFrame(one) ?? 'unknown' : null;
+    if (!(await at.call(parent, isShown, owner))) return null;
+    let outer = one;
+    while (!chain.has(parentOf(outer))) outer = parentOf(outer);
+    if (await isOnTop(at, outer, parentOf(outer), point).catch(() => false)) return null;
+    return siteOfFrame(one) ?? 'unknown';
   }));
   return [...new Set(sites.filter(Boolean))].sort();
 }
