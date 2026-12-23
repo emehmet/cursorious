@@ -1,0 +1,42 @@
+// New tabs that got past the guard of a page. Chrome names the active tab as their
+// opener, whoever it was, so this goes by what the debugger tells of that page.
+import { EMPTY } from './link.js';
+
+/** The tab comes within this time. */
+const SOON = 1000;
+
+/** What pages have asked Chrome for, and no tab has come of it yet. */
+let expected = [];
+/** By new tab the one whose page has opened it, or may have. */
+const openers = new Map();
+export const openerOf = tab => openers.get(tab) ?? null;
+
+/** `closed` is called when the tab was closed again. Without it that must not be done. */
+export function expect(tab, url, closed) {
+  expected.push({ tab, url: url || EMPTY, closed, at: Date.now() });
+}
+
+/**
+ * Whether a new tab is one of these for certain, which its address says. Gives its
+ * `closed`, or null. A page that asks once can be told of in two ways.
+ */
+export async function claim({ id, pendingUrl, url }) {
+  let address = pendingUrl || url;
+  for (let tries = 0; tries < 10; tries++) {
+    expected = expected.filter(one => Date.now() - one.at < SOON);
+    if (!expected.length) return null;
+    const mine = expected.find(one => one.url === (address || EMPTY));
+    if (mine) {
+      expected = expected.filter(one => one.tab !== mine.tab || one.url !== mine.url);
+      openers.set(id, mine.tab);
+      return mine.closed;
+    }
+    // It is of somebody else.
+    if (address && address !== EMPTY) return void openers.delete(id) ?? null;
+    openers.set(id, expected[0].tab);
+    await new Promise(done => setTimeout(done, 20));
+    const now = await chrome.tabs.get(id).catch(() => ({}));
+    address = now.pendingUrl || now.url;
+  }
+  return null;
+}

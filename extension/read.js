@@ -3,7 +3,7 @@
 import { WORLD } from './gate.js';
 import { SECRETS } from './guard.js';
 import { check, cut } from './link.js';
-import { command, contextOf, frames } from './tabs.js';
+import { command, contextOf, frames, memory, stuck } from './tabs.js';
 
 /** Longest wait for a sign of life, for the page, and after that for its frames. */
 const ALIVE = 1500;
@@ -461,6 +461,11 @@ function reading(tab, all, view) {
   };
 }
 const secretsIn = parts => parts.reduce((all, part) => all.union(part.secrets), new Set());
+/** Those of the document `page`, for the time when it cannot answer. */
+function remember(tab, page, secrets) {
+  Object.assign(memory(tab), { page, secrets });
+  return hidingAll(secrets);
+}
 
 /**
  * What `read` would hide in these frames, for a text that is told without it. Gives
@@ -471,7 +476,8 @@ export async function hiding(tab, sites, ms) {
   const work = async () => {
     const all = await frames(tab);
     const parts = await Promise.all(all.filter(allowing(sites)).map(reading(tab, all, measure(tab, all[0]))));
-    return { parts, hide: hidingAll(secretsIn(parts)), page: all[0].loader };
+    const secrets = secretsIn(parts);
+    return { parts, hide: remember(tab, all[0].loader, secrets), page: all[0].loader, secrets };
   };
   return Promise.race([work().catch(() => null), wait(ms).then(() => null)]);
 }
@@ -492,17 +498,27 @@ export async function telling(tab, sites, { frame, node, name, value }) {
   }
 }
 
+/** Chrome writes these in the name of a download as `_`. */
+const UNFIT = /["*/:<>?\\|\p{Cc}\p{Cf}]/gu;
 /**
- * What a page has said, see wants.js, as `read` would tell it. Null if `page` is
- * gone, as the secrets of the next one say nothing of it, or in doubt.
+ * What a page has said, see wants.js, as `read` would tell it. A page that shows its
+ * next dialog or is about to leave cannot be asked. Then what the last look has found
+ * secret in it counts. Null in doubt, and if `page` is gone, as the secrets of the
+ * next one say nothing of it.
  */
 export async function hide({ tab, sites, page, texts }) {
-  const known = await hiding(tab, sites, ALIVE);
-  const now = known && (await Promise.race([frames(tab), wait(ALIVE)]));
-  const isSame = known?.page === page && now?.[0].loader === page;
+  const before = { ...memory(tab) };
+  const ask = async () => {
+    const known = await hiding(tab, sites, ALIVE);
+    const isSame = known?.page === page && (await frames(tab))[0].loader === page;
+    return isSame ? known.secrets : null;
+  };
+  const now = await Promise.race([ask().catch(() => null), stuck(tab, ALIVE)]);
+  const secrets = now ?? (before.page === page ? before.secrets : null);
+  const hideAll = secrets && hidingAll(secrets.union(new Set([...secrets].map(one => one.replace(UNFIT, '_')))));
   return texts.map(text => {
     try {
-      return isSame ? known.hide(text, LONGEST_TEXT) : null;
+      return hideAll ? hideAll(text, LONGEST_TEXT) : null;
     } catch {
       // Too much to look through.
       return null;
@@ -563,7 +579,9 @@ export async function read({ tab, sites, stop }) {
     after.some(now => now.frame === frame && now.loader === loader && now.origin === origin);
   if (!isSame(main)) throw new Error(PAGE_CHANGED);
   const known = [page, ...rest.filter(Boolean)];
-  const hide = hidingAll(secretsIn(known));
+  const secrets = secretsIn(known);
+  const isWhole = known.length === working.size;
+  const hide = isWhole ? remember(tab, main.loader, secrets) : hidingAll(secrets);
   const parts = known.filter(part => isSame(part.frame));
 
   // The numbers of nodes begin anew in every document.

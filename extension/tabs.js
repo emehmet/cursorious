@@ -1,17 +1,20 @@
 // The tabs the debugger is attached to.
-import { AHEAD, BINDING, GUARD, OFF, ON, WOULD_ASK } from './guard.js';
+import { AHEAD, BINDING, GUARD, LEAVE, ON, WOULD_ASK, off } from './guard.js';
 import { ARRIVED, GATE, HOLD, WORLD } from './gate.js';
-import { Told, check, send } from './link.js';
+import { EMPTY, Told, check, send } from './link.js';
+import { expect } from './opened.js';
 import { CRASHED, say, tell, web } from './talk.js';
 import {
-  EMPTY, SOON, answerDialog, catchAllFiles, catchFiles, dialogCloses, dialogOpens, downloadBegins, filesWanted, originOf, settleAlone,
-  tellKept, tellOpen, wantsTab,
+  ACTIVE, SOON, answerDialog, catchAllFiles, catchFiles, dialogCloses, dialogOpens, downloadBegins, filesWanted, isMoving, originOf,
+  settleAlone, tellKept, tellOpen, wantsMore, wantsTab,
 } from './wants.js';
-import { begun } from './windows.js';
+import { begun, isShown } from './windows.js';
 
 const DEBUGGER = '1.3';
 /** Longest wait for a page that may not answer, for example during a dialog. */
 const PATIENCE = 300;
+/** For one that is only busy, also as the whole Mac is. */
+const SLOW = 1500;
 /** The same for the frames that come with a page, all together. */
 const FRAMES = 1000;
 /** And before an input, for one that is only busy. The gates stay shut longer than this. */
@@ -66,11 +69,25 @@ const newState = tab => ({
   allowed: null,
   dialog: null,
   dialogAt: 0,
+  /** The number of the last one, and how it was closed, once it is. */
+  last: 0,
+  accepted: null,
   /** What has come between two calls, for the next one, and how much more there was. */
   kept: [],
   leftOut: 0,
   catchesFiles: false,
+  /** For a new tab that is wanted, and then 0. */
   pressedAt: 0,
+  /** The last input of the agent. */
+  inputAt: 0,
+  /** How many new tabs and the like were only told in this call, or not even that. */
+  refused: 0,
+  /** Ends when the guards are off everywhere. */
+  offs: null,
+  /** The page is about to leave in a way that only Chrome can ask about. */
+  isLeaving: false,
+  /** What was secret in the document `page` when it was last looked at, see `hide` in read.js. */
+  memory: { page: null, secrets: null },
   /** What the guards have said of pages that are left, by frame: `asks` and `at`. */
   reports: new Map(),
   /** Called with the next report. */
@@ -125,6 +142,13 @@ export const contextOf = (tab, { frame, session }) =>
 /** The same as a number that counts only in its session. */
 export const scriptsOf = (tab, { frame, session }) =>
   [...working(tab).contexts.values()].find(of => of.session === session && of.frame === frame)?.id;
+export const memory = tab => working(tab).memory;
+/** Ends when the page cannot answer: one of its dialogs is open or it is about to leave. */
+export async function stuck(tab, ms) {
+  const state = working(tab);
+  const isHeld = () => [...state.held.values()].some(one => one.isPage);
+  for (const end = Date.now() + ms; Date.now() < end && !state.dialog && !isHeld(); ) await wait(10);
+}
 /** Gives a function that fails once the tab was let go or is no longer worked in. */
 export function following(tab) {
   const state = working(tab);
@@ -135,12 +159,12 @@ export function following(tab) {
 }
 
 /** In every frame. `undefined` stands for one that did not answer in time. */
-function everywhere(state, expression, session) {
+function everywhere(state, expression, session, ms = PATIENCE) {
   const contexts = [...state.contexts].filter(([, of]) => session === undefined || of.session === session);
   return Promise.all(contexts.map(async ([uniqueContextId, of]) => {
     const params = { expression, uniqueContextId, returnByValue: true };
     const run = tell(state, of.session, 'Runtime.evaluate', params).then(a => a.result?.value ?? null, () => null);
-    return Promise.race([run, wait(PATIENCE)]);
+    return Promise.race([run, wait(ms)]);
   }));
 }
 
@@ -192,8 +216,10 @@ const removeScript = (state, session, identifier) =>
   tell(state, session, 'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
 
 /**
- * The guard is off before page loads are let through, or a page could be left
- * without a question from anybody. A frozen page must not delay it for long.
+ * The guards are off before page loads are let through, or a page could be left
+ * without a question from anybody. One that is busy hears of it late, but after
+ * AHEAD they are off by themselves. New tabs are caught as long as they can come of
+ * the last input.
  */
 function guardOff(state) {
   const scripts = [...state.sessions].flatMap(([session, mine]) => {
@@ -201,7 +227,9 @@ function guardOff(state) {
     mine.on = undefined;
     return on ? removeScript(state, session, on) : [];
   });
-  return Promise.all([everywhere(state, OFF), ...scripts]);
+  const opens = state.isGone ? 0 : Math.max(0, state.inputAt + ACTIVE - Date.now());
+  state.offs = everywhere(state, off(opens), undefined, AHEAD);
+  return Promise.all([state.offs, ...scripts]);
 }
 /** A guard has spoken of unsaved text, and the request that belongs to it is on its way. */
 async function awaitRequests(state) {
@@ -211,6 +239,7 @@ async function awaitRequests(state) {
   while (isComing() && Date.now() < end) await wait(5);
 }
 async function unwatch(state) {
+  await state.offs;
   await awaitRequests(state);
   // Some are still being checked. A little more than that can take.
   if (!state.isGone) await briefly([...state.held.values()].map(one => one.check), PATIENCE + 100);
@@ -306,6 +335,7 @@ export function attach(tab, stop) {
     const state = before ?? newState(tab);
     attached.set(tab, state);
     state.isOn = true;
+    state.refused = 0;
     state.turn++;
     // Until the end of this, an `idle` lets it go.
     state.isReady = false;
@@ -334,7 +364,7 @@ export function attach(tab, stop) {
       throw error;
     }
     state.isReady = true;
-    state.timer = setInterval(() => everywhere(state, ON), AHEAD / 3);
+    state.timer = setInterval(() => state.isLeaving || everywhere(state, ON), AHEAD / 3);
   }));
 }
 
@@ -397,13 +427,14 @@ async function rest(state) {
 async function cleanUp() {
   for (const { tabId, attached } of await chrome.debugger.getTargets()) {
     if (!attached || tabId === undefined) continue;
-    // Chrome refuses all of this for a tab that somebody else is attached to.
     const say = (method, params) => chrome.debugger.sendCommand({ tabId }, method, params);
-    await briefly([
-      say('Page.handleJavaScriptDialog', { accept: false }),
-      say('Page.stopLoading'),
-      say('Runtime.evaluate', { expression: OFF }),
-    ]);
+    say('Page.handleJavaScriptDialog', { accept: false }).catch(() => {});
+    const stopLoading = () => say('Page.stopLoading').then(() => true, () => false);
+    // Chrome refuses it for a tab that somebody else is attached to.
+    if (!(await stopLoading())) continue;
+    // Its guards listen only to that worker, and are off by themselves after this.
+    await wait(AHEAD);
+    await stopLoading();
     await detach(tabId);
   }
 }
@@ -416,9 +447,12 @@ export function tellEarlier(tab) {
   const state = attached.get(tab);
   if (state) tellKept(state);
 }
+/** Gives how it was really closed, as the user may have been faster in the tab. */
 export async function answer(tab, number, accept) {
   const state = attached.get(tab);
-  if (state?.dialog?.number === number) await answerDialog(state, state.dialog, accept);
+  if (state?.dialog?.number !== number) return { accepted: state?.last === number ? state.accepted : null };
+  const isOurs = await answerDialog(state, state.dialog, accept);
+  return { accepted: isOurs ? accept : state.accepted };
 }
 
 // --- Page loads
@@ -446,8 +480,8 @@ export async function decide(hold, isAllowed) {
 }
 
 async function holdRequest(state, session, { requestId, redirectedRequestId, frameId, request }) {
-  const one = { session, request: requestId, isTold: false, check: null };
   const isPage = !session && frameId === state.main;
+  const one = { session, request: requestId, isPage, isTold: false, check: null };
   // A frame without a document has nothing to lose yet.
   const isLeft = isPage || [...state.contexts.values()].some(c => c.frame === frameId);
   if (!isLeft || !(state.isOn || state.isEnding)) return pass(state, one);
@@ -508,13 +542,13 @@ async function takeReports(state, frame) {
 }
 
 /** Whether Chrome itself would ask before the page is left, for every frame. */
-export const wouldAsk = tab => everywhere(working(tab), WOULD_ASK);
+export const wouldAsk = (tab, ms) => everywhere(working(tab), WOULD_ASK, undefined, ms);
 
 export async function go(tab, address, stop) {
   const state = working(tab);
   const url = web(address);
   if (!url) throw new Error('Only http and https addresses can be opened.');
-  const asks = await wouldAsk(tab);
+  const asks = await wouldAsk(tab, SLOW);
   check(stop);
   if (asks.includes(true)) throw new Error('unsaved');
   // It may have something to lose as well.
@@ -557,7 +591,7 @@ async function forgetEmpty(tab) {
  */
 export function pressing(tab) {
   const state = working(tab);
-  state.pressedAt = Date.now();
+  state.pressedAt = state.inputAt = Date.now();
   catchAllFiles(state, true);
 }
 
@@ -717,6 +751,26 @@ function hearArrival(state, session, payload, context) {
   input.isSaid();
 }
 
+/**
+ * Closing a page and going back may send no request that could be held. So Chrome
+ * has to ask itself, and until then the guards of all frames are off.
+ */
+async function leaves(state, session, context) {
+  if (!state.isOn || state.isLeaving) return;
+  state.isLeaving = true;
+  await everywhere(state, off(AHEAD), undefined, AHEAD);
+  await tell(state, session, 'Runtime.evaluate', { expression: LEAVE, contextId: context }).catch(() => {});
+  await wait(PATIENCE);
+  state.isLeaving = false;
+  // With the end of a dialog they are on again too.
+  if (state.isOn && !state.dialog) everywhere(state, ON);
+}
+/** A page has opened a tab without its guard. Where the user looks at the page, it may have been them. */
+function getsPast(state, url, sized, post) {
+  if (!state.isOn && !isMoving(state)) return;
+  expect(state.tab, url, isShown(state.tab) ? null : () => wantsTab(state, { what: 'popup', url: url || EMPTY, sized, post }));
+}
+
 /** The page can say this too, so it is checked like any other input. */
 function hear(state, session, payload, context) {
   if (typeof payload !== 'string' || payload.length > LONGEST_PAYLOAD) return;
@@ -731,7 +785,14 @@ function hear(state, session, payload, context) {
     state.reports.set(of?.frame ?? null, { asks: said.asks === true, at: Date.now() });
     state.onReport.splice(0).forEach(done => done());
   }
-  if (said?.what === 'popup') wantsTab(state, said);
+  if (/^(popup|app)$/.test(said?.what)) wantsTab(state, said);
+  if (/^(pip|print)$/.test(said?.what)) wantsMore(state, { what: said.what });
+  if (said?.what === 'leaves') leaves(state, session, context);
+  // From now on it is all of the user.
+  if (said?.what === 'user' && !state.isOn && isShown(state.tab)) {
+    state.inputAt = 0;
+    everywhere(state, off(0));
+  }
 }
 
 // --- Events of the debugger
@@ -778,7 +839,13 @@ const on = {
     // The page stood still, and so does the time after a press.
     state.pressedAt += Date.now() - state.dialogAt;
     dialogCloses(state, params);
+    state.inputAt += Date.now() - state.dialogAt;
     if (state.isOn) everywhere(state, ON);
+  },
+  'Page.windowOpen': (state, session, { url, windowFeatures = [] }) =>
+    getsPast(state, url, windowFeatures.some(one => /^(left|top|width|height)=/.test(one)), false),
+  'Page.frameRequestedNavigation'(state, session, { url, disposition, reason }) {
+    if (/^new(Tab|Window)$/.test(disposition)) getsPast(state, url, false, reason === 'formSubmissionPost');
   },
   'Page.downloadWillBegin': (state, session, params) => downloadBegins(state, params),
   'Page.fileChooserOpened': filesWanted,

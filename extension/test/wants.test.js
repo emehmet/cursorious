@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { USER, answers, ask, calls, eventsSent, happens, settle, show, start, until } from './fake.js';
+import { USER, answers, ask, attached, calls, eventsSent, happens, settle, show, start, until } from './fake.js';
 import { begin, page, press } from './page.js';
 
 const ready = async () => {
@@ -30,6 +30,52 @@ test('a dialog the user has answered in the tab is told, and one of ours not', a
   await ask('dialog', { tab: 7, dialog: eventsSent('dialog')[1].dialog, accept: true });
   happens(7, 'Page.javascriptDialogClosed', { result: true });
   assert.equal(eventsSent('closed').length, 1);
+  opens('confirm');
+  happens(7, 'Page.javascriptDialogClosed', { result: false });
+  assert.equal(eventsSent('closed')[1].accepted, false);
+});
+
+test('the answer says how a dialog was really closed', async () => {
+  await ready();
+  const answer = accept => ask('dialog', { tab: 7, dialog: eventsSent('dialog').at(-1).dialog, accept });
+  opens('confirm');
+  assert.deepEqual(await answer(true), { ok: { accepted: true } });
+  for (const result of [true, false]) {
+    opens('confirm');
+    happens(7, 'Page.javascriptDialogClosed', { result });
+    assert.deepEqual(await answer(!result), { ok: { accepted: result } });
+    // Or while our answer is on its way.
+    opens('confirm');
+    answers['Page.handleJavaScriptDialog'] = async () => {
+      happens(7, 'Page.javascriptDialogClosed', { result });
+      throw new Error('No dialog is showing');
+    };
+    assert.deepEqual(await answer(!result), { ok: { accepted: result } });
+    delete answers['Page.handleJavaScriptDialog'];
+  }
+  const old = eventsSent('dialog').at(-1).dialog;
+  opens('confirm');
+  assert.deepEqual(await ask('dialog', { tab: 7, dialog: old, accept: true }), { ok: { accepted: null } });
+});
+
+test('what was kept is told also when the tab is let go', async () => {
+  for (const end of [() => ask('release', { tab: 7 }), () => chrome.debugger.onDetach.fire({ tabId: 7 }, 'target_closed')]) {
+    await ready();
+    await ask('idle', { tab: 7 });
+    opens('alert');
+    assert.deepEqual(eventsSent('dialog'), []);
+    await end();
+    assert.equal(eventsSent('dialog').length, 1);
+    attached.delete(7);
+  }
+});
+
+test('what comes while the tab is let go is told too', async () => {
+  await ready();
+  answers['Fetch.disable'] = () => opens('alert');
+  await ask('release', { tab: 7 });
+  delete answers['Fetch.disable'];
+  assert.equal(eventsSent('dialog').length, 1);
 });
 
 test('of what comes between two calls the newest is kept and the rest counted', async () => {
@@ -116,11 +162,32 @@ test('what a page has said is told without its secrets, and only as long as it i
   const [told, plain] = await hide();
   assert.ok(!told.includes('hunter22') && told.startsWith('Your password is'), told);
   assert.equal(plain, 'Saved');
-  page.secrets = null;
-  assert.deepEqual(await hide(), [null, null], 'nobody knows what is secret');
+  // It cannot answer now, and what was found in it still counts.
+  const { 'Page.getFrameTree': tree } = answers;
+  answers['Page.getFrameTree'] = () => new Promise(() => {});
+  const inTime = async () => {
+    const started = Date.now();
+    const all = await hide();
+    assert.ok(Date.now() - started < 200);
+    return all;
+  };
+  opens('alert');
+  assert.deepEqual(await inTime(), [told, 'Saved']);
+  happens(7, 'Page.javascriptDialogClosed', { result: true });
+  answers['Page.getFrameTree'] = tree;
   page.secrets = [];
   page.loader = 'next';
-  assert.deepEqual(await hide(), [null, null], 'the page is another one');
-  answers['Page.getFrameTree'] = () => new Promise(() => {});
-  assert.deepEqual(await hide(), [null, null], 'it does not answer');
+  assert.deepEqual(await hide(), [told, 'Saved'], 'the page is another one');
+  assert.deepEqual(await hide(), [null, null], 'only the last one is known');
+  opens('alert');
+  assert.deepEqual(await inTime(), [null, null]);
+});
+
+test('a secret in the name of a download is found as Chrome writes it', async () => {
+  await ready();
+  begin();
+  page.loader = 'first';
+  page.secrets = ['ab/cd:ef99'];
+  const { ok } = await ask('hide', { tab: 7, sites: ['https://a.example'], page: 'first', texts: ['key ab_cd_ef99.txt', 'ab/cd:ef99'] });
+  assert.ok(ok.every(text => !text.includes('ef99')), ok);
 });

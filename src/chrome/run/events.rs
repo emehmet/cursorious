@@ -2,7 +2,7 @@
 //! tabs, downloads and files. The user decides, and the agent is told.
 use super::*;
 
-/// A page can cause events without end. This many while one request waits.
+/// A page can cause events without end. This many in one call.
 const MOST_EVENTS: usize = 50;
 /// So much is told of a page. The rest is counted.
 const MOST_SAID: usize = 20;
@@ -11,15 +11,15 @@ const LONGEST: usize = 400;
 /// Until the extension has found out what is secret in the page.
 const HIDE: Duration = or_in_tests(5000, 1000);
 pub(super) const LET_GO: &str =
-    "Chrome let the tab go, for example because another extension has put a frame into the page.";
+    "Chrome let the tab go. It does so when the tab was closed, also by the page itself, when the page wanted to open another application, and when another extension has put a frame into it.";
 const STAYS: &str =
     "The page holds text that is not saved, and the user did not allow leaving it. So it stays.";
 
 /// What has come up during one call.
 #[derive(Default)]
 pub(super) struct Wants {
-    /// How many events the running request has brought.
-    pub events: usize,
+    /// How many events there were.
+    events: usize,
     /// Those that came while another one was decided.
     pub later: VecDeque<Event>,
     /// For the agent.
@@ -32,8 +32,8 @@ pub(super) struct Wants {
     refused: HashSet<Site>,
     unasked: usize,
     /// The tab whose page has opened this one, and what came of it meanwhile.
-    opener: Option<i64>,
-    of_opener: Vec<Event>,
+    pub opener: Option<i64>,
+    pub of_opener: Vec<Event>,
 }
 /// A text of a page and what is said around it.
 struct Quote {
@@ -48,34 +48,54 @@ struct Quote {
 
 impl Run<'_> {
     pub fn on_event(&mut self, event: Event) -> Result<(), String> {
-        let started = Instant::now();
-        let result = self.keep(event).and_then(|()| self.handle_all());
-        self.away += started.elapsed();
+        let (started, away) = (Instant::now(), self.away);
+        let kept = self.keep(event);
+        let result = kept.and(self.handle_all());
+        // Some of it may have been counted on the way.
+        self.away = away + started.elapsed();
         self.is_refused |= result.is_err();
         result
     }
     fn keep(&mut self, event: Event) -> Result<(), String> {
         self.wants.events += 1;
-        if self.wants.events > MOST_EVENTS {
-            return Err("The page does not come to rest: too much happens in it at once.".into());
-        }
         self.wants.later.push_back(event);
-        Ok(())
+        match self.is_flooded() {
+            true => Err("The page does not come to rest: too much happens in it.".into()),
+            false => Ok(()),
+        }
+    }
+    /// From now on what the page wants is only refused.
+    fn is_flooded(&self) -> bool {
+        self.wants.events > MOST_EVENTS
     }
     /// Until nothing is left. What is told of a page is asked for while it is there.
     pub(super) fn handle_all(&mut self) -> Result<(), String> {
-        loop {
-            while let Some(event) = self.wants.later.pop_front() {
-                let result = self.handle(event);
-                if result.is_err() {
-                    self.free_quotes();
-                    return result;
-                }
+        let result = loop {
+            match self.handle_each() {
+                Ok(true) => {}
+                Ok(false) => break Ok(()),
+                Err(e) => break Err(e),
             }
-            if !self.free_quotes() {
-                return Ok(());
+        };
+        // Also what was one too many gets an answer.
+        while result.is_err() && self.is_flooded() {
+            match self.wants.later.pop_front().map(|event| self.handle(event)) {
+                Some(Ok(())) => {}
+                _ => break,
             }
         }
+        result
+    }
+    /// Says whether there may be more.
+    fn handle_each(&mut self) -> Result<bool, String> {
+        while let Some(event) = self.wants.later.pop_front() {
+            let result = self.handle(event);
+            if result.is_err() {
+                let _ = self.free_quotes();
+            }
+            result?;
+        }
+        self.free_quotes()
     }
     /// Runs inside another request, so events are kept until it is over.
     fn ask_inside(&mut self, cmd: &str, args: Value, limit: Duration) -> Result<Value, String> {
@@ -97,6 +117,14 @@ impl Run<'_> {
             return Ok(());
         }
         match event {
+            Event::Held { hold, .. } if self.is_flooded() => self.decide(hold, false),
+            Event::Dialog {
+                dialog,
+                kind,
+                answered: false,
+                ..
+            } if self.is_flooded() => self.answer(dialog, kind == "alert").map(|_| ()),
+            Event::Popup { .. } if self.is_flooded() => Ok(()),
             Event::Held {
                 hold,
                 url,
@@ -108,8 +136,9 @@ impl Run<'_> {
                     let _ = self.decide(hold, false);
                     return Err(why);
                 }
-                self.free_quotes();
-                self.decide(hold, true)
+                let result = self.free_quotes();
+                self.decide(hold, result.is_ok())?;
+                result.map(|_| ())
             }
             Event::Dialog { .. } => self.on_dialog(event),
             Event::Popup { .. } => self.on_popup(event),
@@ -121,7 +150,11 @@ impl Run<'_> {
                 self.quote(site, page, [&before, &name, "its name cannot be told", "."])
             }
             Event::Files { .. } => self.note("The page wanted a file to be chosen, and nothing was opened. Only the user can choose files, so leave this to them."),
-            Event::More { count, .. } => self.note(&format!("{count} more things have happened between two calls. They are left out.")),
+            Event::Refused { what, .. } => self.note(match what.as_str() {
+                "print" => "The page wanted to print. Only the user can do that.",
+                _ => "The page wanted to show a window over all others (picture-in-picture), and it was not opened. Only the user can do that.",
+            }),
+            Event::More { count, .. } => self.note(&format!("{count} more things have happened in this tab. They are left out.")),
             // One from before was about an attachment that is over.
             Event::Detached { .. } if self.is_attached => Err(LET_GO.into()),
             // The user has answered in the tab. Who asks about it looks for it.
@@ -133,13 +166,36 @@ impl Run<'_> {
         // Otherwise the agent has done nothing here, so it is the user's own or the
         // page's, and must not wait. It is no permission: `read` checks.
         if self.acts {
-            self.ask_for(url)?;
+            self.ask_to_load(url)?;
         }
         let from = from.and_then(|from| Site::of(&from).ok());
         match !unsaved || self.may_leave(None, from, Some(url))? {
             true => Ok(()),
             false => Err(STAYS.into()),
         }
+    }
+    fn ask_to_load(&mut self, url: &str) -> Result<(), String> {
+        // In a new tab the page goes there, although it is opened here.
+        let is_agents = self.is_going && self.wants.opener.is_none();
+        let is_new = |site: &Site| !self.tab.allowed.may(site);
+        let site = Site::of(url).ok().filter(is_new);
+        let Some(site) = site.filter(|_| !is_agents) else {
+            return self.ask_for(url);
+        };
+        if self.has_heard_no() {
+            self.wants.unasked += 1;
+            return Err(format!("The page wanted to go to {site}. The user was not asked, as they have not said yes to this page before."));
+        }
+        self.ask_for(url).inspect_err(|_| {
+            self.wants.refused.insert(self.tab.site.clone());
+        })
+    }
+    /// Gives how the dialog was really closed, as the user may have been faster in
+    /// the tab.
+    fn answer(&mut self, dialog: u64, accept: bool) -> Result<bool, String> {
+        let args = json!({"tab": self.tab.chrome_tab, "dialog": dialog, "accept": accept});
+        let answer = self.ask_inside("dialog", args, QUICK)?;
+        Ok(answer["accepted"].as_bool().unwrap_or(accept))
     }
     fn decide(&mut self, hold: Value, allow: bool) -> Result<(), String> {
         let args = json!({"hold": hold, "allow": allow});
@@ -194,11 +250,6 @@ impl Run<'_> {
             return Ok(false);
         }
         self.is_there()?;
-        self.watch(dialog);
-        let yes = self.tab.allowed.hears(|| ask(self.questions));
-        self.watch(None);
-        let mut yes = yes?;
-        self.is_there()?;
         let closed = |event: &Event| match event {
             Event::Closed {
                 dialog: closed,
@@ -207,9 +258,17 @@ impl Run<'_> {
             } if Some(*closed) == dialog => Some(*accepted),
             _ => None,
         };
-        if let Some(accepted) = self.find(closed) {
-            yes = accepted;
-        }
+        let yes = match self.find(closed) {
+            Some(accepted) => accepted,
+            None => {
+                self.watch(dialog);
+                let yes = self.tab.allowed.hears(|| ask(self.questions));
+                self.watch(None);
+                let yes = yes?;
+                self.is_there()?;
+                self.find(closed).unwrap_or(yes)
+            }
+        };
         if !yes {
             self.wants.refused.insert(site.clone());
             self.wants.refused.insert(self.tab.site.clone());
@@ -246,8 +305,8 @@ impl Run<'_> {
             return Ok(());
         };
         let site = site.and_then(|site| Site::of(&site).ok());
-        let unasked = self.wants.unasked;
-        let accept = match (kind.as_str(), &site) {
+        let (unasked, refused) = (self.wants.unasked, self.wants.refused.clone());
+        let mut accept = match (kind.as_str(), &site) {
             ("alert", _) => true,
             ("confirm", Some(site)) if !answered => {
                 self.ask_of_page(site, Some(dialog), |questions| {
@@ -259,8 +318,15 @@ impl Run<'_> {
             _ => false,
         };
         if !answered {
-            let args = json!({"tab": self.tab.chrome_tab, "dialog": dialog, "accept": accept});
-            self.ask_inside("dialog", args, QUICK)?;
+            let was = accept;
+            accept = self.answer(dialog, was)?;
+            match (was, accept) {
+                (false, true) => (self.wants.unasked, self.wants.refused) = (unasked, refused),
+                (true, false) if kind != "alert" => {
+                    self.wants.refused.insert(self.tab.site.clone());
+                }
+                _ => {}
+            }
         }
         if self.wants.unasked > unasked {
             return Ok(());
@@ -268,8 +334,8 @@ impl Run<'_> {
         let is_asked = !answered && site.is_some();
         let has = match (kind.as_str(), is_asked, accept) {
             ("alert", ..) => "has shown a message, which was closed",
-            ("confirm", false, _) => "has asked a question, which was cancelled",
             ("confirm", _, true) => "has asked a question, and the user has said yes",
+            ("confirm", false, _) => "has asked a question, which was cancelled",
             ("confirm", ..) => "has asked a question, and the user has not said yes",
             ("beforeunload", _, true) => {
                 "was left with text that is not saved, as the user has said yes"
@@ -277,6 +343,7 @@ impl Run<'_> {
             ("beforeunload", ..) => {
                 "stays, as it holds text that is not saved and the user has not said yes"
             }
+            (_, _, true) => "has asked for a text, and the user has given one",
             _ => "has asked for a text, which was cancelled, as only the user can give one",
         };
         let who = if answered {
@@ -304,20 +371,26 @@ impl Run<'_> {
             sized,
             post,
             page,
+            extra,
+            late,
             ..
         } = event
         else {
             return Ok(());
         };
         let Ok(url) = web(&address) else {
-            return self.note(&match address.as_str() {
-                "about:blank" => "The page wanted to open an empty window, and it was not opened. Sign-in windows are left to the user.".into(),
+            let site = Url::parse(&address).ok().filter(Url::has_host);
+            return self.note(&match (address.as_str(), site) {
+                ("about:blank", _) => "The page wanted to open an empty window, and it was not opened. Sign-in windows are left to the user.".into(),
+                (_, Some(url)) => format!("The page wanted to open {} in a new tab, and it was not opened. An address with a user name or a password in it cannot be used.", site_shown(&Site::from(&url))),
                 // Only the kind is known, such as `mailto:`.
-                _ => format!("The page wanted to open a new tab with an address that begins with “{}”, and it was not opened. Only http and https can be.", quoted(&address, 40)),
+                _ => format!("The page wanted to open an address that begins with “{}”, and it was not opened. Only http and https can be.", quoted(&address, 40)),
             });
         };
         let site = Site::from(&url);
         let why = match () {
+            _ if late => Some("That was after the end of a call, when nobody could be asked."),
+            _ if extra => Some("Only the first one right after a press can be."),
             _ if post => Some("It would send a form there."),
             _ if sized => Some("Sign-in windows are left to the user."),
             _ if !self.acts => Some("Nothing is opened while a page is only looked at."),
@@ -370,7 +443,7 @@ impl Run<'_> {
     /// why the page is not there.
     pub(super) fn open_tab(&mut self, url: &Url) -> Result<(u32, Option<String>), String> {
         // While the page is still what it was.
-        self.free_quotes();
+        self.free_quotes()?;
         let answer = self.ask_inside("open", json!({"group": self.client}), QUICK)?;
         let chrome_tab = opened(&answer)?;
         let channel = self.tab.channel.clone();
@@ -386,11 +459,14 @@ impl Run<'_> {
         };
         let mut run = Run::new(tab, &mut *self.questions, &self.client, true, false);
         run.wants.opener = Some(self.tab.chrome_tab);
+        run.wants.events = self.wants.events;
         let result = run.attach().and_then(|()| run.go(url));
+        run.rest();
         let wants = std::mem::take(&mut run.wants);
         drop(run);
         self.watch(None);
         self.sure()?;
+        self.wants.events = wants.events;
         self.wants.later.extend(wants.of_opener);
         for said in wants.said {
             self.note(&said)?;
@@ -441,11 +517,12 @@ impl Run<'_> {
         }
     }
     /// Takes out of the texts what `read` would hide. Says whether there were any.
-    fn free_quotes(&mut self) -> bool {
+    fn free_quotes(&mut self) -> Result<bool, String> {
         // They wait for the end of the attaching.
         if !self.is_attached || self.wants.quotes.is_empty() {
-            return false;
+            return Ok(false);
         }
+        let mut result = Ok(true);
         let mut quotes = std::mem::take(&mut self.wants.quotes);
         while let Some(page) = quotes.first().map(|quote| quote.page.clone()) {
             let (these, others) = quotes.into_iter().partition(|quote| quote.page == page);
@@ -458,14 +535,20 @@ impl Run<'_> {
             let sites: HashSet<String> = sites.map(Site::to_string).collect();
             let args =
                 json!({"tab": self.tab.chrome_tab, "sites": sites, "page": page, "texts": texts});
-            let answer = self.ask_inside("hide", args, HIDE).unwrap_or_default();
+            let answer = match self.ask_inside("hide", args, HIDE) {
+                Err(e) if self.is_flooded() => {
+                    result = Err(e);
+                    Value::Null
+                }
+                answer => answer.unwrap_or_default(),
+            };
             for (i, quote) in these.iter().enumerate() {
                 let text = answer[i].as_str().map(|text| quoted(text, LONGEST));
                 let text = text.map_or(quote.instead.clone(), |text| format!("“{text}”"));
                 let _ = self.note(&format!("{}{text}{}", quote.before, quote.after));
             }
         }
-        true
+        result
     }
     /// Everything the page has said in this call.
     pub(super) fn page_said(&self) -> Vec<String> {
@@ -501,7 +584,7 @@ mod tests {
         json!({"event": "dialog", "tab": 7, "dialog": 3, "kind": kind, "text": text, "answered": false, "site": "https://shop.example", "page": "L"})
     }
     fn popup(url: &str) -> Value {
-        json!({"event": "popup", "tab": 7, "url": url, "sized": false, "post": false, "page": "L"})
+        json!({"event": "popup", "tab": 7, "url": url, "sized": false, "post": false, "page": "L", "extra": false, "late": false})
     }
     fn with(mut event: Value, key: &str, value: Value) -> Value {
         event[key] = value;
@@ -670,6 +753,9 @@ mod tests {
             kept("prompt", "Name?"),
             json!({"event": "more", "tab": 7, "count": 9}),
             with(kept("alert", "Other tab"), "tab", json!(8)),
+            json!({"event": "download", "tab": 7, "site": null, "name": "a", "page": "L", "late": true}),
+            with(popup("https://shop.example/a"), "late", json!(true)),
+            json!({"event": "refused", "tab": 7, "what": "pip", "late": true}),
         ] {
             chrome.is_told(event);
         }
@@ -681,13 +767,22 @@ mod tests {
             ["tabs", "attach", "hide", "read", "idle"]
         );
         assert_eq!(said(&page), [
-            "9 more things have happened between two calls. They are left out.",
+            "9 more things have happened in this tab. They are left out.",
+            "A download without a site has started: its name cannot be told.",
+            "The page wanted to show a window over all others (picture-in-picture), and it was not opened. Only the user can do that.",
             "Between two calls a page from https://shop.example has shown a message, which was closed: “Saved”.",
             "Between two calls a page from https://shop.example has asked a question, which was cancelled: “Sure?”.",
             "Between two calls a page from https://shop.example has asked for a text, which was cancelled, as only the user can give one: “Name?”.",
+            "The page wanted to open “https://shop.example/a” in a new tab, and it was not opened. That was after the end of a call, when nobody could be asked.",
         ]);
         let page = client.look(&mut chrome, 7).unwrap();
         assert!(said(&page).is_empty(), "told once");
+        chrome
+            .tabs
+            .push((8, "https://shop.example/8".into(), "Eight".into()));
+        client.allowed.tabs.insert(chrome.number(8));
+        let page = client.look(&mut chrome, 8).unwrap();
+        assert!(said(&page)[0].contains("Other tab"), "{page}");
     }
 
     #[test]
@@ -887,8 +982,13 @@ mod tests {
             (with(popup("https://shop.example/a"), "post", json!(true)), "The page wanted to open “https://shop.example/a” in a new tab, and it was not opened. It would send a form there."),
             (with(popup("https://shop.example/a"), "sized", json!(true)), "The page wanted to open “https://shop.example/a” in a new tab, and it was not opened. Sign-in windows are left to the user."),
             (with(popup(NEWS), "sized", json!(true)), "The page wanted to open https://news.example in a new tab, and it was not opened. Sign-in windows are left to the user."),
+            // Without its question a site is told, but never what is before the @.
+            (popup("https://ada:hunter22@files.example/x?key=1"), "The page wanted to open https://files.example in a new tab, and it was not opened. An address with a user name or a password in it cannot be used."),
+            (with(popup("https://shop.example/a"), "extra", json!(true)), "The page wanted to open “https://shop.example/a” in a new tab, and it was not opened. Only the first one right after a press can be."),
+            (json!({"event": "refused", "what": "pip", "late": false}), "The page wanted to show a window over all others (picture-in-picture), and it was not opened. Only the user can do that."),
+            (json!({"event": "refused", "what": "print", "late": false}), "The page wanted to print. Only the user can do that."),
             (popup("about:blank"), "The page wanted to open an empty window, and it was not opened. Sign-in windows are left to the user."),
-            (popup("mailto:"), "The page wanted to open a new tab with an address that begins with “mailto:”, and it was not opened. Only http and https can be."),
+            (popup("mailto:"), "The page wanted to open an address that begins with “mailto:”, and it was not opened. Only http and https can be."),
             (json!({"event": "files"}), "The page wanted a file to be chosen, and nothing was opened. Only the user can choose files, so leave this to them."),
         ] {
             chrome.heard.clear();
@@ -1192,5 +1292,321 @@ mod tests {
             assert_eq!(result.unwrap_err(), "Stopped by the user.");
             assert_eq!(chrome.commands().last(), Some(&"stop"), "nothing after it");
         }
+    }
+
+    #[test]
+    fn what_counts_is_how_the_dialog_was_closed() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        // The user is faster in the tab, and `closed` comes too late or not at all.
+        for (kind, says, accepted, end, asked) in [
+            ("confirm", false, true, "the user has said yes", 2),
+            ("confirm", true, false, "the user has not said yes", 1),
+            ("beforeunload", false, true, "as the user has said yes", 2),
+            ("beforeunload", true, false, "the user has not said yes", 1),
+            ("prompt", false, true, "the user has given one", 1),
+        ] {
+            let mut client = client(|_| says);
+            let mut events = vec![dialog(kind, "Sure?")];
+            let mut later = vec![with(dialog("confirm", "Again?"), "dialog", json!(4))];
+            client.allowed.tabs.insert(chrome.number(7));
+            let target = Target::Number(chrome.number(7));
+            let page = client
+                .call(&mut chrome, target, Some(vec![]), |browser, command| {
+                    match command["cmd"].as_str().unwrap() {
+                        "read" => events.drain(..).for_each(|e| browser.is_told(e)),
+                        "dialog" if command["dialog"] == 3 => {
+                            later.drain(..).for_each(|e| browser.is_told(e));
+                            browser.fake.answer(command, json!({"accepted": accepted}));
+                            return true;
+                        }
+                        _ => {}
+                    }
+                    false
+                })
+                .unwrap();
+            assert!(said(&page).iter().any(|s| s.contains(end)), "{kind} {page}");
+            assert_eq!(client.user.asked.len(), asked, "{kind} {says} {accepted}");
+        }
+    }
+
+    #[test]
+    fn without_a_site_nobody_is_asked_and_the_page_stays() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let mut client = client(|question| panic!("{question}"));
+        let event = with(dialog("beforeunload", ""), "site", json!(null));
+        let page = do_while(&mut client, &mut chrome, event).unwrap();
+        assert_eq!(answers(&chrome), [false]);
+        assert!(said(&page)[0].contains("stays"), "{page}");
+    }
+
+    #[test]
+    fn nobody_is_asked_about_what_is_already_over() {
+        let place = Place::new();
+        let closed = json!({"event": "closed", "tab": 7, "dialog": 4, "accepted": false});
+        let gone = json!({"event": "detached", "tab": 7, "reason": "target_closed"});
+        let again = with(dialog("confirm", "Sure?"), "dialog", json!(4));
+        for (events, is_fine) in [
+            ([again, closed], true),
+            ([held(NEWS, false), gone.clone()], false),
+            ([popup("https://shop.example/logout"), gone], false),
+        ] {
+            let mut chrome = shop(&place);
+            let mut client = client(|question| panic!("{question}"));
+            client.allowed.tabs.insert(chrome.number(7));
+            let target = Target::Number(chrome.number(7));
+            let mut is_first = true;
+            // Both come while something else is asked of the extension.
+            let result = client.call(&mut chrome, target, Some(vec![]), |browser, command| {
+                match command["cmd"].as_str().unwrap() {
+                    "read" if std::mem::take(&mut is_first) => {
+                        browser.is_told(dialog("alert", "Saved"))
+                    }
+                    "hide" => events.iter().for_each(|e| browser.is_told(e.clone())),
+                    _ => {}
+                }
+                false
+            });
+            assert_eq!(result.is_ok(), is_fine, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn after_a_no_the_page_is_not_taken_to_new_sites() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let mut client = client(|_| false);
+        let evil = |n: u8| held(&format!("https://evil{n}.example/"), false);
+        let mut all = vec![dialog("confirm", "One?")];
+        let target = Target::New(Url::parse(SHOP).unwrap());
+        let mut n = 0;
+        let error = client
+            .call(&mut chrome, target, Some(vec![]), |browser, command| {
+                if command["cmd"] == "read" {
+                    n += 1;
+                    all.drain(..)
+                        .chain([evil(n)])
+                        .for_each(|e| browser.is_told(with(e, "tab", json!(50))));
+                }
+                false
+            })
+            .unwrap_err();
+        assert_eq!(client.user.asked, ["confirm https://shop.example One?"]);
+        assert!(error.contains("The user was not asked"), "{error}");
+        assert!(decisions(&chrome).iter().all(|(_, allow)| *allow == false));
+        // The first no can also be about such a page.
+        let mut client = super::tests::client(|_| false);
+        let both = vec![held(NEWS, false), evil(1), dialog("confirm", "Two?")];
+        do_while_all(&mut client, &mut chrome, both).unwrap_err();
+        assert_eq!(
+            client.user.asked,
+            [format!("site https://news.example {NEWS}")]
+        );
+    }
+
+    #[test]
+    fn a_no_to_a_new_tab_counts_for_the_next_questions() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let mut client = client(|_| false);
+        let both = vec![popup(NEWS), dialog("confirm", "Sure?")];
+        do_while_all(&mut client, &mut chrome, both).unwrap();
+        assert_eq!(client.user.asked.len(), 1);
+        assert_eq!(answers(&chrome), [false]);
+    }
+
+    #[test]
+    fn what_happens_in_a_new_tab_counts_for_the_page_that_opened_it() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let mut client = client(|_| false);
+        let sure = |n: u64| with(dialog("confirm", "Sure?"), "dialog", json!(n));
+        let mut in_new: Vec<Value> = (0..25)
+            .map(|n| dialog("prompt", &format!("{n}")))
+            .chain([sure(1), sure(2)])
+            .collect();
+        let events = vec![popup("https://shop.example/a"), sure(5)];
+        let page = opening(&mut client, &mut chrome, events, |browser, command| {
+            if command["cmd"] == "go" && command["tab"] == NEW {
+                for event in in_new.drain(..) {
+                    browser.is_told(with(event, "tab", json!(NEW)));
+                }
+            }
+            false
+        })
+        .unwrap();
+        assert_eq!(client.user.asked, ["confirm https://shop.example Sure?"]);
+        let said = said(&page);
+        assert_eq!(said.len(), MOST_SAID + 2, "{said:?}");
+        assert_eq!(said[MOST_SAID], "7 more are left out.");
+        assert!(
+            said[MOST_SAID + 1].starts_with("2 more questions"),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_no_to_a_load_in_a_new_tab_counts_for_the_page_that_opened_it() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let mut client = client(|_| false);
+        let mut in_new = Some(held("https://evil.example/", false));
+        let events = vec![popup("https://shop.example/a"), dialog("confirm", "Sure?")];
+        let page = opening(&mut client, &mut chrome, events, |browser, command| {
+            if command["cmd"] == "go" && command["tab"] == NEW {
+                if let Some(event) = in_new.take() {
+                    browser.is_told(with(event, "tab", json!(NEW)));
+                }
+            }
+            false
+        })
+        .unwrap();
+        assert_eq!(
+            client.user.asked,
+            ["site https://evil.example https://evil.example/"],
+            "{page}"
+        );
+    }
+
+    #[test]
+    fn the_first_page_goes_on_while_the_new_tab_is_put_to_rest() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        // Also when the new tab has failed.
+        for is_fine in [true, false] {
+            chrome.heard.clear();
+            let mut client = client(|_| true);
+            let mut meanwhile = vec![
+                with(held(SHOP, false), "hold", json!(8)),
+                dialog("confirm", "Sure?"),
+                json!({"event": "download", "site": null, "name": "a", "page": "L", "late": false}),
+            ];
+            let events = vec![popup("https://shop.example/a")];
+            let page = opening(&mut client, &mut chrome, events, |browser, command| {
+                let is_new = command["tab"] == NEW;
+                if is_new && command["cmd"] == "idle" {
+                    for event in meanwhile.drain(..) {
+                        browser.is_told(with(event, "tab", json!(50)));
+                    }
+                }
+                let fails = is_new && command["cmd"] == "go" && !is_fine;
+                if fails {
+                    browser.is_told(json!({"id": command["id"], "error": "No."}));
+                }
+                fails
+            })
+            .unwrap();
+            assert_eq!(decisions(&chrome), [(json!(8), json!(true))]);
+            assert_eq!(answers(&chrome), [true]);
+            assert_eq!(said(&page).len(), 3, "{page}");
+        }
+    }
+
+    #[test]
+    fn a_stop_while_a_new_tab_opens_ends_the_call() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let mut client = client(|_| true);
+        let events = vec![popup("https://shop.example/a")];
+        let result = opening(&mut client, &mut chrome, events, |_, command| {
+            if command["cmd"] == "go" && command["tab"] == NEW {
+                stop::stop();
+            }
+            false
+        });
+        assert_eq!(result.unwrap_err(), "Stopped by the user.");
+        assert_eq!(chrome.commands().last(), Some(&"stop"), "nothing after it");
+    }
+
+    #[test]
+    fn alerts_without_end_end_the_call_and_all_are_answered() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        for next in [dialog("alert", "x"), held(SHOP, false)] {
+            chrome.heard.clear();
+            let mut client = client(|question| panic!("{question}"));
+            client.allowed.tabs.insert(chrome.number(7));
+            let target = Target::Number(chrome.number(7));
+            let mut told = 0;
+            let result = client.call(&mut chrome, target, Some(vec![]), |browser, command| {
+                match command["cmd"].as_str().unwrap() {
+                    "read" if told == 0 => {
+                        told = 1;
+                        browser.is_told(dialog("alert", "x"));
+                    }
+                    // The next one comes before the answer to this.
+                    "hide" if told == 50 => {
+                        told += 1;
+                        browser.is_told(next.clone());
+                    }
+                    "hide" if told < 50 => {
+                        told += 1;
+                        browser.is_told(dialog("alert", "x"));
+                    }
+                    _ => {}
+                }
+                false
+            });
+            let error = result.unwrap_err();
+            assert!(error.contains("too much happens"), "{error}");
+            let refused = usize::from(next["event"] == "held");
+            assert_eq!(answers(&chrome).len(), 51 - refused);
+            assert_eq!(decisions(&chrome).len(), refused);
+            assert!(decisions(&chrome).iter().all(|(_, allow)| *allow == false));
+        }
+    }
+
+    #[test]
+    fn many_texts_are_cut_and_an_error_tells_them_too() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let mut client = client(|question| panic!("{question}"));
+        let texts = |n: usize| -> Vec<Value> {
+            let all = (0..n).map(|n| dialog("alert", &format!("{n}")));
+            all.collect()
+        };
+        let page = do_while_all(&mut client, &mut chrome, texts(MOST_SAID + 1)).unwrap();
+        assert_eq!(said(&page).len(), MOST_SAID + 1);
+        assert_eq!(said(&page)[MOST_SAID], "1 more are left out.");
+        let mut events = texts(1);
+        events.push(with(held(SHOP, true), "from", json!(null)));
+        let error = do_while_all(&mut client, &mut chrome, events).unwrap_err();
+        assert!(error.contains("has shown a message"), "{error}");
+    }
+
+    #[test]
+    fn the_time_of_the_user_counts_once() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let time = Duration::from_millis(1500);
+        let mut client = client(|_| {
+            std::thread::sleep(time);
+            true
+        });
+        client.allowed.tabs.insert(chrome.number(7));
+        let target = Target::Number(chrome.number(7));
+        let mut event = Some(popup("https://shop.example/logout"));
+        let started = Instant::now();
+        let both = steps(json!([{"wait_ms": 1}, {"press": "Missing"}]));
+        let result = client.call(&mut chrome, target, both, |browser, command| {
+            if let Some(event) = event.take_if(|_| command["cmd"] == "attach") {
+                browser.is_told(event);
+            }
+            if command["cmd"] == "open" {
+                browser
+                    .tabs
+                    .push((NEW, "about:blank".into(), String::new()));
+                browser.fake.answer(command, json!({"tab": NEW}));
+                return true;
+            }
+            false
+        });
+        assert!(result.is_err());
+        let worked = started.elapsed() - time;
+        assert!(worked < APPEARS + time - ms(300), "{worked:?}");
+    }
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
     }
 }

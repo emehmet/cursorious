@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  alarms, ask, atStart, attached, calls, closePort, eventsSent, happens, hold, leftAtStart, methods, port, sent, settle, start, until,
+  alarms, ask, atStart, attached, calls, closePort, eventsSent, happens, hold, leftAtStart, methods, port, sent, settle, start, tooEarly, until,
 } from './fake.js';
 import { SITE, aim, begin, holdPress } from './page.js';
 
@@ -9,6 +9,7 @@ test('a tab an earlier worker has left attached is let go', () => {
   const mine = atStart.filter(c => c.tab === 77).map(c => c.method);
   assert.ok(mine.includes('Page.stopLoading'));
   assert.equal(mine.at(-1), 'detach');
+  assert.ok(!tooEarly, 'its guards are still on');
   assert.ok(!atStart.some(c => c.tab === 79));
   assert.deepEqual(leftAtStart, []);
 });
@@ -81,7 +82,7 @@ test('a dialog is answered while a press waits', async () => {
   await until('the press', () => methods(7).includes('Input.dispatchMouseEvent'));
   happens(7, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Sure?' });
   const [{ dialog }] = eventsSent('dialog');
-  assert.deepEqual(await ask('dialog', { tab: 7, dialog, accept: true }), { ok: {} });
+  assert.deepEqual(await ask('dialog', { tab: 7, dialog, accept: true }), { ok: { accepted: true } });
   assert.deepEqual(calls.at(-1).params, { accept: true });
   go();
   assert.deepEqual(await press, { ok: { sure: true } });

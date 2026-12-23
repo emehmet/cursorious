@@ -1,5 +1,6 @@
 // The tabs and windows of the user, and the groups for the tabs of agents.
-import { check, send } from './link.js';
+import { EMPTY, check, send } from './link.js';
+import { claim, openerOf } from './opened.js';
 
 /** The active tab of every window. */
 const shown = new Map();
@@ -8,16 +9,9 @@ export const isShown = tab => [...shown.values()].includes(tab);
 /** The window with the focus. None while another application has it. */
 let front = null;
 
-let lastTold = Promise.resolve();
-/** One after the other, as the application goes by the last one. */
 const tellVisible = (window, before, focused) => {
   const tab = shown.get(window);
-  if (tab === undefined) return;
-  lastTold = lastTold.then(async () => {
-    // Measured: `onCreated` does not always name it yet.
-    const opener = (await chrome.tabs.get(tab).catch(() => null))?.openerTabId ?? null;
-    send({ event: 'visible', tab, before, focused, opener });
-  });
+  if (tab !== undefined) send({ event: 'visible', tab, before, focused, opener: openerOf(tab) });
 };
 /** At the beginning, once for every window. */
 export async function tellShown() {
@@ -32,6 +26,18 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   const before = shown.get(windowId) ?? null;
   shown.set(windowId, tabId);
   tellVisible(windowId, before, windowId === front);
+});
+/** How many are being opened here right now. */
+let opening = 0;
+/** One that a page has opened past its guard is closed again, and the user is where they were. */
+chrome.tabs.onCreated.addListener(async tab => {
+  if (opening && [undefined, '', EMPTY].includes(tab.pendingUrl || tab.url)) return;
+  const before = shown.get(tab.windowId);
+  const closed = await claim(tab);
+  if (!closed) return;
+  if (tab.active && before !== undefined && before !== tab.id) await activate(before).catch(() => {});
+  await chrome.tabs.remove(tab.id).catch(() => {});
+  closed();
 });
 chrome.windows.onFocusChanged.addListener(window => {
   const last = front;
@@ -64,7 +70,8 @@ export async function open(name, stop) {
   if (typeof name !== 'string' || !name) throw new Error('The group needs a name.');
   const { id: windowId } = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
   check(stop);
-  const { id: tab } = await chrome.tabs.create({ windowId, url: 'about:blank', active: false });
+  opening++;
+  const { id: tab } = await chrome.tabs.create({ windowId, url: EMPTY, active: false }).finally(() => opening--);
   try {
     check(stop);
     await group(tab, windowId, name);

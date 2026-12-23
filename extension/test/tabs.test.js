@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  USER, answers, ask, attached, calls, closePort, eventsSent, happens, hold, methods, openers, sent, settle, show, start, until,
+  USER, answers, ask, attached, calls, closePort, eventsSent, happens, hold, methods, sent, tabs, settle, show, start, until,
 } from './fake.js';
 import { press } from './page.js';
 
@@ -92,7 +92,7 @@ test('attach after idle only switches on again, in every session', async () => {
     const focus = mine.find(c => c.method === 'Emulation.setFocusEmulationEnabled');
     assert.deepEqual(focus.params, { enabled: true });
     assert.ok(mine.some(c => c.method === 'Fetch.enable'));
-    assert.ok(mine.some(c => c.method === 'Runtime.evaluate' && /until = .*3000/.test(c.params.expression)));
+    assert.ok(mine.some(c => c.method === 'Runtime.evaluate' && /, 3000, 0\)$/.test(c.params.expression)));
   }
 });
 
@@ -176,7 +176,7 @@ test('the guard is off before page loads are let through', async () => {
     const go = hold('Runtime.evaluate');
     const done = ask(end, { tab: 7 });
     await settle();
-    assert.ok(calls.some(c => /until = 0/.test(c.params?.expression)), end);
+    assert.ok(calls.some(c => /, 0, \d+\)$/.test(c.params?.expression)), end);
     assert.equal(count(7, 'Fetch.disable'), 0, end);
     go();
     await done;
@@ -306,7 +306,7 @@ test('a stop right after go lets nothing through', async () => {
 test('the script that switches on never stays behind', async () => {
   const left = () => {
     const scripts = calls.filter(c => c.session === 's' && /AddScript|Script/.test(c.method));
-    const added = scripts.filter(c => c.method.startsWith('Page.add') && /^if .*3000/.test(c.params.source)).length;
+    const added = scripts.filter(c => c.method.startsWith('Page.add') && /, 3000, 0\)$/.test(c.params.source)).length;
     return added - scripts.filter(c => c.method.startsWith('Page.remove')).length;
   };
   for (const method of ['Network.enable', 'Fetch.enable']) {
@@ -383,6 +383,15 @@ test('a page that does not answer is no unsaved text', async () => {
   assert.deepEqual(await ask('go', { tab: 7, url: 'https://b.example/' }), { error: 'The page does not answer.' });
   go();
   assert.equal(count(7, 'Page.navigate'), 0);
+});
+
+test('a page that is only slow is left', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  const go = hold('Runtime.evaluate');
+  setTimeout(go, 800);
+  assert.equal((await ask('go', { tab: 7, url: 'https://b.example/' })).error, undefined);
+  assert.equal(count(7, 'Page.navigate'), 1);
 });
 
 /** A history as Chrome keeps it. The new page is noted only after `go` has ended. */
@@ -544,7 +553,7 @@ test('the number of an earlier dialog does nothing', async () => {
   opens('confirm');
   const [first, second] = eventsSent('dialog');
   assert.notEqual(first.dialog, second.dialog);
-  assert.deepEqual(await ask('dialog', { tab: 7, dialog: first.dialog, accept: true }), { ok: {} });
+  assert.deepEqual(await ask('dialog', { tab: 7, dialog: first.dialog, accept: true }), { ok: { accepted: null } });
   assert.deepEqual(answered(), []);
   await ask('dialog', { tab: 7, dialog: second.dialog, accept: true });
   await ask('dialog', { tab: 7, dialog: second.dialog, accept: true });
@@ -577,22 +586,25 @@ test('undecided requests fail before the end', async () => {
   }
 });
 
-test('when the port closes everything is let go within a second', async () => {
+test('when the port closes what is held fails at once, also while a page is busy', async () => {
   await start();
   await ask('attach', { tab: 7 });
   await ask('attach', { tab: 8 });
   pauses('a');
   await held(1);
   opens('confirm', 8);
-  // Not even a page that does not answer can delay it.
   for (const method of ['Fetch.failRequest', 'Page.handleJavaScriptDialog', 'Runtime.evaluate']) hold(method);
   calls.length = 0;
   const started = Date.now();
   closePort();
-  await until('both tabs are let go', () => attached.size === 0);
-  assert.ok(Date.now() - started < 1000);
+  await until('both have an answer', () => answered().length && methods(8).includes('Page.handleJavaScriptDialog'));
+  assert.ok(Date.now() - started < 100);
   assert.deepEqual(answered(), [false]);
-  assert.ok(methods(7).indexOf('Fetch.failRequest') < methods(7).indexOf('Fetch.disable'));
+  // The guard of a busy page may still be on, and then nobody else would ask.
+  await new Promise(done => setTimeout(done, 1500));
+  assert.equal(count(7, 'Fetch.disable') + count(7, 'detach'), 0);
+  await until('both tabs are let go', () => attached.size === 0);
+  assert.ok(Date.now() - started > 2900 && Date.now() - started < 5000);
 });
 
 test('only the page itself is held', async () => {
@@ -682,7 +694,7 @@ test('a window without an address is told', async () => {
   await press();
   says({ what: 'popup', url: 'about:blank', sized: true });
   assert.deepEqual(eventsSent('popup'), [
-    { event: 'popup', tab: 7, url: 'about:blank', sized: true, post: false, page: 'first' },
+    { event: 'popup', tab: 7, url: 'about:blank', sized: true, post: false, page: 'first', extra: false, late: false },
   ]);
 });
 
@@ -702,22 +714,134 @@ test('go loads nothing when an older page would ask', async () => {
   assert.deepEqual(await ask('go', { tab: 7, url: 'https://b.example/' }), { error: 'net::ERR_ABORTED' });
 });
 
-test('a pop-up counts once and only soon after a press', async t => {
+test('a pop-up counts once and only soon after a press, and the others are only told', async t => {
   await start();
   await ask('attach', { tab: 7 });
   const popup = { what: 'popup', url: 'https://b.example/', sized: false, post: false };
+  const extra = () => eventsSent('popup').map(p => p.extra);
   says(popup);
-  assert.deepEqual(eventsSent('popup'), []);
   await press();
   says(popup);
   says(popup);
   const { what, ...told } = popup;
-  assert.deepEqual(eventsSent('popup'), [{ event: 'popup', tab: 7, ...told, page: 'first' }]);
+  assert.deepEqual(eventsSent('popup')[1], { event: 'popup', tab: 7, ...told, page: 'first', extra: false, late: false });
+  assert.deepEqual(extra(), [true, false, true]);
   await press();
   const now = Date.now();
   t.mock.method(Date, 'now', () => now + 3100);
-  says(popup);
-  assert.equal(eventsSent('popup').length, 1);
+  for (let i = 0; i < 10; i++) says(popup);
+  assert.deepEqual(extra().slice(3), [true, true, true], 'five in all');
+  t.mock.restoreAll();
+  await ask('idle', { tab: 7 });
+  await ask('attach', { tab: 7 });
+  assert.equal(eventsSent('more').reduce((sum, { count }) => sum + count, 0), 7);
+});
+
+test('new tabs are caught until the last input is over', async t => {
+  await start();
+  await ask('attach', { tab: 7 });
+  const popup = url => says({ what: 'popup', url, sized: false, post: false });
+  const lastOff = () => Number(/, 0, (\d+)\)$/.exec(calls.findLast(c => /, 0, \d+\)$/.test(c.params?.expression)).params.expression)[1]);
+  await ask('idle', { tab: 7 });
+  assert.equal(lastOff(), 0, 'without an input');
+  popup('https://b.example/0');
+  await ask('attach', { tab: 7 });
+  await press();
+  await ask('idle', { tab: 7 });
+  assert.ok(lastOff() > 4000 && lastOff() <= 5000, lastOff());
+  popup('https://b.example/1');
+  says({ what: 'pip' });
+  // The page cannot end it for others by saying so.
+  says({ what: 'user' });
+  popup('https://b.example/2');
+  show(7);
+  says({ what: 'user' });
+  assert.equal(lastOff(), 0);
+  popup('https://b.example/3');
+  show(USER);
+  await ask('attach', { tab: 7 });
+  assert.deepEqual(eventsSent('popup').map(p => [p.url.at(-1), p.late, p.extra]), [['1', true, true], ['2', true, true]]);
+  assert.deepEqual(eventsSent('refused'), [{ event: 'refused', tab: 7, what: 'pip', late: true }]);
+  await press();
+  await ask('idle', { tab: 7 });
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 5100);
+  popup('https://b.example/4');
+  t.mock.restoreAll();
+  await ask('attach', { tab: 7 });
+  assert.equal(eventsSent('popup').length, 2);
+});
+
+test('a tab that got past the guard is closed and wanted like any other', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  let id = 200;
+  const url = 'https://b.example/x';
+  const byOpen = { windowFeatures: ['menubar', 'toolbar'] };
+  const comes = async tab => {
+    const now = { id: ++id, windowId: 10, active: true, ...tab };
+    chrome.tabs.onCreated.fire(now);
+    await new Promise(done => setTimeout(done, 40));
+    return calls.splice(0).filter(c => c.method.startsWith('tabs.')).map(c => [c.method, c.tab === now.id ? 'new' : c.tab]);
+  };
+  const closed = [['tabs.update', USER], ['tabs.remove', 'new']];
+  for (const [method, params, tab, told] of [
+    ['Page.windowOpen', byOpen, { pendingUrl: url }, {}],
+    ['Page.windowOpen', { windowFeatures: ['width=300'] }, { url }, { sized: true }],
+    ['Page.frameRequestedNavigation', { disposition: 'newTab', reason: 'anchorClick' }, { pendingUrl: url }, {}],
+    ['Page.frameRequestedNavigation', { disposition: 'newWindow', reason: 'formSubmissionPost' }, { pendingUrl: url }, { post: true }],
+  ]) {
+    await press();
+    calls.length = 0;
+    happens(7, method, { url, ...params });
+    assert.deepEqual(await comes(tab), closed);
+    assert.deepEqual(eventsSent('popup').at(-1), {
+      event: 'popup', tab: 7, url, sized: false, post: false, page: 'first', extra: false, late: false, ...told,
+    });
+  }
+  // One that has no address yet.
+  await press();
+  happens(7, 'Page.windowOpen', { url, ...byOpen });
+  calls.length = 0;
+  tabs[id + 1] = { pendingUrl: url };
+  assert.deepEqual(await comes({}), closed);
+  // Those of the user, and where they look at the page it may have been them.
+  assert.deepEqual(await comes({ pendingUrl: url }), []);
+  happens(7, 'Page.windowOpen', { url, ...byOpen });
+  assert.deepEqual(await comes({ pendingUrl: 'chrome://newtab/' }), []);
+  happens(7, 'Page.frameRequestedNavigation', { url, disposition: 'currentTab', reason: 'anchorClick' });
+  show(7);
+  await comes({ pendingUrl: url });
+  happens(7, 'Page.windowOpen', { url, ...byOpen });
+  assert.deepEqual(await comes({ pendingUrl: url }), []);
+  assert.equal(eventsSent('popup').length, 6);
+  show(USER);
+});
+
+test('an empty tab opened here is not taken for one of the page', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  happens(7, 'Page.windowOpen', { url: '', windowFeatures: [] });
+  const go = hold('tabs.create');
+  const opening = ask('open', { group: 'Another' });
+  await settle();
+  chrome.tabs.onCreated.fire({ id: 300, windowId: 10, active: false, pendingUrl: 'about:blank' });
+  go();
+  assert.ok((await opening).ok);
+  assert.ok(!calls.some(c => c.method === 'tabs.remove'));
+});
+
+test('a page that closes itself or goes back is asked by Chrome', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  happens(7, 'Target.attachedToTarget', { sessionId: 's', targetInfo: { type: 'iframe', targetId: 'f' } });
+  await until('the frame is prepared', () => calls.some(c => c.session === 's' && c.method === 'Target.setAutoAttach'));
+  calls.length = 0;
+  says({ what: 'leaves' });
+  says({ what: 'leaves' });
+  await until('the guards are on again', () => calls.some(c => /, 3000, 0\)$/.test(c.params?.expression)));
+  const said = calls.filter(c => c.method === 'Runtime.evaluate').map(c => [c.session ?? null, /leave\(\)|(?<=, )\d+(?=, \d+\)$)/.exec(c.params.expression)[0]]);
+  assert.deepEqual(said, [[null, '0'], ['s', '0'], [null, 'leave()'], [null, '3000'], ['s', '3000']]);
 });
 
 test('the time of a dialog does not count after a press', async t => {
@@ -730,7 +854,7 @@ test('the time of a dialog does not count after a press', async t => {
   calls.length = 0;
   happens(7, 'Page.javascriptDialogClosed', {});
   // Frames that did not open it have missed their time meanwhile.
-  assert.match(calls[0].params.expression, /until = Date/);
+  assert.match(calls[0].params.expression, /, 3000, 0\)$/);
   says({ what: 'popup', url: 'https://b.example/' });
   assert.equal(eventsSent('popup').length, 1);
 });
@@ -749,7 +873,7 @@ test('what the page says is only data', async () => {
   assert.deepEqual(eventsSent('popup'), []);
   says({ ...popup, sized: 'yes', post: 1, more: 'x' });
   assert.deepEqual(eventsSent('popup'), [
-    { event: 'popup', tab: 7, url: 'https://b.example/', sized: false, post: false, page: 'first' },
+    { event: 'popup', tab: 7, url: 'https://b.example/', sized: false, post: false, page: 'first', extra: false, late: false },
   ]);
 });
 
@@ -764,8 +888,11 @@ test('a tab that is let go by Chrome is told', async () => {
 
 test('which tab is shown is always told', async () => {
   await start();
+  await ask('attach', { tab: 7 });
   sent.length = 0;
-  openers[9] = 7;
+  // Not known for certain, as it has no address yet.
+  happens(7, 'Page.windowOpen', { url: 'https://b.example/', windowFeatures: [] });
+  chrome.tabs.onCreated.fire({ id: 9, windowId: 10, active: true });
   show(9);
   chrome.windows.onFocusChanged.fire(-1);
   chrome.windows.onFocusChanged.fire(10);

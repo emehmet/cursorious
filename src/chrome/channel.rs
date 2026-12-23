@@ -100,6 +100,16 @@ pub enum Event {
         sized: bool,
         post: bool,
         page: Option<String>,
+        /// Not the first one right after a press.
+        extra: bool,
+        /// It has come between two calls.
+        late: bool,
+    },
+    /// What the guard has refused: `pip` or `print`.
+    Refused {
+        tab: i64,
+        what: String,
+        late: bool,
     },
     Download {
         tab: i64,
@@ -129,6 +139,7 @@ impl Event {
             | Event::Closed { tab, .. }
             | Event::Held { tab, .. }
             | Event::Popup { tab, .. }
+            | Event::Refused { tab, .. }
             | Event::Download { tab, .. }
             | Event::Files { tab }
             | Event::More { tab, .. }
@@ -141,6 +152,8 @@ impl Event {
             self,
             Event::Dialog { answered: true, .. }
                 | Event::Download { late: true, .. }
+                | Event::Popup { late: true, .. }
+                | Event::Refused { late: true, .. }
                 | Event::More { .. }
         )
     }
@@ -754,7 +767,7 @@ pub mod tests {
     }
 
     fn popup(tab: i64) -> Value {
-        json!({"event": "popup", "tab": tab, "url": "https://a.example/", "sized": false, "post": false})
+        json!({"event": "popup", "tab": tab, "url": "https://a.example/", "sized": false, "post": false, "extra": false, "late": false})
     }
 
     #[test]
@@ -764,6 +777,32 @@ pub mod tests {
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&place.dir), 0o700);
         assert_eq!(mode(&place.dir.join("chrome.sock")), 0o600);
+    }
+
+    #[test]
+    fn only_the_newest_events_wait() {
+        let place = Place::new();
+        let mut chrome = place.chrome();
+        let channel = chrome.channel.clone();
+        let late = |tab: i64| {
+            let mut event = popup(tab);
+            event["late"] = json!(true);
+            event
+        };
+        for tab in 0..=200 {
+            chrome.send(popup(tab));
+            chrome.send(late(tab));
+        }
+        wait_for("not all have come", || {
+            lock(&channel.state).came == 201 && !channel.take_kept(200).is_empty()
+        });
+        let first = |event: &Event| Some(event.tab());
+        assert_eq!(chrome.waiting_events(), MOST_WAITING);
+        assert_eq!(channel.find(stop::count(), first), Some(1));
+        assert!(channel.take_kept(0).is_empty() && !channel.take_kept(1).is_empty());
+        // What came before a stop is over.
+        stop::stop();
+        assert_eq!(channel.find(stop::count(), first), None);
     }
 
     #[test]

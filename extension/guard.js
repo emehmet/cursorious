@@ -2,25 +2,40 @@
 // and uses nothing from outside. It catches what would bring Chrome to the
 // front: new tabs and windows, and the question before unsaved text is lost.
 //
-// The page can see and change `__cursorious`. It gets nothing there it does not
-// have already, and what comes out of here is only data for the extension.
+// The page can see `__cursorious`, but only the extension can switch it. The page gets
+// nothing there it does not have already, and what comes out of here is only data for
+// the extension.
 export const BINDING = 'cursoriousAsk';
 
-function guard() {
+function guard(secret) {
   // Added again with every attachment. The first one still works, by its name.
   const ask = window.cursoriousAsk;
   delete window.cursoriousAsk;
-  if (window.__cursorious) return;
+  if (window.__cursorious) return void window.__cursorious.renew?.(secret);
 
+  // A page can put its own in the place of these later. An older one may have an
+  // `EventTarget` of its own already.
+  const { apply } = Reflect;
+  const { now } = Date;
   /**
    * Works only until this time. After Cancel in Chrome's bar nobody can switch
    * it off any more, so the extension keeps moving it ahead instead.
    */
-  const state = { until: 0 };
-  const isOn = () => Date.now() < state.until;
-  // A page can put its own in the place of these later. An older one may have an
-  // `EventTarget` of its own already.
-  const { apply } = Reflect;
+  let until = 0;
+  const isOn = () => now() < until;
+  /** New tabs and windows are caught longer, as Chrome lets them come for a while after an input. */
+  let opensUntil = 0;
+  const catchesTabs = () => isOn() || now() < opensUntil;
+  let key = secret;
+  const state = {
+    set: (mine, ahead, opens) => {
+      if (mine === key) [until, opensUntil] = [now() + ahead, now() + opens];
+    },
+    /** For another service worker. */
+    renew: next => {
+      if (!isOn()) key = next;
+    },
+  };
   const { Event, addEventListener, dispatchEvent } = window;
   const getter = (type, key) => {
     const { get } = Object.getOwnPropertyDescriptor(type, key);
@@ -32,11 +47,11 @@ function guard() {
   for (const name of ['alert', 'confirm', 'prompt']) {
     const real = window[name];
     window[name] = function () {
-      const started = Date.now();
+      const started = now();
       try {
         return real.apply(this, arguments);
       } finally {
-        state.until += Date.now() - started;
+        until += now() - started;
       }
     };
   }
@@ -64,8 +79,13 @@ function guard() {
   // stays. Measured: this comes before `beforeunload` and names the address.
   window.navigation?.addEventListener('navigate', event => {
     if (!isOn() || event.destination.sameDocument || event.downloadRequest != null) return;
-    if (!/^(about|blob|data):/.test(event.destination.url)) return;
-    if (wouldAsk()) event.preventDefault();
+    const { url } = event.destination;
+    if (/^https?:/.test(url)) return;
+    const isPage = /^(about|blob|data):/.test(url);
+    if (isPage && !wouldAsk()) return;
+    event.preventDefault();
+    // Another application would come up, and Chrome would let go of the tab.
+    if (!isPage) tell({ what: 'app', url });
   });
   /** Whether Chrome itself would ask, as the page is older than the guard. */
   state.wouldAsk = () => {
@@ -73,6 +93,40 @@ function guard() {
     if (!isFirst) wouldAsk();
     return olderAsks;
   };
+  // Closing and going back may send no request that could be held. So Chrome asks
+  // itself: the extension switches off all guards first and then calls `leave`.
+  let pending = null;
+  const lateOn = (object, name) => {
+    const real = object[name];
+    object[name] = function () {
+      if (!isOn()) return apply(real, this, arguments);
+      pending = () => apply(real, this, arguments);
+      tell({ what: 'leaves' });
+    };
+  };
+  lateOn(window, 'close');
+  for (const name of ['back', 'forward', 'go']) lateOn(History.prototype, name);
+  state.leave = () => {
+    const leave = pending;
+    pending = null;
+    leave?.();
+  };
+
+  // What only the user can do.
+  const { print } = window;
+  window.print = function () {
+    if (isOn()) tell({ what: 'print' });
+    else apply(print, this, arguments);
+  };
+  for (const [type, name] of [['DocumentPictureInPicture', 'requestWindow'], ['HTMLVideoElement', 'requestPictureInPicture']]) {
+    const real = window[type]?.prototype[name];
+    if (!real) continue;
+    window[type].prototype[name] = async function () {
+      if (!catchesTabs()) return apply(real, this, arguments);
+      tell({ what: 'pip' });
+      throw new DOMException('Picture-in-picture is not allowed now.', 'NotAllowedError');
+    };
+  }
 
   // New tabs and windows.
   const isFrame = (frame, name) => {
@@ -96,7 +150,7 @@ function guard() {
   const baseTarget = () => document.querySelector('base[target]')?.getAttribute('target');
 
   const guarded = open => function (address, target, features) {
-    if (!isOn() || !opensTab(String(target ?? ''))) return apply(open, this, arguments);
+    if (!catchesTabs() || !opensTab(String(target ?? ''))) return apply(open, this, arguments);
     const isSized = /(^|[\s,])(popup(?!\s*=\s*(0|no|false))|(inner)?(width|height)|left|top|screen[xy])\b/i;
     const url = address ? full(address)?.href : 'about:blank';
     tell({ what: 'popup', url, sized: isSized.test(features ?? ''), post: false });
@@ -104,9 +158,9 @@ function guard() {
   };
   window.open = guarded(window.open);
 
-  /** What a link or a form would open in a new tab, if it does. */
-  const ofLink = link => {
-    const target = link.getAttribute('target') || baseTarget();
+  /** What a link or a form would open in a new tab, if it does. A click can demand one. */
+  const ofLink = (link, isForced) => {
+    const target = isForced ? '_blank' : link.getAttribute('target') || baseTarget();
     const address = link.getAttribute('href') ?? link.getAttribute('xlink:href');
     if (address === null || !target || !opensTab(target)) return null;
     const url = full(address);
@@ -114,11 +168,11 @@ function guard() {
     return { url: url?.href, post: false };
   };
   // A form gives its fields in place of its own properties.
-  const { getAttribute, querySelectorAll } = Element.prototype;
+  const { getAttribute, querySelectorAll, getRootNode } = Element.prototype;
   const [parentOf, isIn, typeOf] = ['parentNode', 'isConnected', 'nodeType'].map(key => getter(Node.prototype, key));
-  const ofForm = (form, button) => {
+  const ofForm = (form, button, isForced) => {
     const get = name => button?.getAttribute(`form${name}`) ?? getAttribute.call(form, name);
-    const target = get('target') || baseTarget();
+    const target = isForced ? '_blank' : get('target') || baseTarget();
     const method = (get('method') ?? '').toLowerCase();
     if (!target || method === 'dialog' || !opensTab(target)) return null;
     const url = full(get('action') || document.URL);
@@ -157,31 +211,68 @@ function guard() {
       };
     }
   };
+  const hearIn = (root, type, f) => apply(addEventListener, root, [type, f, true]);
+  /** A click in a closed shadow root is heard there and in the window. */
+  const found = new WeakSet();
   const onClick = event => {
-    if (!isOn() || event.button || event.metaKey || event.ctrlKey || event.shiftKey) return;
-    const link = event.composedPath().find(e => e instanceof Element && /^(a|area)$/i.test(e.localName));
-    if (link) afterPage(event, () => ofLink(link));
+    const { isTrusted, button, metaKey, ctrlKey, shiftKey } = event;
+    // The user may want a tab of their own. A script gets one in the same way.
+    if (!catchesTabs() || found.has(event) || (isTrusted && (button || metaKey || ctrlKey || shiftKey))) return;
+    const isForced = button === 1 || metaKey || shiftKey;
+    const path = event.composedPath();
+    const find = (names, isIt) => path.find(e => e instanceof Element && names.test(e.localName) && isIt(e));
+    const link = find(/^(a|area)$/i, () => true);
+    const sender = link ? null : find(/^(button|input)$/i, e => /^(submit|image)$/.test(e.type) && e.form);
+    if (!link && !sender) return;
+    found.add(event);
+    if (link) return afterPage(event, () => ofLink(link, isForced));
+    const root = apply(getRootNode, sender.form, []);
+    if (root !== document) hearIn(root, 'submit', onSubmit);
+    if (isForced) afterPage(event, () => ofForm(sender.form, sender, true));
   };
   const onSubmit = event => {
-    if (isOn()) afterPage(event, () => ofForm(event.target, event.submitter));
+    if (catchesTabs()) afterPage(event, () => ofForm(event.target, event.submitter));
+  };
+  // What happens in here does not all reach the window.
+  const { attachShadow } = Element.prototype;
+  Element.prototype.attachShadow = function () {
+    const root = apply(attachShadow, this, arguments);
+    hearIn(root, 'submit', onSubmit);
+    if (root.mode === 'closed') hearIn(root, 'click', onClick);
+    return root;
   };
 
-  // These two send the window no event.
-  const click = HTMLElement.prototype.click;
-  HTMLElement.prototype.click = function () {
-    const root = isOn() && !this.isConnected && this.getRootNode();
-    if (root) root.addEventListener('click', onClick, true);
+  /** Nor does what is not in the document. */
+  const outside = (element, act) => {
+    const root = catchesTabs() && !isIn(element) && apply(getRootNode, element, []);
+    if (root) hearIn(root, 'click', onClick);
     try {
-      click.call(this);
+      return act();
     } finally {
       if (root) root.removeEventListener('click', onClick, true);
     }
   };
-  const submit = HTMLFormElement.prototype.submit;
+  const { click } = HTMLElement.prototype;
+  HTMLElement.prototype.click = function () {
+    outside(this, () => apply(click, this, []));
+  };
+  let events = Node.prototype;
+  while (!Object.hasOwn(events, 'dispatchEvent')) events = Object.getPrototypeOf(events);
+  events.dispatchEvent = function (event) {
+    const act = () => apply(dispatchEvent, this, arguments);
+    return event?.type === 'click' && this instanceof Element ? outside(this, act) : act();
+  };
+  const { submit } = HTMLFormElement.prototype;
   HTMLFormElement.prototype.submit = function () {
-    const popup = isOn() && isIn(this) && ofForm(this);
+    const popup = catchesTabs() && isIn(this) && ofForm(this);
     if (popup) tell({ what: 'popup', sized: false, ...popup });
     else submit.call(this);
+  };
+  /** Between two calls every input is of the user, and so is what comes of it. */
+  const onUser = event => {
+    if (!event.isTrusted || isOn() || !catchesTabs()) return;
+    opensUntil = 0;
+    tell({ what: 'user' });
   };
 
   // A field that was secret once stays so, also after "show" has made it plain.
@@ -259,9 +350,7 @@ function guard() {
       one.isConnected && formOf(one) === form && (!!form || one.checkVisibility({ visibilityProperty: true }));
     return [isMarked(field), all.some(isBeside)];
   };
-  Object.defineProperties(state, {
-    isSecret: { value: isMarked }, secrets: { value: marked }, aimed: { value: aimed },
-  });
+  Object.assign(state, { isSecret: isMarked, secrets: marked, aimed });
 
   /** Again whenever the page may have opened its document anew, as that takes all of these away. */
   const listen = () => {
@@ -269,6 +358,8 @@ function guard() {
     hear('beforeunload', onLeave);
     hear('click', onClick, true);
     hear('submit', onSubmit, true);
+    hear('pointerdown', onUser, true);
+    hear('keydown', onUser, true);
     // The first document of a frame hands its window on to the next.
     hear('DOMContentLoaded', look, true);
     // The observer does not see into shadow roots, but whoever types goes there.
@@ -302,14 +393,20 @@ function guard() {
     };
   }
 
-  Object.defineProperty(window, '__cursorious', { value: state });
+  Object.defineProperty(window, '__cursorious', { value: Object.freeze(state) });
 }
 
-export const GUARD = `(${guard})()`;
+/** New with every service worker, and no page gets to see it. */
+const KEY = JSON.stringify(crypto.randomUUID());
+export const GUARD = `(${guard})(${KEY})`;
 /** Has to be sent again before this time is over. */
 export const AHEAD = 3000;
-export const ON = `if (window.__cursorious) __cursorious.until = Date.now() + ${AHEAD}`;
-export const OFF = 'if (window.__cursorious) __cursorious.until = 0';
+/** New tabs and windows are still caught for `opens` milliseconds. */
+const set = (ahead, opens) => `window.__cursorious?.set?.(${KEY}, ${ahead}, ${opens})`;
+export const ON = set(AHEAD, 0);
+export const off = opens => set(0, opens);
+/** What the page has called to leave, once the guards are off. */
+export const LEAVE = 'window.__cursorious?.leave()';
 /** Null also where no guard runs or one from before an update of the extension. */
 export const SECRETS = 'window.__cursorious?.secrets?.() ?? null';
 export const WOULD_ASK = '!!window.__cursorious?.wouldAsk()';

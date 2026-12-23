@@ -15,8 +15,6 @@ export const calls = [];
 /** Answers in place of `{}`, by method. */
 export const answers = {};
 export const alarms = [];
-/** Which tab has opened a tab. */
-export const openers = {};
 /** What Chrome knows of a tab besides its id. */
 export const tabs = {};
 /** Tabs the debugger is attached to. */
@@ -85,12 +83,12 @@ globalThis.chrome = {
     },
   },
   tabs: {
-    ...events(['onActivated']),
+    ...events(['onActivated', 'onCreated']),
     query: async () => [
       { id: USER, windowId: WINDOW, url: 'https://user.example/', title: 'User', active: true, index: 0 },
     ],
     create: async params => (await note('tabs.create', params), { id: 100 + ++ids }),
-    get: async id => ({ id, openerTabId: openers[id], ...tabs[id] }),
+    get: async id => ({ id, ...tabs[id] }),
     group: async params => (await note('tabs.group', params), params.groupId ?? 500 + ++ids),
     update: (tab, params) => note('tabs.update', params, tab),
     remove: tab => note('tabs.remove', undefined, tab),
@@ -108,8 +106,10 @@ globalThis.chrome = {
 };
 
 await import('../background.js');
-/** What the start of the service worker has done. */
-await new Promise(done => setTimeout(done, 50));
+/** What the start of the service worker has done. It waits until old guards are off. */
+await new Promise(done => setTimeout(done, 2500));
+export const tooEarly = calls.some(c => c.method === 'detach');
+await new Promise(done => setTimeout(done, 800));
 export const atStart = calls.splice(0);
 export const leftAtStart = [...attached];
 // Only its own test is about that.

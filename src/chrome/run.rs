@@ -459,17 +459,15 @@ fn work(
     let _guard = keep_user(tab.channel.pid());
     let _working = tab.channel.work(tab.chrome_tab);
     let mut run = Run::new(tab, questions, client, args.steps.is_some(), args.positions);
-    run.attach()?;
-    if let Some(url) = url {
-        run.go(url)?;
-        if args.steps.as_ref().is_some_and(|steps| !steps.is_empty()) {
-            run.settled()?;
+    run.all(url, args.steps.as_deref()).map_err(|mut e| {
+        // With the page it has been told already.
+        if run.sure().is_ok() && !e.contains("\nThe page now: ") {
+            for said in run.page_said() {
+                e.push_str(&format!("\n{said}"));
+            }
         }
-    }
-    match &args.steps {
-        Some(steps) => run.steps(steps),
-        None => run.read().map(|page| run.report(&page)),
-    }
+        e
+    })
 }
 
 /// What the user has to know of an address before it is opened.
@@ -660,6 +658,10 @@ pub struct Run<'a> {
     /// Questions one yes is enough for.
     agreed: HashSet<String>,
     is_attached: bool,
+    /// The page is left to itself again.
+    is_over: bool,
+    /// The agent goes to a page, so what is loaded is not wanted by the one before.
+    is_going: bool,
     /// Something was sent to the page that can change it.
     has_acted: bool,
     /// An event could not be allowed, and that has ended the running request after
@@ -670,14 +672,7 @@ pub struct Run<'a> {
 }
 impl Drop for Run<'_> {
     fn drop(&mut self) {
-        // What it still wanted is over, and the extension refuses what is held.
-        let _ = self.tab.channel.request(
-            self.ticket,
-            "idle",
-            json!({"tab": self.tab.chrome_tab}),
-            QUICK,
-            &mut |_| Ok(()),
-        );
+        self.rest();
     }
 }
 impl<'a> Run<'a> {
@@ -701,6 +696,8 @@ impl<'a> Run<'a> {
             page: None,
             agreed: HashSet::new(),
             is_attached: false,
+            is_over: false,
+            is_going: false,
             has_acted: false,
             is_refused: false,
             refused: HashSet::new(),
@@ -709,11 +706,36 @@ impl<'a> Run<'a> {
         run
     }
 
+    /// What the page still wanted is over, and the extension refuses what is held.
+    /// The page that has opened this one goes on meanwhile.
+    fn rest(&mut self) {
+        if std::mem::replace(&mut self.is_over, true) {
+            return;
+        }
+        let Wants {
+            opener,
+            later,
+            of_opener,
+            ..
+        } = &mut self.wants;
+        let mut keep = |event: Event| {
+            if Some(event.tab()) == *opener {
+                of_opener.push(event);
+            }
+            Ok(())
+        };
+        for event in later.drain(..) {
+            let _ = keep(event);
+        }
+        let args = json!({"tab": self.tab.chrome_tab});
+        let channel = &self.tab.channel;
+        let _ = channel.request(self.ticket, "idle", args, QUICK, &mut keep);
+    }
+
     /// A command for this tab. Events are handled while it waits.
     fn request(&mut self, cmd: &str, mut args: Value, limit: Duration) -> Result<Value, String> {
         stop::keep_awake_unless_stopped(self.ticket);
         args["tab"] = json!(self.tab.chrome_tab);
-        self.wants.events = 0;
         // Left behind by an event that has ended the last one.
         self.handle_all()?;
         let (channel, ticket) = (self.tab.channel.clone(), self.ticket);
@@ -740,7 +762,9 @@ impl<'a> Run<'a> {
     /// The site of the address has to be allowed. Every redirect comes as an event.
     fn go(&mut self, url: &Url) -> Result<(), String> {
         self.has_acted = true;
+        self.is_going = true;
         let answer = self.request("go", json!({"url": url.as_str()}), GO);
+        self.is_going = false;
         answer.map_err(|e| match e == "unsaved" {
             true => UNSAVED.into(),
             false => e,
@@ -800,6 +824,20 @@ impl<'a> Run<'a> {
         self.settled().map(|_| ())
     }
 
+    fn all(&mut self, url: Option<&Url>, steps: Option<&[Step]>) -> Result<Value, String> {
+        self.attach()?;
+        if let Some(url) = url {
+            self.go(url)?;
+            if steps.is_some_and(|steps| !steps.is_empty()) {
+                self.settled()?;
+            }
+        }
+        match steps {
+            Some(steps) => self.steps(steps),
+            None => self.read().map(|page| self.report(&page)),
+        }
+    }
+
     /// Runs them in order and stops at the first that fails. Then the page is told
     /// as it is once it has come to rest.
     pub fn steps(&mut self, steps: &[Step]) -> Result<Value, String> {
@@ -848,12 +886,6 @@ impl<'a> Run<'a> {
                 e.push_str(&format!(" Meanwhile: {more}"))
             }
             Err(_) => {}
-        }
-        // Otherwise it is told with the page.
-        if !e.contains("\nThe page now: ") {
-            for said in self.page_said() {
-                e.push_str(&format!("\n{said}"));
-            }
         }
         self.sure()?;
         Err(e)
@@ -931,7 +963,6 @@ impl<'a> Run<'a> {
     /// Lets time pass, but not for what happens in the page.
     fn listen(&mut self, time: Duration) -> Result<(), String> {
         stop::keep_awake_unless_stopped(self.ticket);
-        self.wants.events = 0;
         self.handle_all()?;
         let (channel, ticket) = (self.tab.channel.clone(), self.ticket);
         let mut on_event = |event| self.on_event(event);
@@ -980,6 +1011,7 @@ impl<'a> Run<'a> {
     }
 
     fn ask_risky(&mut self, what: &str) -> Result<(), String> {
+        self.is_there()?;
         let started = Instant::now();
         let result = allow_risky(self.tab.allowed, self.questions, what);
         self.away += started.elapsed();
@@ -1256,6 +1288,7 @@ impl<'a> Run<'a> {
         self.ask_site(&Site::from(&url), Some(url.as_str()))
     }
     fn ask_site(&mut self, site: &Site, address: Option<&str>) -> Result<(), String> {
+        self.is_there()?;
         let (questions, refused) = (&mut self.questions, &self.refused);
         let ask = || !refused.contains(site) && questions.site(site, address);
         let result = self.tab.allowed.site(site, ask);
@@ -2245,6 +2278,27 @@ pub mod tests {
         let mut chrome = Browser::new(&place, &[]);
         open_in(&mut [&mut chrome]).unwrap();
         assert_eq!(chrome.commands()[0], "open");
+    }
+
+    #[test]
+    fn a_question_of_a_page_shows_how_much_is_left_out() {
+        let site = Site::of(SHOP).unwrap();
+        let text = "a".repeat(400) + "THE END";
+        for (turkish, more) in [
+            (true, "(ve 7 karakter daha)"),
+            (false, "(and 7 more characters)"),
+        ] {
+            let (_, message) = page_question(&site, &text, turkish);
+            assert!(
+                message.contains(more) && !message.contains("THE"),
+                "{message}"
+            );
+            let (_, message) = page_question(&site, &text[..400], turkish);
+            assert!(
+                message.contains(&text[..400]) && !message.contains('('),
+                "{message}"
+            );
+        }
     }
 
     #[test]

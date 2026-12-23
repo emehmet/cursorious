@@ -27,6 +27,9 @@ export class Told extends Error {}
  */
 export const cut = (text, longest) => text.slice(0, longest).toWellFormed();
 
+/** The page a new tab begins with. */
+export const EMPTY = 'about:blank';
+
 /** An event for the application. Without a port nobody wants to know. */
 export const send = message => post(port, message);
 function post(to, message) {

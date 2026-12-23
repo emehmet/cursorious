@@ -1,15 +1,18 @@
 // What a page wants meanwhile: dialogs, new tabs, downloads and files. The
 // application is told and decides. What comes between two calls is kept for the
 // next one. `page` is the document it was said in, see `hide` in read.js.
-import { cut, send } from './link.js';
+import { EMPTY, cut, send } from './link.js';
 import { tell, web } from './talk.js';
 import { isShown } from './windows.js';
 
-export const EMPTY = 'about:blank';
 /** This long after a press a new tab counts as its result. */
 export const SOON = 3000;
 const LONGEST_TEXT = 10_000;
 const LONGEST_NAME = 300;
+/** Measured: for about this long after an input Chrome lets a page open a tab in front. */
+export const ACTIVE = 5000;
+/** Of new tabs and the like that are only told. The application ends a call with too many events. */
+const MOST_REFUSED = 5;
 /** Of what has come between two calls. The application takes no more than 50 events at once. */
 const MOST_KEPT = 20;
 
@@ -37,9 +40,10 @@ export function tellKept(state) {
 
 // --- Dialogs
 
+/** Says whether it was still open. */
 export const answerDialog = (state, dialog, accept) => {
   if (state.dialog === dialog) state.dialog = null;
-  return tell(state, dialog.session, 'Page.handleJavaScriptDialog', { accept }).catch(() => {});
+  return tell(state, dialog.session, 'Page.handleJavaScriptDialog', { accept }).then(() => true, () => false);
 };
 /**
  * One nobody has been asked about, or no longer. Chrome treats hidden tabs the
@@ -67,29 +71,44 @@ export function dialogOpens(state, session, { type, message, url }) {
       site: originOf(url) ?? originOf(state.url), page: state.loader,
     },
   };
-  Object.assign(state, { dialog, dialogAt: Date.now() });
+  Object.assign(state, { dialog, dialogAt: Date.now(), last: number, accepted: null });
   if (state.isOn) tellOpen(state);
   else if (settleAlone(state, dialog)) keep(state, { ...dialog.message, answered: true });
 }
 export function dialogCloses(state, { result }) {
   const { dialog } = state;
+  state.accepted = result === true;
   if (!dialog) return;
   state.dialog = null;
   // Not by us, so the user has answered it in the tab.
-  if (state.isOn) send({ event: 'closed', tab: state.tab, dialog: dialog.number, accepted: result === true });
+  if (state.isOn) send({ event: 'closed', tab: state.tab, dialog: dialog.number, accepted: state.accepted });
 }
 
 // --- New tabs
 
-/** The page can say this too, so it is checked like any other input. */
-export function wantsTab(state, { url, sized, post }) {
-  if (typeof url !== 'string' || !state.isOn || Date.now() - state.pressedAt > SOON) return;
+/** Whether something can still come of the last input of the agent. */
+export const isMoving = state => Date.now() - state.inputAt < ACTIVE;
+
+/** The page can say all of this too, so it is checked like any other input. */
+export function wantsTab(state, { what, url, sized, post }) {
+  if (typeof url !== 'string') return;
   // An empty one is often a window for signing in that gets its address later. Of
   // what is not of the web only the kind is told, as the rest may be all of a file.
   const told = url === EMPTY ? EMPTY : web(url) ?? (URL.canParse(url) && new URL(url).protocol);
   if (!told) return;
+  const message = { event: 'popup', tab: state.tab, url: told, sized: sized === true, post: post === true, page: state.loader };
+  if (what !== 'popup' || !state.isOn || Date.now() - state.pressedAt > SOON) return refuse(state, { ...message, extra: true });
   state.pressedAt = 0;
-  send({ event: 'popup', tab: state.tab, url: told, sized: sized === true, post: post === true, page: state.loader });
+  send({ ...message, extra: false, late: false });
+}
+/** A window over all others, or printing. */
+export const wantsMore = (state, { what }) => refuse(state, { event: 'refused', tab: state.tab, what });
+/** It was not let through, and nobody is asked. */
+function refuse(state, message) {
+  if (!state.isOn && !isMoving(state)) return;
+  if (++state.refused > MOST_REFUSED) state.leftOut++;
+  else if (state.isOn) send({ ...message, late: false });
+  else keep(state, { ...message, late: true });
 }
 
 // --- Downloads and files
