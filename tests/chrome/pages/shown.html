@@ -83,6 +83,8 @@
     'Remove all': '<div class="card hand"><span>Remove</span> <span data-at>all</span></div>',
     'sends a form#shadow': '<form method="post"><input aria-label="Mail"><ui-send data-at>Go on</ui-send></form>',
     'password, code or card': '<form action="/find" method="post"><ui-field></ui-field><button type="button" data-at>Show</button></form>',
+    'logout#search': '<form action="/logout"><input type="search" aria-label="Search"><button data-at>Find</button></form>',
+    'logout#button': '<form action="/find"><input type="search" aria-label="Search"><button formaction="/logout" data-at>Find</button></form>',
   };
   const add = all => Object.entries(all).forEach(([name, html]) => {
     const e = document.createElement('div');
@@ -95,6 +97,7 @@
   add({
     'cannot be read': '<button class="odd" aria-label="Go on"></button>',
     list: '<select aria-label="Plan"><option value="">Free</option><option value="keep">Delete account</option></select>',
+    signsOut: '<form action="/logout"><input type="search" aria-label="Words for logout"></form>',
   });
   const placeOf = name => {
     const e = document.querySelector(`[data-is="${name}"]`);

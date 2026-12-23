@@ -220,6 +220,8 @@ pub struct Element {
     /// The whole address, as Chrome would open it.
     pub href: Option<String>,
     pub download: bool,
+    /// Where a press or Return sends the form, if that is another address.
+    pub action: Option<String>,
     /// Leaving this page would bring Chrome's own question to the front.
     pub would_ask: bool,
 }
@@ -244,6 +246,7 @@ impl Default for Element {
             canvas: true,
             href: Some(String::new()),
             download: true,
+            action: Some(String::new()),
             would_ask: true,
         }
     }
@@ -252,6 +255,7 @@ impl Default for Element {
 #[derive(Clone, Copy, Debug)]
 pub enum Act<'a> {
     Press,
+    PressTwice,
     Key(&'a str),
     Type(&'a str),
     /// An option of a list.
@@ -309,9 +313,12 @@ fn weigh(element: Option<&Element>, act: &Act) -> Result<Verdict, String> {
             return Err(CONTROL.into());
         }
         // Return is typed for a line break.
-        Act::Type(text) if text.contains(is_break) => Stroke::Return { alone: false },
+        Act::Type(text) if text.contains(is_break) => Stroke::Return {
+            alone: false,
+            typed: text.chars().filter(|&c| is_break(c)).count(),
+        },
         Act::Type(_) => Stroke::Edit,
-        Act::Press | Act::Choose(_) => Stroke::None,
+        Act::Press | Act::PressTwice | Act::Choose(_) => Stroke::None,
     };
     if stroke == Stroke::Pass {
         return Ok(Verdict::Go);
@@ -333,13 +340,14 @@ fn weigh(element: Option<&Element>, act: &Act) -> Result<Verdict, String> {
         Stroke::Edit if element.canvas => Ok(drawing(&site)),
         Stroke::Pass | Stroke::Edit => Ok(Verdict::Go),
         Stroke::Return { .. } if matches!(act, Act::Type(_)) && !is_open => Err(NO_FIELD.into()),
-        Stroke::Return { alone } if is_focused => element.takes_return(alone, &site),
-        Stroke::Return { alone: false } => Err(RETURN_ALONE.into()),
-        Stroke::Return { alone: true } => element.reached(By::Return, &site),
+        Stroke::Return { alone, typed } if is_focused => element.takes_return(alone, typed, &site),
+        Stroke::Return { alone: false, .. } => Err(RETURN_ALONE.into()),
+        Stroke::Return { typed, .. } => element.reached(By::Return { typed }, &site),
         Stroke::Space if element.is_plain_field() => Ok(Verdict::Go),
         Stroke::Space => element.reached(By::Space, &site),
         Stroke::None => match act {
             Act::Choose(option) => element.chosen(option, &site),
+            Act::PressTwice => element.reached(By::Twice, &site),
             _ => element.reached(By::Press, &site),
         },
     }
@@ -360,8 +368,10 @@ enum Stroke {
     None,
     /// Does nothing by itself, wherever the keyboard is.
     Pass,
+    /// `typed`: how often it stands in a text, or 0 for the key alone.
     Return {
         alone: bool,
+        typed: usize,
     },
     Space,
     /// Changes a text or what is selected in it.
@@ -384,6 +394,7 @@ fn stroke(combo: &str) -> Result<Stroke, String> {
     match last {
         Return => Ok(Stroke::Return {
             alone: held.is_empty(),
+            typed: 0,
         }),
         Tab if !has(Option) => Ok(Stroke::Pass),
         Escape if held.is_empty() => Ok(Stroke::Pass),
@@ -402,8 +413,27 @@ fn stroke(combo: &str) -> Result<Stroke, String> {
 #[derive(Clone, Copy, PartialEq)]
 enum By {
     Press,
-    Return,
+    Twice,
+    Return { typed: usize },
     Space,
+}
+impl By {
+    fn is_press(self) -> bool {
+        matches!(self, By::Press | By::Twice)
+    }
+    fn is_return(self) -> bool {
+        matches!(self, By::Return { .. })
+    }
+    /// What the user is asked, before and after what it is done to.
+    fn words(self, is_field: bool) -> (&'static str, String) {
+        match self {
+            By::Return { typed: 0 } if is_field => ("press return in", String::new()),
+            By::Return { typed: 0 } | By::Press | By::Space => ("press", String::new()),
+            By::Twice => ("press", " twice".into()),
+            By::Return { typed: 1 } => ("type into", " and press return".into()),
+            By::Return { typed } => ("type into", format!(" and press return {typed} times")),
+        }
+    }
 }
 
 impl Element {
@@ -454,19 +484,23 @@ impl Element {
         if let Some(href) = &self.href {
             notes.extend(leads(href, self.download)?);
         }
+        let sends = self.submits || (by.is_return() && self.editable);
+        if let (Some(action), true) = (&self.action, sends) {
+            notes.extend(leads(action, false)?);
+        }
         let is_link = |role: &str| role.eq_ignore_ascii_case("link");
         let leaves = self.href.is_some()
             || self.submits
             || is_link(&self.role)
             || self.around.iter().any(|(role, _)| is_link(role))
             // Return in a line of its own sends the form around it.
-            || (by == By::Return && self.editable && self.role != "TextArea");
+            || (by.is_return() && self.editable && self.role != "TextArea");
         if self.would_ask && leaves {
             return Err(UNSAVED.into());
         }
 
         // A press there only moves the keyboard, so what it is for does not matter.
-        let only_focus = by == By::Press
+        let only_focus = by.is_press()
             && self.is_plain_field()
             && self.href.is_none()
             && !(self.submits || self.download);
@@ -481,17 +515,16 @@ impl Element {
                 .chain(self.names())
                 .collect(),
         };
-        let returns = by == By::Return && self.is_field();
-        let verb = match returns {
-            true => "press return in",
-            false => "press",
-        };
+        let returns = by.is_return() && self.is_field();
+        let (verb, tail) = by.words(returns);
         let ask = |what: &str, notes: &[String]| {
             let notes = match notes.is_empty() {
                 true => String::new(),
                 false => format!(" ({})", notes.join(", ")),
             };
-            Ok(Verdict::Ask(format!("{verb} {what} on {site}{notes}")))
+            Ok(Verdict::Ask(format!(
+                "{verb} {what} on {site}{tail}{notes}"
+            )))
         };
         if let Some((part, note)) = risky_part(&parts) {
             notes.splice(..0, note.into_iter().chain(self.also(&part)));
@@ -511,7 +544,7 @@ impl Element {
             notes.push("downloads a file".into());
         }
         let sends = ["CheckBox", "RadioButton", "PopUpButton", "Slider"];
-        if by == By::Return
+        if by.is_return()
             && !self.editable
             && (self.is_field() || sends.contains(&self.role.as_str()))
         {
@@ -540,15 +573,17 @@ impl Element {
     }
 
     /// `alone`: nothing is held with it, and nothing is typed before it.
-    fn takes_return(&self, alone: bool, site: &str) -> Result<Verdict, String> {
-        match self.reached(By::Return, site)? {
+    fn takes_return(&self, alone: bool, typed: usize, site: &str) -> Result<Verdict, String> {
+        let by = By::Return { typed };
+        match self.reached(by, site)? {
             Verdict::Go if !(alone && self.search && !self.secret) => {
                 let what = shown(&self.name);
                 let what = match what.is_empty() {
                     true => "a text field".into(),
                     false => format!("“{what}”"),
                 };
-                Ok(Verdict::Ask(format!("press return in {what} on {site}")))
+                let (verb, tail) = by.words(true);
+                Ok(Verdict::Ask(format!("{verb} {what} on {site}{tail}")))
             }
             verdict => Ok(verdict),
         }
@@ -1207,7 +1242,7 @@ mod tests {
             "role": "Button", "name": "", "text": "", "around": [], "site": SITE,
             "submits": false, "search": false, "secret": false, "secret_form": false,
             "editable": false, "canvas": false, "href": null, "download": false,
-            "would_ask": false,
+            "action": null, "would_ask": false,
         });
         for (key, value) in given.as_object().unwrap() {
             assert!(whole.get(key).is_some(), "{key}");
@@ -1238,7 +1273,7 @@ mod tests {
         Once,
         Refuse,
     }
-    use Act::{Choose, Key, Press, Type};
+    use Act::{Choose, Key, Press, PressTwice, Type};
     use Kind::*;
     fn kind(verdict: &Verdict) -> Kind {
         match verdict {
@@ -1279,6 +1314,38 @@ mod tests {
                 Press,
                 Go,
             ),
+            // A search that goes to an address with another purpose.
+            (
+                json!({"name": "Ara", "submits": true, "search": true, "action": "https://example.com/logout"}),
+                Press,
+                Ask,
+            ),
+            (
+                json!({"name": "Ara", "submits": true, "search": true, "action": "https://example.com/find"}),
+                Press,
+                Go,
+            ),
+            (
+                field(
+                    json!({"name": "Search", "search": true, "action": "https://example.com/logout"}),
+                ),
+                Key("return"),
+                Ask,
+            ),
+            // Neither of them sends it.
+            (
+                json!({"name": "Bold", "action": "https://example.com/logout"}),
+                Press,
+                Go,
+            ),
+            (
+                field(json!({"action": "https://example.com/logout"})),
+                Press,
+                Go,
+            ),
+            (button("Sil"), PressTwice, Ask),
+            (button("Bold"), PressTwice, Go),
+            (field(json!({})), PressTwice, Go),
             (button("Confirm"), Press, Ask),
             (button("Onaylıyorum"), Press, Ask),
             (button("Siparişi tamamla"), Press, Ask),
@@ -1773,6 +1840,10 @@ mod tests {
         for (given, act) in [
             (button("Bold"), Press),
             (button("Bold"), Key("return")),
+            (
+                json!({"name": "Ara", "submits": true, "search": true}),
+                Press,
+            ),
             (link("https://example.com/"), Press),
             (field(json!({})), Press),
             (field(json!({})), Type("a")),
@@ -1792,6 +1863,12 @@ mod tests {
                 }
                 // Neither text nor a choice goes to the address.
                 if key == "href" && matches!(act, Type(_) | Choose(_)) {
+                    continue;
+                }
+                // Nothing is sent there.
+                let sends = whole["submits"] == true
+                    || (whole["editable"] == true && matches!(act, Key(_)));
+                if key == "action" && !sends {
                     continue;
                 }
                 // A button is no field, whatever it says.
@@ -1915,6 +1992,26 @@ mod tests {
                 field(json!({})),
                 Key("return"),
                 "press return in “Message” on https://example.com",
+            ),
+            (
+                field(json!({})),
+                Type("a\n"),
+                "type into “Message” on https://example.com and press return",
+            ),
+            (
+                field(json!({"action": "https://example.com/logout"})),
+                Type("a\nb\n\n"),
+                "type into “Message” on https://example.com and press return 3 times (its address says “logout”)",
+            ),
+            (
+                field(json!({"name": ""})),
+                Type("\n"),
+                "type into a text field on https://example.com and press return",
+            ),
+            (
+                json!({"name": "Sil", "text": "x"}),
+                PressTwice,
+                "press “Sil” on https://example.com twice (it shows “x”)",
             ),
             (
                 json!({"role": "PopUpButton"}),

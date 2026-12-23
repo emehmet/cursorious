@@ -40,4 +40,6 @@ export default async ({ agent, ok, page, site, inWorker, until }) => {
   ok('an option is not chosen by what only the page knows', !!chosen.error && (await js('document.querySelector("select").value')) === '', chosen);
   const named = await run({ fill: { Plan: 'Delete account' } });
   ok('but by its text, and that is asked for', named.asked.includes('Delete account'), named);
+  const sent = await run({ press: 'Words for logout' }, { type: 'x' }, { key: 'return' });
+  ok('return in a search that signs out is asked for', sent.asked.includes('its address says “logout”'), sent);
 };
