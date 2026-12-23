@@ -7,8 +7,8 @@ import {
 const count = (tab, method) => methods(tab).filter(m => m === method).length;
 const opens = (type, tab = 7) =>
   happens(tab, 'Page.javascriptDialogOpening', { type, message: `${type}?` });
-const pauses = (requestId, frameId = 'main 7', sessionId) =>
-  happens(7, 'Fetch.requestPaused', { requestId, frameId, request: { url: 'https://b.example/' } }, sessionId);
+const pauses = (requestId, frameId = 'main 7', sessionId, more) =>
+  happens(7, 'Fetch.requestPaused', { requestId, frameId, request: { url: 'https://b.example/' }, ...more }, sessionId);
 const says = (what, name = 'cursoriousAsk', sessionId, executionContextId = 1) =>
   happens(7, 'Runtime.bindingCalled', {
     name, executionContextId, payload: typeof what === 'string' ? what : JSON.stringify(what),
@@ -19,6 +19,13 @@ const hasFrame = (frameId, id) =>
     context: { id, uniqueId: `c${id}`, auxData: { isDefault: true, frameId } },
   });
 const passed = () => calls.filter(c => c.method === 'Fetch.continueRequest').map(c => c.params.requestId);
+const failed = () => calls.filter(c => c.method === 'Fetch.failRequest').map(c => c.params.requestId);
+const waits = ms => new Promise(done => setTimeout(done, ms));
+/** What a tab was told last: `gone`, or whether page loads are held. */
+const now = tab => {
+  if (!attached.has(tab)) return 'gone';
+  return calls.findLast(c => c.tab === tab && /^Fetch\.(en|dis)able$/.test(c.method)).method === 'Fetch.enable' ? 'on' : 'idle';
+};
 const held = async n => {
   await until(`${n} held`, () => eventsSent('held').length === n);
   return eventsSent('held').at(-1);
@@ -84,6 +91,245 @@ test('an idle that overtakes attach leaves nothing switched on', async () => {
   go();
   assert.ok((await attach).error);
   assert.equal(attached.size, 0);
+});
+
+test('whatever crosses, the last command counts', async () => {
+  const all = ['attach', 'idle', 'release'];
+  for (const before of ['on', 'idle', 'gone']) {
+    for (const a of all) for (const b of all) for (const c of all) {
+      const order = `${before}: ${a}, ${b}, ${c}`;
+      await start();
+      if (before !== 'gone') await ask('attach', { tab: 7 });
+      if (before === 'idle') await ask('idle', { tab: 7 });
+      if (before === 'on') {
+        pauses('r');
+        says({ what: 'unload', asks: false });
+        await held(1);
+      }
+      for (const method of ['attach', 'Page.enable', 'Fetch.failRequest', 'Fetch.enable', 'Fetch.disable']) {
+        answers[method] = () => waits(2);
+      }
+      const done = [a, b, c].map(cmd => ask(cmd, { tab: 7 }));
+      const last = (await Promise.all(done))[2];
+      assert.ok(last.ok, `${order}: ${last.error}`);
+      await waits(10);
+      // An idle that finds an attach which has not ended lets the tab go.
+      const allowed = { attach: ['on'], idle: ['idle', 'gone'], release: ['gone'] }[c];
+      assert.ok(allowed.includes(now(7)), `${order}: ${now(7)}`);
+      const { ok } = await ask('press', { tab: 7, x: 1, y: 1, count: 1 });
+      assert.equal(!!ok, c === 'attach', order);
+    }
+  }
+});
+
+test('a slow idle does not switch off what comes after it', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  pauses('a');
+  await held(1);
+  const go = hold('Fetch.failRequest');
+  const idle = ask('idle', { tab: 7 });
+  await settle();
+  const attach = ask('attach', { tab: 7 });
+  await settle();
+  go();
+  assert.deepEqual([await idle, await attach], [{ ok: {} }, { ok: {} }]);
+  assert.equal(now(7), 'on');
+});
+
+test('the guard is off before page loads are let through', async () => {
+  for (const end of ['idle', 'release']) {
+    await start();
+    await ask('attach', { tab: 7 });
+    calls.length = 0;
+    const go = hold('Runtime.evaluate');
+    const done = ask(end, { tab: 7 });
+    await settle();
+    assert.ok(calls.some(c => /until = 0/.test(c.params?.expression)), end);
+    assert.equal(count(7, 'Fetch.disable'), 0, end);
+    go();
+    await done;
+    assert.equal(count(7, 'Fetch.disable'), 1, end);
+  }
+});
+
+test('a page load that crosses the end is not let through', async () => {
+  for (const end of ['idle', 'release', 'stop']) {
+    await start();
+    await ask('attach', { tab: 7 });
+    hasFrame('draft', 2);
+    hasFrame('other', 3);
+    calls.length = 0;
+    const go = hold('Runtime.evaluate');
+    const done = ask(end, { tab: 7, stop: 1 });
+    await settle();
+    says({ what: 'unload', asks: true });
+    pauses('page');
+    await settle();
+    says({ what: 'unload', asks: true }, undefined, undefined, 2);
+    pauses('draft', 'draft');
+    go();
+    await done;
+    assert.deepEqual(failed().toSorted(), ['draft', 'page'], end);
+    assert.deepEqual(passed(), [], end);
+    const last = calls.findLastIndex(c => c.method === 'Fetch.failRequest');
+    assert.ok(last < calls.findIndex(c => c.method === 'Fetch.disable'), end);
+    assert.deepEqual(eventsSent('held'), [], end);
+  }
+});
+
+test('one without unsaved text goes on when the tab becomes idle, but not after a stop', async () => {
+  for (const [end, wanted] of [['idle', []], ['stop', ['page']]]) {
+    await start();
+    await ask('attach', { tab: 7 });
+    const go = hold('Runtime.evaluate');
+    const done = ask(end, { tab: 7, stop: 1 });
+    await settle();
+    pauses('page');
+    says({ what: 'unload', asks: false });
+    await settle();
+    go();
+    await done;
+    assert.deepEqual(failed(), wanted, end);
+  }
+});
+
+test('a request that is still being checked is not let through by a stop', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  hasFrame('draft', 2);
+  const go = hold('Runtime.evaluate');
+  pauses('draft', 'draft');
+  pauses('page');
+  await settle();
+  const stop = ask('stop', { stop: 1 });
+  await settle();
+  go();
+  await stop;
+  assert.deepEqual(failed().toSorted(), ['draft', 'page']);
+  assert.deepEqual(passed(), []);
+});
+
+test('a stop right after go lets nothing through', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  const done = hold('Page.navigate');
+  const go = ask('go', { tab: 7, url: 'https://b.example/' });
+  await until('it loads', () => count(7, 'Page.navigate'));
+  const stop = ask('stop', { stop: 1 });
+  pauses('r');
+  await stop;
+  assert.deepEqual([failed(), passed()], [['r'], []]);
+  done();
+  await go;
+});
+
+test('the script that switches on never stays behind', async () => {
+  const left = () => {
+    const scripts = calls.filter(c => c.session === 's' && /AddScript|Script/.test(c.method));
+    const added = scripts.filter(c => c.method.startsWith('Page.add') && /^if .*3000/.test(c.params.source)).length;
+    return added - scripts.filter(c => c.method.startsWith('Page.remove')).length;
+  };
+  for (const method of ['Network.enable', 'Fetch.enable']) {
+    await start();
+    await ask('attach', { tab: 7 });
+    let go;
+    const gate = new Promise(done => (go = done));
+    answers[method] = (_, tab, session) => session && gate;
+    happens(7, 'Target.attachedToTarget', { sessionId: 's', targetInfo: { type: 'iframe', targetId: 'f' } });
+    await until(method, () => calls.some(c => c.session === 's' && c.method === method));
+    await ask('idle', { tab: 7 });
+    go();
+    await waits(20);
+    assert.equal(left(), 0, `${method}, idle`);
+    await ask('attach', { tab: 7 });
+    assert.equal(left(), 1, `${method}, on`);
+    await ask('idle', { tab: 7 });
+    // An attach while a frame is being prepared.
+    await start();
+    await ask('attach', { tab: 7 });
+    await ask('idle', { tab: 7 });
+    const slow = hold('Network.enable');
+    happens(7, 'Target.attachedToTarget', { sessionId: 's', targetInfo: { type: 'iframe', targetId: 'f' } });
+    await settle();
+    const attach = ask('attach', { tab: 7 });
+    await settle();
+    slow();
+    await attach;
+    await settle();
+    assert.equal(left(), 1, 'once');
+  }
+});
+
+test('nothing waits for the extension while the tab is idle', async () => {
+  await start();
+  const isWaiting = () => calls.findLast(c => c.method === 'Target.setAutoAttach').params.waitForDebuggerOnStart;
+  await ask('attach', { tab: 7 });
+  assert.equal(isWaiting(), true);
+  await ask('idle', { tab: 7 });
+  assert.equal(isWaiting(), false);
+  await ask('attach', { tab: 7 });
+  assert.equal(isWaiting(), true);
+});
+
+test('a page load waits only for what the guard says', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  hasFrame('draft', 2);
+  hold('Runtime.evaluate');
+  const lasts = async (n, act) => {
+    const started = Date.now();
+    act();
+    await held(n);
+    return Date.now() - started;
+  };
+  // Every frame says something.
+  assert.ok((await lasts(1, () => {
+    says({ what: 'unload', asks: false });
+    pauses('a');
+    setTimeout(() => says({ what: 'unload', asks: true }, undefined, undefined, 2), 20);
+  })) < 150);
+  assert.equal(eventsSent('held')[0].unsaved, true);
+  await ask('held', { hold: eventsSent('held')[0].hold, allow: true });
+  assert.ok((await lasts(2, () => pauses('b', undefined, undefined, { redirectedRequestId: 'a' }))) < 150);
+  assert.equal(eventsSent('held')[1].unsaved, false);
+  // Nobody has said anything.
+  assert.ok((await lasts(3, () => pauses('c'))) >= 290);
+});
+
+test('a page that does not answer is no unsaved text', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  const go = hold('Runtime.evaluate');
+  assert.deepEqual(await ask('go', { tab: 7, url: 'https://b.example/' }), { error: 'The page does not answer.' });
+  go();
+  assert.equal(count(7, 'Page.navigate'), 0);
+});
+
+test('the empty page a tab begins with is nothing to go back to', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  let urls = ['https://a.example/'];
+  answers['Page.getNavigationHistory'] = () => ({ currentIndex: urls.length - 1, entries: urls.map(url => ({ url })) });
+  await ask('go', { tab: 7, url: 'https://b.example/' });
+  assert.equal(count(7, 'Page.resetNavigationHistory'), 0);
+  urls = ['about:blank'];
+  // Chrome notes the new page only after `go` has ended.
+  answers['Page.navigate'] = () => void setTimeout(() => urls.push('https://b.example/'), 30);
+  answers['Page.resetNavigationHistory'] = () => void urls.splice(0, urls.length - 1);
+  await ask('go', { tab: 7, url: 'https://b.example/' });
+  assert.deepEqual(urls, ['https://b.example/']);
+  assert.equal(count(7, 'Page.resetNavigationHistory'), 1);
+});
+
+test('when Chrome has detached nothing is held any more', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  pauses('a');
+  chrome.debugger.onDetach.fire({ tabId: 7 }, 'target_closed');
+  attached.delete(7);
+  await waits(350);
+  assert.deepEqual(eventsSent('held'), []);
 });
 
 test('a failed attach leaves nothing behind', async () => {
@@ -254,10 +500,10 @@ test('unsaved text is told with the request, once', async () => {
   await start();
   await ask('attach', { tab: 7 });
   // What the guard says may overtake the request or come right after it.
-  answers['Runtime.evaluate'] = () => says({ what: 'unload' });
   pauses('a');
+  await settle();
+  says({ what: 'unload', asks: true });
   assert.equal((await held(1)).unsaved, true);
-  delete answers['Runtime.evaluate'];
   pauses('redirect');
   assert.equal((await held(2)).unsaved, false);
 });
@@ -274,7 +520,7 @@ test('a frame is held only when its guard has just spoken', async () => {
   });
   // Its own text, then that of a frame inside it. Another frame loads meanwhile.
   for (const [n, context] of [[1, 2], [2, 3]]) {
-    says({ what: 'unload' }, undefined, undefined, context);
+    says({ what: 'unload', asks: true }, undefined, undefined, context);
     pauses(`other ${n}`, 'other');
     await until('it goes on', () => passed().includes(`other ${n}`));
     pauses(`draft ${n}`, 'draft');
@@ -291,7 +537,7 @@ test('a report that comes after the request of the frame still counts', async ()
   await start();
   await ask('attach', { tab: 7 });
   hasFrame('draft', 2);
-  answers['Runtime.evaluate'] = () => says({ what: 'unload' }, undefined, undefined, 2);
+  answers['Runtime.evaluate'] = () => says({ what: 'unload', asks: true }, undefined, undefined, 2);
   pauses('a', 'draft');
   assert.equal((await held(1)).unsaved, true);
 });

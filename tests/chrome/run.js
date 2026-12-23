@@ -2,8 +2,8 @@
 //   cargo build && node tests/chrome/run.js NAME
 // runs NAME.js from this folder and prints `ok` and `FAILED` lines. The exit code
 // is 0 only when everything was measured and passed, 1 for a failure and 2 when
-// the screen was locked, so that nothing could come to the front. It plays the
-// application: Chrome starts the real bridge, which connects to a socket here.
+// the screen was locked, so that nothing could come to the front, or when it did
+// not start because the user is working in Chrome. It plays the application: Chrome starts the real bridge, which connects to a socket here.
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -60,8 +60,14 @@ const before = await inFront();
 /** Behind the lock screen nothing comes to the front, so nothing can be seen. */
 const { stdout: session } = await run('ioreg', ['-n', 'Root', '-d1']);
 const isLocked = /"CGSSessionScreenIsLocked"\s*=\s*Yes/.test(session) || /\/loginwindow\.app$/.test(before.bundle);
+// The front could not go back to it without sending something to that Chrome.
+if (/\/Google Chrome[^/]*\.app$/.test(before.bundle)) {
+  console.log('NOT STARTED: Google Chrome is in front, and the tests must not touch it');
+  process.exit(2);
+}
 async function giveBack() {
-  if (isLocked || !before.bundle) return;
+  // Perhaps the user has gone on elsewhere meanwhile.
+  if (isLocked || !before.bundle || (await inFront()).pid !== chrome.pid) return;
   await run('open', ['-a', before.bundle]);
   await until('the front goes back', async () => (await inFront()).pid !== chrome.pid);
 }
@@ -70,8 +76,21 @@ async function giveBack() {
 
 // Short, as the path of a socket may have only 104 bytes.
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-'));
+let chrome = null;
+let isEnding = false;
+// Whatever happens to this process, nothing stays behind.
+process.on('exit', () => {
+  if (!isEnding) family().forEach(pid => end(pid, 'SIGKILL'));
+  remove();
+});
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => finish(new Error(signal)));
+process.on('uncaughtException', finish);
+process.on('unhandledRejection', finish);
+setTimeout(() => finish(new Error(`not done after ${LIMIT / 1000} s`)), LIMIT - (Date.now() - started));
+
 const profile = path.join(temporary, 'p');
 const folder = path.join(temporary, 'c');
+const downloads = path.join(temporary, 'd');
 fs.mkdirSync(path.join(profile, 'NativeMessagingHosts'), { recursive: true });
 fs.mkdirSync(folder, { mode: 0o700 });
 fs.writeFileSync(path.join(profile, 'NativeMessagingHosts', `${HOST}.json`), JSON.stringify({
@@ -137,7 +156,7 @@ await new Promise(done => server.listen(path.join(folder, 'chrome.sock'), done))
 
 // --- Chrome
 
-const chrome = spawn(CHROME, [
+chrome = spawn(CHROME, [
   `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--use-mock-keychain',
   '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', '--window-size=900,650', `${site}/user.html`,
 ], {
@@ -147,6 +166,7 @@ const chrome = spawn(CHROME, [
 
 /** Everything this run has started, helpers that have left their parent included. */
 function family() {
+  if (!chrome?.pid) return [];
   const rows = execFileSync('ps', ['-axwwo', 'pid=,ppid=,command='], { encoding: 'utf8', maxBuffer: 1 << 26 })
     .split('\n').map(row => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(row)).filter(Boolean);
   const all = new Set([chrome.pid]);
@@ -158,28 +178,27 @@ function family() {
   }
   return [...all];
 }
-const isAlive = pid => {
+function isAlive(pid) {
   try {
     return process.kill(pid, 0);
   } catch {
     return false;
   }
-};
-const end = (pid, signal) => {
+}
+function end(pid, signal) {
   try {
     process.kill(pid, signal);
   } catch {
     // Already gone.
   }
-};
+}
 
-let isEnding = false;
 async function finish(error) {
   if (isEnding) return;
   isEnding = true;
   if (error) ok(error.message ?? String(error), false);
   const all = family();
-  end(chrome.pid, 'SIGTERM');
+  if (chrome) end(chrome.pid, 'SIGTERM');
   const isOver = () => !all.some(isAlive);
   await until('Chrome ends', isOver, 3000).catch(() => {
     all.forEach(pid => end(pid, 'SIGKILL'));
@@ -194,16 +213,6 @@ function remove() {
   fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   return !fs.existsSync(temporary);
 }
-// Whatever happens to this process, nothing stays behind.
-process.on('exit', () => {
-  if (!isEnding) family().forEach(pid => end(pid, 'SIGKILL'));
-  remove();
-});
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => finish(new Error(signal)));
-process.on('uncaughtException', finish);
-process.on('unhandledRejection', finish);
-setTimeout(() => finish(new Error(`not done after ${LIMIT / 1000} s`)), LIMIT - (Date.now() - started));
-
 /** Chrome's own protocol, for what neither the application nor a page can do. */
 const waiting = new Map();
 let calls = 0;
@@ -248,6 +257,8 @@ async function begin() {
   /** In the service worker, past the application. */
   const inWorker = expression => evaluate(expression, session);
   await until('hello', () => app.events('hello').length);
+  // Never into the folder of the user.
+  await devtools('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
   const [user] = await app.ask('tabs');
   await giveBack();
 
@@ -269,7 +280,7 @@ async function begin() {
   const isUserShown = () => inWorker(`chrome.tabs.get(${user.tab}).then(t => t.active)`);
 
   return {
-    app, devtools, dialogs, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, place, sessions, site, sleep, until,
+    app, devtools, dialogs, downloads, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, place, sessions, site, sleep, until,
     user: user.tab,
     press: async (tab, selector) => app.ask('press', { tab, count: 1, ...(await place(tab, selector)) }),
     /** Loads a page through the application and allows what is held for it. */

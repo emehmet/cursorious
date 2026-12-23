@@ -3,14 +3,15 @@
 import { press, scroll } from './act.js';
 import { connect } from './link.js';
 import * as tabs from './tabs.js';
+import * as windows from './windows.js';
 
 const commands = {
-  tabs: () => tabs.list(),
-  open: ({ group, stop }) => tabs.open(group, stop),
+  tabs: () => windows.list(),
+  open: ({ group, stop }) => windows.open(group, stop),
   attach: ({ tab, stop }) => tabs.attach(tab, stop),
   release: ({ tab }) => tabs.release(tab),
   idle: ({ tab }) => tabs.idle(tab),
-  activate: ({ tab }) => tabs.activate(tab),
+  activate: ({ tab }) => windows.activate(tab),
   go: ({ tab, url, stop }) => tabs.go(tab, url, stop),
   held: ({ hold, allow }) => tabs.decide(hold, allow === true),
   dialog: ({ tab, dialog, accept }) => tabs.answer(tab, dialog, accept === true),
@@ -20,7 +21,7 @@ const commands = {
 };
 
 const handle = {
-  opened: () => tabs.tellShown(),
+  opened: () => windows.tellShown(),
   closed: () => tabs.releaseAll(),
   run(command) {
     if (!Object.hasOwn(commands, command.cmd)) throw new Error(`Unknown command: ${command.cmd}`);

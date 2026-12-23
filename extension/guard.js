@@ -45,15 +45,16 @@ function guard() {
   window.addEventListener('beforeunload', event => {
     const hasAsked = event.defaultPrevented || !!event.returnValue;
     if (event === trial) olderAsks = hasAsked;
+    if (!event.isTrusted || !isOn()) return;
     // Handlers from before the guard run first, and Chrome asks for them.
-    if (!event.isTrusted || hasAsked || !isOn()) return;
-    event.stopImmediatePropagation();
-    if (wouldAsk()) tell({ what: 'unload' });
+    if (!hasAsked) event.stopImmediatePropagation();
+    tell({ what: 'unload', asks: !hasAsked && wouldAsk() });
   });
   // These addresses are loaded without a request that could be held, so the page
   // stays. Measured: this comes before `beforeunload` and names the address.
   window.navigation?.addEventListener('navigate', event => {
-    if (!isOn() || event.destination.sameDocument || !/^(about|blob|data):/.test(event.destination.url)) return;
+    if (!isOn() || event.destination.sameDocument || event.downloadRequest != null) return;
+    if (!/^(about|blob|data):/.test(event.destination.url)) return;
     if (wouldAsk()) event.preventDefault();
   });
   /** Whether Chrome itself would ask, as the page is older than the guard. */

@@ -1,6 +1,7 @@
-// The tabs of Chrome, and those the debugger is attached to.
+// The tabs the debugger is attached to.
 import { AHEAD, BINDING, GUARD, OFF, ON, WOULD_ASK } from './guard.js';
 import { check, send } from './link.js';
+import { isShown } from './windows.js';
 
 const DEBUGGER = '1.3';
 /** This long after a press a new tab counts as its result. */
@@ -17,12 +18,15 @@ const MOST_TOLD = 50;
 const attached = new Map();
 /** The last attaching or letting go of a tab. The next one waits for its end. */
 const turns = new Map();
+/** How often a tab was told to go idle or was let go. An older attach gives up. */
+const endings = new Map();
+const raise = tab => endings.set(tab, (endings.get(tab) ?? 0) + 1);
 /** For dialogs and held requests. Never used twice. */
 let numbers = 0;
 
 const wait = ms => new Promise(done => setTimeout(done, ms));
 /** Ends in time and never fails. */
-const briefly = work => Promise.race([Promise.allSettled([work].flat()), wait(PATIENCE)]);
+const briefly = (work, ms = PATIENCE) => Promise.race([Promise.allSettled([work].flat()), wait(ms)]);
 
 const EMPTY = 'about:blank';
 const web = address => {
@@ -41,7 +45,13 @@ const newState = tab => ({
   /** A call works in it. Otherwise it is idle, and nothing is held back. */
   isOn: false,
   isReady: false,
+  /** On the way to idle or to its end: page loads are still caught, nobody is asked. */
+  isEnding: false,
   isGone: false,
+  /** Changes whenever it is switched on or off. */
+  turn: 0,
+  /** The way to its end, once that has begun. */
+  leaving: null,
   /** The page itself is `null`, frames with a process of their own have an id. */
   sessions: new Map([[null, {}]]),
   /** Those of the page's own scripts, with their session, frame and number there. */
@@ -50,18 +60,22 @@ const newState = tab => ({
   preparing: new Set(),
   main: null,
   held: new Map(),
+  /** The last request that was let through. */
+  allowed: null,
   dialog: null,
   dialogAt: 0,
   /** Dialogs answered between two calls, for the next one. */
   told: [],
   pressedAt: 0,
-  /** When a guard has last spoken of unsaved text, by its frame. */
-  unsaved: new Map(),
+  /** What the guards have said of pages that are left, by frame: `asks` and `at`. */
+  reports: new Map(),
+  /** Called with the next report. */
+  onReport: [],
   timer: 0,
 });
 
-const tell = (state, session, method, params) =>
-  chrome.debugger.sendCommand(session ? { tabId: state.tab, sessionId: session } : { tabId: state.tab }, method, params);
+const tell = ({ tab }, session, method, params) =>
+  chrome.debugger.sendCommand(session ? { tabId: tab, sessionId: session } : { tabId: tab }, method, params);
 
 function working(tab) {
   const state = attached.get(tab);
@@ -106,24 +120,51 @@ function everywhere(state, expression, session) {
 const focus = (state, session, enabled) =>
   tell(state, session, 'Emulation.setFocusEmulationEnabled', { enabled });
 
+/** While it is on, new frames wait for `letRun`, so that the guard is there first. */
+const attachFrames = (state, session) =>
+  tell(state, session, 'Target.setAutoAttach', {
+    autoAttach: true, waitForDebuggerOnStart: state.isOn, flatten: true,
+  });
+/** Frames and workers wait for this. After a `detach` they go on by themselves. */
+const letRun = (state, session) => tell(state, session, 'Runtime.runIfWaitingForDebugger').catch(() => {});
+
 /** Holds page loads back and catches new tabs from now on. */
 async function watch(state, session) {
-  const mine = state.sessions.get(session);
-  const [on] = await Promise.all([
+  const { turn } = state;
+  const [{ identifier }] = await Promise.all([
     tell(state, session, 'Page.addScriptToEvaluateOnNewDocument', { source: ON }),
     everywhere(state, ON, session),
     tell(state, session, 'Fetch.enable', { patterns: [{ resourceType: 'Document' }] }),
   ]);
-  mine.on = on.identifier;
+  if (state.turn === turn) state.sessions.get(session).on = identifier;
+  // It was switched off meanwhile, and perhaps on again with a script of its own.
+  else await removeScript(state, session, identifier);
 }
-/** The opposite, in every session. A frozen page must not delay it. */
-function unwatch(state) {
-  const each = [...state.sessions].flatMap(([session, mine]) => [
+const removeScript = (state, session, identifier) =>
+  tell(state, session, 'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
+
+/**
+ * The guard is off before page loads are let through, or a page could be left
+ * without a question from anybody. A frozen page must not delay it for long.
+ */
+function guardOff(state) {
+  const scripts = [...state.sessions].flatMap(([session, mine]) => {
+    const { on } = mine;
+    mine.on = undefined;
+    return on ? removeScript(state, session, on) : [];
+  });
+  return Promise.all([everywhere(state, OFF), ...scripts]);
+}
+async function unwatch(state) {
+  // Some are still being checked. A little more than that can take.
+  if (!state.isGone) await briefly([...state.held.values()].map(one => one.check), PATIENCE + 100);
+  if (state.held.size) await briefly(failHeld(state));
+  await briefly([...state.sessions].flatMap(([session, { isPrepared }]) => [
     tell(state, session, 'Fetch.disable'),
     focus(state, session, false),
-    mine.on && tell(state, session, 'Page.removeScriptToEvaluateOnNewDocument', { identifier: mine.on }),
-  ]);
-  return briefly([...each, everywhere(state, OFF)]);
+    attachFrames(state, session),
+    isPrepared || letRun(state, session),
+  ]));
 }
 
 /** `still` fails when this is no longer wanted, and is asked after every wait. */
@@ -133,6 +174,7 @@ async function prepare(state, session, still) {
     still();
     return answer;
   };
+  const { turn } = state;
   if (state.isOn) await focus(state, session, true);
   still();
   await say('Page.enable');
@@ -146,15 +188,15 @@ async function prepare(state, session, still) {
   await say('Network.enable');
   // Measured: a page load answered by a service worker is never held.
   await say('Network.setBypassServiceWorker', { bypass: true });
-  if (state.isOn) await watch(state, session);
+  // Until here an attach leaves this session out, as the guard has to come first.
+  state.sessions.get(session).isPrepared = true;
+  if (state.isOn) await Promise.all([state.turn !== turn && focus(state, session, true), watch(state, session)]);
   still();
   // Measured: in a frame of another site that does not wait the guard comes too
   // late, and unsaved text is not reported.
-  await say('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  await attachFrames(state, session);
+  still();
 }
-
-/** Frames and workers wait for this. After a `detach` they go on by themselves. */
-const letRun = (state, session) => tell(state, session, 'Runtime.runIfWaitingForDebugger').catch(() => {});
 
 function prepareFrame(state, session) {
   state.sessions.set(session, {});
@@ -167,83 +209,91 @@ function prepareFrame(state, session) {
   work.then(() => state.preparing.delete(work));
 }
 
-/** After everything else that attaches this tab or lets it go. */
-function inTurn(tab, work) {
-  const mine = Promise.resolve(turns.get(tab)).then(work);
-  const end = mine.catch(() => {}).then(() => turns.get(tab) === end && turns.delete(tab));
+/** Notes work on a tab, so that the next attach waits for it as well. */
+function occupy(tab, work) {
+  const end = Promise.allSettled([turns.get(tab), work]).then(() => turns.get(tab) === end && turns.delete(tab));
   turns.set(tab, end);
-  return mine;
+  return work;
 }
+const detach = tab => chrome.debugger.detach({ tabId: tab }).catch(() => {});
 
-export const attach = (tab, stop) => inTurn(tab, async () => {
-  check(stop);
-  const before = attached.get(tab);
-  if (before?.isOn) return;
-  const state = before ?? newState(tab);
-  attached.set(tab, state);
-  state.isOn = true;
-  // Until the end of this, an `idle` lets it go.
-  state.isReady = false;
-  tellOpen(state);
-  const still = () => {
+export function attach(tab, stop) {
+  const ending = endings.get(tab);
+  const still = state => {
     check(stop);
-    if (state.isGone) throw new Error('Chrome has let the tab go.');
+    if (endings.get(tab) !== ending) throw new Error('The tab was let go meanwhile.');
+    if (state?.isGone) throw new Error('Chrome has let the tab go.');
   };
-  try {
-    if (before) {
-      await Promise.all([...state.sessions.keys()].map(async session => {
-        const work = Promise.all([focus(state, session, true), watch(state, session)]);
-        await (session ? work.catch(() => {}) : work);
-      }));
-    } else {
-      await chrome.debugger.attach({ tabId: tab }, DEBUGGER);
-      still();
-      await prepare(state, null, still);
+  // After everything else that attaches this tab or lets it go.
+  return occupy(tab, Promise.all([turns.get(tab), cleaned]).then(async () => {
+    still();
+    const before = attached.get(tab);
+    if (before?.isOn) return;
+    const state = before ?? newState(tab);
+    attached.set(tab, state);
+    state.isOn = true;
+    state.turn++;
+    // Until the end of this, an `idle` lets it go.
+    state.isReady = false;
+    tellOpen(state);
+    try {
+      if (before) {
+        await Promise.all([...state.sessions].map(async ([session, { isPrepared }]) => {
+          if (!isPrepared) return;
+          const work = Promise.all([
+            focus(state, session, true), watch(state, session), attachFrames(state, session),
+          ]);
+          await (session ? work.catch(() => {}) : work);
+        }));
+      } else {
+        await chrome.debugger.attach({ tabId: tab }, DEBUGGER);
+        still(state);
+        await prepare(state, null, () => still(state));
+      }
       let isLate = false;
       const late = wait(FRAMES).then(() => (isLate = true));
       // Frames in frames come up only on the way.
       while (state.preparing.size && !isLate) await Promise.race([Promise.all(state.preparing), late]);
+      still(state);
+    } catch (error) {
+      await letGo(state);
+      // That may have been over before Chrome had attached.
+      await detach(tab);
+      // The reason is the stop, not what came of it.
+      still();
+      throw error;
     }
-    still();
-  } catch (error) {
-    await letGo(state);
-    // The reason is the stop, not what came of it.
-    check(stop);
-    throw error;
-  }
-  state.isReady = true;
-  state.timer = setInterval(() => everywhere(state, ON), AHEAD / 3);
-});
+    state.isReady = true;
+    state.timer = setInterval(() => everywhere(state, ON), AHEAD / 3);
+  }));
+}
 
 /**
  * Whatever waits for an answer gets a no, as Chrome would send what is held and
  * the page would stay frozen. Also called for a tab whose attaching has not ended.
  */
-async function letGo(state) {
-  if (!state.isGone) {
-    state.isGone = true;
-    state.isOn = false;
-    attached.delete(state.tab);
-    clearInterval(state.timer);
-    const { dialog } = state;
-    await briefly([
-      dialog && !dialog.isOfUser && answerDialog(state, dialog, false),
-      ...failHeld(state),
-    ]);
-    await unwatch(state);
-  }
-  await chrome.debugger.detach({ tabId: state.tab }).catch(() => {});
+const letGo = state => (state.leaving ??= leave(state));
+async function leave(state) {
+  const { tab, dialog } = state;
+  Object.assign(state, { isGone: true, isOn: false, isEnding: true });
+  state.turn++;
+  clearInterval(state.timer);
+  await briefly([
+    dialog && !dialog.isOfUser && answerDialog(state, dialog, false),
+    ...failHeld(state),
+    guardOff(state),
+  ]);
+  await unwatch(state);
+  tellAnswered(tab);
+  await detach(tab);
+  if (attached.get(tab) === state) attached.delete(tab);
 }
 
+/** Waits for no other command, like `idle`. */
 export async function release(tab) {
+  raise(tab);
   const state = attached.get(tab);
-  if (!state) return;
-  // Does not wait for its turn, but the next attach waits for this.
-  const work = letGo(state);
-  const before = turns.get(tab);
-  const end = Promise.allSettled([before, work]).then(() => turns.get(tab) === end && turns.delete(tab));
-  turns.set(tab, end);
-  await work;
+  if (state) await occupy(tab, letGo(state));
 }
 export const releaseAll = async () => {
   await Promise.all([...attached.keys()].map(release));
@@ -251,16 +301,39 @@ export const releaseAll = async () => {
 
 /** Between two calls: attached, but the page behaves as it always does. */
 export async function idle(tab) {
+  raise(tab);
   const state = attached.get(tab);
   if (!state?.isOn) return;
-  if (!state.isReady) return release(tab);
-  state.isOn = false;
-  clearInterval(state.timer);
-  const { dialog } = state;
-  if (dialog) settleAlone(state, dialog);
-  await briefly(failHeld(state));
-  await unwatch(state);
+  await (state.isReady ? occupy(tab, rest(state)) : release(tab));
 }
+async function rest(state) {
+  Object.assign(state, { isOn: false, isEnding: true });
+  state.turn++;
+  clearInterval(state.timer);
+  if (state.dialog) settleAlone(state, state.dialog);
+  await briefly([...failHeld(state, one => one.isTold), guardOff(state)]);
+  await unwatch(state);
+  if (!state.isGone) state.isEnding = false;
+}
+
+/**
+ * A service worker that was ended leaves its tabs attached, together with what
+ * it has held. Nobody can decide that any more, so the page stays.
+ */
+async function cleanUp() {
+  for (const { tabId, attached } of await chrome.debugger.getTargets()) {
+    if (!attached || tabId === undefined) continue;
+    // Chrome refuses all of this for a tab that somebody else is attached to.
+    const say = (method, params) => chrome.debugger.sendCommand({ tabId }, method, params);
+    await briefly([
+      say('Page.handleJavaScriptDialog', { accept: false }),
+      say('Page.stopLoading'),
+      say('Runtime.evaluate', { expression: OFF }),
+    ]);
+    await detach(tabId);
+  }
+}
+const cleaned = cleanUp().catch(() => {});
 
 // --- Dialogs of the page
 
@@ -276,7 +349,7 @@ const tellDialog = (state, { number, kind, text }, answered) =>
  * same way. In a tab the user looks at it is theirs, and so is leaving a page.
  */
 function settleAlone(state, dialog) {
-  dialog.isOfUser = dialog.kind === 'beforeunload' || [...shown.values()].includes(state.tab);
+  dialog.isOfUser = dialog.kind === 'beforeunload' || isShown(state.tab);
   if (!dialog.isOfUser) answerDialog(state, dialog, dialog.kind === 'alert');
   return !dialog.isOfUser;
 }
@@ -303,67 +376,116 @@ const pass = (state, { session, request }) =>
   tell(state, session, 'Fetch.continueRequest', { requestId: request }).catch(() => {});
 const fail = (state, { session, request }) =>
   tell(state, session, 'Fetch.failRequest', { requestId: request, errorReason: 'Aborted' }).catch(() => {});
-function failHeld(state) {
-  const all = [...state.held.values()];
-  state.held.clear();
-  return all.map(one => fail(state, one));
+function failHeld(state, isMeant = () => true) {
+  const all = [...state.held].filter(([, one]) => isMeant(one));
+  return all.map(([hold, one]) => {
+    state.held.delete(hold);
+    return fail(state, one);
+  });
 }
 
 export async function decide(hold, isAllowed) {
   for (const state of attached.values()) {
     const one = state.held.get(hold);
+    if (!one?.isTold) continue;
     state.held.delete(hold);
-    if (one) await (isAllowed ? pass : fail)(state, one);
+    if (isAllowed) state.allowed = one.request;
+    await (isAllowed ? pass : fail)(state, one);
   }
 }
 
-async function holdRequest(state, session, { requestId, frameId, request }) {
-  const one = { session, request: requestId };
+async function holdRequest(state, session, { requestId, redirectedRequestId, frameId, request }) {
+  const one = { session, request: requestId, isTold: false, check: null };
   const isPage = !session && frameId === state.main;
   // A frame without a document has nothing to lose yet.
   const isLeft = isPage || [...state.contexts.values()].some(c => c.frame === frameId);
-  if (!state.isOn || !isLeft) return pass(state, one);
+  if (!isLeft || !(state.isOn || state.isEnding)) return pass(state, one);
+  if (isPage && state.isGone) return fail(state, one);
+  const { isOn } = state;
   const hold = ++numbers;
-  if (isPage) state.held.set(hold, one);
-  // What a guard has said before the request comes by another way. Answers of
-  // its process come that way too, so then it is here. Measured: a page that is
-  // held gives none until it is decided, and this waits its whole time.
-  await briefly([...state.sessions.keys()].map(of => tell(state, of, 'Runtime.evaluate', { expression: '0' })));
-  const unsaved = await takeUnsaved(state, frameId);
-  if (isPage) {
-    if (!state.held.has(hold)) return;
-  } else {
-    if (!unsaved || !state.isOn) return pass(state, one);
-    state.held.set(hold, one);
+  state.held.set(hold, one);
+  // The page was asked before the first request, not before a redirect.
+  const isRedirect = redirectedRequestId && redirectedRequestId === state.allowed;
+  one.check = isRedirect ? Promise.resolve(false) : isUnsaved(state, frameId, isPage);
+  const unsaved = await one.check;
+  if (!state.held.has(hold)) return;
+  if (state.isOn && (isPage || unsaved)) {
+    one.isTold = true;
+    return send({ event: 'held', hold, tab: state.tab, url: request.url, unsaved });
   }
-  send({ event: 'held', hold, tab: state.tab, url: request.url, unsaved });
+  // Nobody can be asked any more, so a page that needs it stays.
+  state.held.delete(hold);
+  return (unsaved || (isPage && isOn) ? fail : pass)(state, one);
 }
 
-/** Whether the guard of this frame, or of one inside it, has just spoken. Once. */
-async function takeUnsaved(state, frame) {
-  for (const [of, at] of state.unsaved) if (Date.now() - at > SOON) state.unsaved.delete(of);
+/**
+ * Whether text would be lost. The guards have said so before the request, but by
+ * another way, so it may still be coming.
+ */
+async function isUnsaved(state, frame, isPage) {
+  const now = Date.now();
+  if (isPage) {
+    const isMissing = () =>
+      [...state.contexts.values()].some(c => !(state.reports.get(c.frame)?.at >= now - PATIENCE));
+    const late = wait(PATIENCE).then(() => true);
+    while (isMissing() && !(await Promise.race([late, new Promise(done => state.onReport.push(done))])));
+  } else {
+    // Answers of its process come the same way. Measured: a page that is held
+    // itself gives none until it is decided.
+    await briefly([...state.sessions.keys()].map(of => tell(state, of, 'Runtime.evaluate', { expression: '0' })));
+  }
+  return takeReports(state, frame);
+}
+
+/** What the guard of this frame, and those of frames inside it, have said. Once. */
+async function takeReports(state, frame) {
+  const { reports } = state;
+  for (const [of, { at }] of reports) if (Date.now() - at > SOON) reports.delete(of);
   const parents = new Map();
-  if (frame !== state.main && [...state.unsaved.keys()].some(of => of !== frame)) {
+  if (frame !== state.main && [...reports.keys()].some(of => of !== frame)) {
     await briefly(allFrames(state).then(all => all.forEach(f => parents.set(f.frame, f.parent))));
   }
   // One whose place is not known counts as inside, or its text could be lost.
   const isInside = of =>
     of === frame || frame === state.main || (of !== state.main && isInside(parents.get(of) ?? frame));
-  const mine = [...state.unsaved.keys()].filter(isInside);
-  mine.forEach(of => state.unsaved.delete(of));
-  return mine.length > 0;
+  const mine = [...reports].filter(([of]) => isInside(of));
+  mine.forEach(([of]) => reports.delete(of));
+  return mine.some(([, { asks }]) => asks);
 }
 
 export async function go(tab, address, stop) {
   const state = working(tab);
   const url = web(address);
   if (!url) throw new Error('Only http and https addresses can be opened.');
-  // One that does not answer may have something to lose as well.
   const asks = await everywhere(state, WOULD_ASK);
   check(stop);
-  if (asks.some(asks => asks === true || asks === undefined)) throw new Error('unsaved');
+  if (asks.includes(true)) throw new Error('unsaved');
+  // It may have something to lose as well.
+  if (asks.includes(undefined)) throw new Error('The page does not answer.');
+  const isNew = (await history(tab))?.beginsEmpty;
+  check(stop);
   const { errorText } = await command(tab, null, 'Page.navigate', { url });
   if (errorText) throw new Error(errorText);
+  if (isNew) await forgetEmpty(tab);
+}
+
+/** Null while Chrome changes from one page to the next. */
+async function history(tab) {
+  const answer = await command(tab, null, 'Page.getNavigationHistory').catch(() => null);
+  return answer && { beginsEmpty: answer.entries?.[0]?.url === EMPTY, at: answer.currentIndex };
+}
+/**
+ * Measured: going back to the empty page a tab begins with needs no request, so
+ * text would be lost without a question. And `go` ends a little before Chrome
+ * has noted the new page, when forgetting does nothing yet.
+ */
+async function forgetEmpty(tab) {
+  for (let tries = 0; tries < 10; tries++) {
+    const now = await history(tab);
+    if (now && !now.beginsEmpty) return;
+    if (now?.at) await command(tab, null, 'Page.resetNavigationHistory').catch(() => {});
+    else await wait(20);
+  }
 }
 
 // --- What the guard says
@@ -373,7 +495,7 @@ export const pressing = tab => (working(tab).pressedAt = Date.now());
 
 /** The page can say this too, so it is checked like any other input. */
 function hear(state, session, payload, context) {
-  if (!state.isOn || typeof payload !== 'string' || payload.length > LONGEST_PAYLOAD) return;
+  if (typeof payload !== 'string' || payload.length > LONGEST_PAYLOAD) return;
   let said;
   try {
     said = JSON.parse(payload);
@@ -382,11 +504,12 @@ function hear(state, session, payload, context) {
   }
   if (said?.what === 'unload') {
     const of = [...state.contexts.values()].find(c => c.session === session && c.id === context);
-    state.unsaved.set(of?.frame ?? null, Date.now());
+    state.reports.set(of?.frame ?? null, { asks: said.asks === true, at: Date.now() });
+    state.onReport.splice(0).forEach(done => done());
   }
   // An empty one is often a window for signing in that gets its address later.
   const url = said?.what === 'popup' && (said.url === EMPTY ? EMPTY : typeof said.url === 'string' && web(said.url));
-  if (!url || Date.now() - state.pressedAt > SOON) return;
+  if (!url || !state.isOn || Date.now() - state.pressedAt > SOON) return;
   state.pressedAt = 0;
   send({ event: 'popup', tab: state.tab, url, sized: said.sized === true, post: said.post === true });
 }
@@ -446,90 +569,8 @@ chrome.debugger.onDetach.addListener(({ tabId }, reason) => {
   tellAnswered(tabId);
   state.isGone = true;
   state.isOn = false;
+  state.held.clear();
   attached.delete(tabId);
   clearInterval(state.timer);
   send({ event: 'detached', tab: tabId, reason });
 });
-
-// --- The tabs the user has
-
-/** The active tab of every window. */
-const shown = new Map();
-/** The window with the focus. None while another application has it. */
-let front = null;
-
-let lastTold = Promise.resolve();
-/** One after the other, as the application goes by the last one. */
-const tellVisible = (window, before, focused) => {
-  const tab = shown.get(window);
-  if (tab === undefined) return;
-  lastTold = lastTold.then(async () => {
-    // Measured: `onCreated` does not always name it yet.
-    const opener = (await chrome.tabs.get(tab).catch(() => null))?.openerTabId ?? null;
-    send({ event: 'visible', tab, before, focused, opener });
-  });
-};
-/** At the beginning, once for every window. */
-export async function tellShown() {
-  for (const window of await chrome.windows.getAll({ populate: true })) {
-    if (window.focused) front = window.id;
-    const tab = window.tabs.find(tab => tab.active);
-    if (tab) shown.set(window.id, tab.id);
-    tellVisible(window.id, null, window.focused);
-  }
-}
-chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
-  const before = shown.get(windowId) ?? null;
-  shown.set(windowId, tabId);
-  tellVisible(windowId, before, windowId === front);
-});
-chrome.windows.onFocusChanged.addListener(window => {
-  const last = front;
-  front = window === chrome.windows.WINDOW_ID_NONE ? null : window;
-  if (last === front) return;
-  tellVisible(last, null, false);
-  tellVisible(front, null, true);
-});
-chrome.windows.onRemoved.addListener(window => {
-  shown.delete(window);
-  if (front === window) front = null;
-});
-
-export const list = async () =>
-  (await chrome.tabs.query({})).map(({ id, windowId, url, title, active }) => ({
-    tab: id, window: windowId, url: url ?? '', title: title ?? '', active,
-  }));
-
-/** In its window. Neither the window nor Chrome comes to the front. */
-export const activate = async tab => {
-  await chrome.tabs.update(tab, { active: true });
-};
-
-/** Our groups, by window and name. The user may have one with the same name. */
-const groups = new Map();
-
-export async function open(name, stop) {
-  if (typeof name !== 'string' || !name) throw new Error('The group needs a name.');
-  const { id: windowId } = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
-  check(stop);
-  const { id: tab } = await chrome.tabs.create({ windowId, url: EMPTY, active: false });
-  try {
-    check(stop);
-    await group(tab, windowId, name);
-    check(stop);
-  } catch (error) {
-    // Nobody will hear of it, so it must not stay behind.
-    await chrome.tabs.remove(tab).catch(() => {});
-    throw error;
-  }
-  return { tab };
-}
-async function group(tab, windowId, name) {
-  const key = `${windowId} ${name}`;
-  const known = groups.has(key) && (await chrome.tabGroups.get(groups.get(key)).catch(() => null));
-  // The user may have closed it or taken it to another window.
-  if (known && known.windowId === windowId) return chrome.tabs.group({ tabIds: [tab], groupId: known.id });
-  const id = await chrome.tabs.group({ tabIds: [tab], createProperties: { windowId } });
-  groups.set(key, id);
-  await chrome.tabGroups.update(id, { title: name });
-}

@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  alarms, ask, attached, calls, closePort, eventsSent, happens, hold, methods, port, sent, settle, start, until,
+  alarms, ask, atStart, attached, calls, closePort, eventsSent, happens, hold, leftAtStart, methods, port, sent, settle, start, until,
 } from './fake.js';
+
+test('a tab an earlier worker has left attached is let go', () => {
+  const mine = atStart.filter(c => c.tab === 77).map(c => c.method);
+  assert.ok(mine.includes('Page.stopLoading'));
+  assert.equal(mine.at(-1), 'detach');
+  assert.ok(!atStart.some(c => c.tab === 79));
+  assert.deepEqual(leftAtStart, []);
+});
 
 test('the extension greets first and says which tab is shown', async () => {
   await start();

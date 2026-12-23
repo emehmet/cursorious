@@ -34,6 +34,10 @@ const note = async (method, params, tab, session) => {
 const { setInterval } = globalThis;
 globalThis.setInterval = (...args) => setInterval(...args).unref();
 
+/** Left attached by an earlier service worker, and by somebody else. */
+attached.add(77);
+const targets = [{ tabId: 77, attached: true }, { tabId: 78, attached: true }, { tabId: 79, attached: false }, { attached: true }];
+
 globalThis.chrome = {
   runtime: {
     ...events(['onInstalled', 'onStartup']),
@@ -52,6 +56,7 @@ globalThis.chrome = {
   alarms: { ...events(['onAlarm']), create: (name, when) => alarms.push({ name, ...when }) },
   debugger: {
     ...events(['onEvent', 'onDetach']),
+    getTargets: async () => targets,
     async attach({ tabId }) {
       await note('attach', undefined, tabId);
       if (attached.has(tabId)) throw new Error('Another debugger is already attached');
@@ -101,6 +106,12 @@ globalThis.chrome = {
 };
 
 await import('../background.js');
+/** What the start of the service worker has done. */
+await new Promise(done => setTimeout(done, 50));
+export const atStart = calls.splice(0);
+export const leftAtStart = [...attached];
+// Only its own test is about that.
+attached.clear();
 
 /** Lets everything run that does not wait for a timer. */
 export const settle = () => new Promise(done => setImmediate(() => setImmediate(done)));
