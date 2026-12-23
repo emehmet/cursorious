@@ -60,7 +60,7 @@ impl fmt::Display for Failure {
 }
 
 /// What happens in Chrome without being asked for.
-#[allow(dead_code)] // Tasks 5 and 9
+#[allow(dead_code)] // Task 9
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
 pub enum Event {
@@ -111,12 +111,10 @@ pub fn all() -> Vec<Arc<Channel>> {
 }
 
 /// Why `all` is empty, for the agent.
-#[allow(dead_code)] // Task 5
 pub fn why_none() -> &'static str {
     let chrome = ns_string!("com.google.Chrome");
     missing(!NSRunningApplication::runningApplicationsWithBundleIdentifier(chrome).is_empty())
 }
-#[allow(dead_code)] // Task 5
 fn missing(is_chrome_running: bool) -> &'static str {
     if is_chrome_running {
         "The Cursorious extension is not connected. Ask the user to choose “Connect Chrome…” in the Cursorious menu."
@@ -126,7 +124,6 @@ fn missing(is_chrome_running: bool) -> &'static str {
 }
 
 /// What the agent calls this tab. Two profiles may use the same id for theirs.
-#[allow(dead_code)] // Task 5
 pub fn tab_number(channel: &Arc<Channel>, chrome_tab: i64) -> u32 {
     let mut tabs = lock(&TABS);
     let is_it = |(of, tab): &(Weak<Channel>, i64)| {
@@ -138,7 +135,6 @@ pub fn tab_number(channel: &Arc<Channel>, chrome_tab: i64) -> u32 {
     });
     place as u32 + 1
 }
-#[allow(dead_code)] // Task 5
 pub fn find_tab(number: u32) -> Option<(Arc<Channel>, i64)> {
     let place = number.checked_sub(1)? as usize;
     let (channel, tab) = lock(&TABS).get(place)?.clone();
@@ -195,7 +191,6 @@ pub struct Channel {
 }
 
 /// A call works in this tab as long as this exists.
-#[allow(dead_code)] // Task 5
 pub struct Working {
     channel: Arc<Channel>,
     tab: i64,
@@ -211,7 +206,6 @@ impl Drop for Working {
 
 impl Channel {
     /// The process of Chrome.
-    #[allow(dead_code)] // Task 5
     pub fn pid(&self) -> i32 {
         self.pid
     }
@@ -223,7 +217,6 @@ impl Channel {
     }
 
     /// Until this is dropped the tab does not stay in front by itself.
-    #[allow(dead_code)] // Task 5
     pub fn work(self: &Arc<Self>, chrome_tab: i64) -> Working {
         lock(&self.state).used.push(chrome_tab);
         Working {
@@ -235,7 +228,6 @@ impl Channel {
     /// Asks the extension and blocks until it answers. Events are handled one by
     /// one, those from before the request first, and their time does not count.
     /// `on_event` may send requests itself. When it fails, the wait ends.
-    #[allow(dead_code)] // Task 5
     pub fn request(
         &self,
         ticket: u64,
@@ -511,7 +503,7 @@ pub async fn serve(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::{
         io::{BufRead, Write},
@@ -528,7 +520,7 @@ mod tests {
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
     }
-    fn wait_for(what: &str, mut is_there: impl FnMut() -> bool) {
+    pub fn wait_for(what: &str, mut is_there: impl FnMut() -> bool) {
         let end = Instant::now() + LONG;
         while !is_there() {
             assert!(Instant::now() < end, "{what}");
@@ -540,14 +532,14 @@ mod tests {
     }
 
     /// The application with its socket in a folder of its own.
-    struct Place {
+    pub struct Place {
         // Ends before the next test may start, and with it every channel.
         runtime: Option<Runtime>,
         dir: PathBuf,
         _alone: MutexGuard<'static, ()>,
     }
     impl Place {
-        fn new() -> Place {
+        pub fn new() -> Place {
             let alone = lock(&stop::ALONE);
             static COUNT: AtomicU64 = AtomicU64::new(0);
             let n = COUNT.fetch_add(1, SeqCst);
@@ -563,11 +555,12 @@ mod tests {
             }
         }
         /// One profile of Chrome with our extension.
-        fn chrome(&self) -> Fake {
+        pub fn chrome(&self) -> Fake {
             self.chrome_with(json!({"event": "hello", "protocol": 1, "version": "1.2.0"}))
         }
-        fn chrome_with(&self, hello: Value) -> Fake {
-            static PIDS: AtomicI32 = AtomicI32::new(1000);
+        pub fn chrome_with(&self, hello: Value) -> Fake {
+            // No process of this Mac has such a number.
+            static PIDS: AtomicI32 = AtomicI32::new(200_000);
             let pid = PIDS.fetch_add(1, SeqCst);
             let mut stream = None;
             wait_for("nobody listens", || {
@@ -585,6 +578,7 @@ mod tests {
             });
             Fake {
                 read: std::io::BufReader::new(write.try_clone().unwrap()),
+                part: Vec::new(),
                 write,
                 channel: channel.unwrap(),
             }
@@ -598,10 +592,12 @@ mod tests {
     }
 
     /// The extension and the bridge.
-    struct Fake {
+    pub struct Fake {
         read: std::io::BufReader<Stream>,
+        /// What has come of the next line.
+        part: Vec<u8>,
         write: Stream,
-        channel: Arc<Channel>,
+        pub channel: Arc<Channel>,
     }
     impl Fake {
         fn command(&mut self) -> Value {
@@ -610,6 +606,13 @@ mod tests {
             self.read.read_line(&mut line).unwrap();
             serde_json::from_str(&line).unwrap()
         }
+        /// The next command, if one comes soon.
+        pub fn poll(&mut self) -> Option<Value> {
+            self.write.set_read_timeout(Some(ms(5))).unwrap();
+            self.read.read_until(b'\n', &mut self.part).ok()?;
+            let line = std::mem::take(&mut self.part);
+            serde_json::from_slice(&line).ok()
+        }
         fn hears_nothing(&mut self) -> bool {
             self.write.set_read_timeout(Some(ms(100))).unwrap();
             let mut line = String::new();
@@ -617,10 +620,10 @@ mod tests {
             assert_eq!(line, "");
             is_silent
         }
-        fn send(&mut self, message: Value) {
+        pub fn send(&mut self, message: Value) {
             writeln!(self.write, "{message}").unwrap();
         }
-        fn answer(&mut self, command: &Value, ok: Value) {
+        pub fn answer(&mut self, command: &Value, ok: Value) {
             self.send(json!({"id": command["id"], "ok": ok}));
         }
         fn shows(&mut self, tab: i64, before: i64) {
@@ -628,7 +631,7 @@ mod tests {
             let channel = self.channel.clone();
             wait_for("the tab did not come up", || channel.is_shown(tab));
         }
-        fn waiting_events(&self) -> usize {
+        pub fn waiting_events(&self) -> usize {
             lock(&self.channel.state).events.len()
         }
     }

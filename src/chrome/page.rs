@@ -8,7 +8,6 @@ use std::time::Instant;
 const LONGEST_TEXT: usize = 4000;
 
 /// Everything in it comes from the page, so it is data and never an instruction.
-#[allow(dead_code)] // Task 5
 #[derive(Debug, Deserialize)]
 pub struct Page {
     pub title: String,
@@ -25,10 +24,10 @@ pub struct Page {
     pub left_out: usize,
 }
 
-#[allow(dead_code)] // Tasks 5 and 8
 #[derive(Debug, Deserialize)]
 pub struct Item {
     /// `<frame>:<node>`, valid as long as the page is not loaded anew.
+    #[allow(dead_code)] // Task 8
     pub r#ref: String,
     pub role: String,
     pub name: String,
@@ -40,7 +39,6 @@ pub struct Item {
     pub secret: bool,
 }
 
-#[allow(dead_code)] // Task 5
 #[derive(Debug, Deserialize)]
 pub struct Frame {
     /// `unknown` if it has no address of its own.
@@ -82,9 +80,9 @@ impl Item {
 }
 
 /// Where to look for a name, and what counts as one there.
+#[allow(dead_code)] // Task 8
 type Way<'a> = (&'a [Item], fn(&Item) -> String);
 
-#[allow(dead_code)] // Task 5
 impl Page {
     /// From the answer to `read`.
     pub fn of(answer: Value) -> Result<Self, String> {
@@ -98,8 +96,17 @@ impl Page {
         Ok(page)
     }
 
+    /// Otherwise it is of a site that is not allowed, or has not answered, and its
+    /// only frame is the page itself.
+    pub fn is_read(&self) -> bool {
+        let is_empty = self.controls.is_empty() && self.texts.is_empty() && self.areas.is_empty();
+        let is_only = self.frames.len() == 1 && !self.frames[0].read;
+        !(is_empty && is_only && self.size == [0, 0])
+    }
+
     /// A control, a text or an area, by its name or exactly as `describe` shows
     /// it, or a field without a name by its value. `Name#2` is the second of several.
+    #[allow(dead_code)] // Task 8
     pub fn find(&self, name: &str) -> Result<&Item, String> {
         let ways: [Way; 8] = [
             (&self.controls, |i| i.name.clone()),
@@ -129,7 +136,6 @@ impl Page {
 }
 
 /// The page as agents see it. `tab` is its number in the list.
-#[allow(dead_code)] // Task 5
 pub fn describe(page: &Page, tab: u32, positions: bool, started: Instant) -> Value {
     let entry = |label: String, item: &Item| match (positions, item.center()) {
         (true, Some([x, y])) => json!([label, x, y]),

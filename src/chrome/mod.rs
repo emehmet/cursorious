@@ -4,6 +4,13 @@ pub mod bridge;
 pub mod channel;
 pub mod host;
 pub mod page;
+pub mod run;
+pub mod sites;
+
+use crate::{consent, server::Told};
+use objc2::rc::autoreleasepool;
+use run::{Args, Ask, Dialogs};
+use serde_json::Value;
 
 /// The name under which the extension asks Chrome for this application.
 pub const HOST: &str = "io.github.emehmet.cursorious";
@@ -16,4 +23,19 @@ pub fn stop() {
     for channel in channel::all() {
         channel.stop();
     }
+}
+
+/// A call with `tab`. The user has allowed Chrome itself by now.
+pub async fn call(told: &Told, args: Args, ticket: u64, ask: Ask) -> Result<Value, String> {
+    let (allowed, client) = (told.allowed.clone(), told.client());
+    let work = move || {
+        let mut allowed = allowed.lock().unwrap_or_else(|e| e.into_inner());
+        allowed.renew(ticket);
+        allowed.all = consent::allow_all();
+        let mut questions = Dialogs { ask, ticket };
+        autoreleasepool(|_| run::call(&mut allowed, &mut questions, &client, &args))
+    };
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| "The call failed unexpectedly.".to_string())?
 }
