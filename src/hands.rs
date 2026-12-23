@@ -140,7 +140,11 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
     let text = |t: &str, max: usize, allowed: &[char]| {
         let refused = |c: char| c.is_control() && !allowed.contains(&c);
         if t.is_empty() || t.chars().count() > max || t.chars().any(refused) {
-            Err(format!("Text must be 1 to {max} characters without line breaks. Use a key step for Return."))
+            let breaks = match allowed.contains(&'\n') {
+                true => "with \\n and \\t as the only control characters. \\n presses Return.",
+                false => "without line breaks. Use a key step for Return.",
+            };
+            Err(format!("Text must be 1 to {max} characters {breaks}"))
         } else {
             Ok(())
         }
