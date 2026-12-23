@@ -1571,17 +1571,18 @@ impl<'a> Hands<'a> {
         show::point(self.pid, at, true);
         self.go(&spot)?;
         sleep(ms(12));
-        for n in 1..=count {
-            if n > 1 {
-                self.page_free()?;
-            }
-            self.front()?;
-            self.sent = true;
-            mouse::press(spot.at(), n)?;
-            sleep(ms(12));
-            mouse::release(spot.at(), n)?;
-            sleep(ms(30));
-        }
+        let send = |is_down, n| match is_down {
+            true => mouse::press(spot.at(), n),
+            false => mouse::release(spot.at(), n),
+        };
+        direct::presses(count, || self.may_press(at), send, |_| 30)
+    }
+    /// Right before the button of the real pointer goes down. A page may have opened a
+    /// frame there since it was looked at.
+    fn may_press(&mut self, at: (f64, f64)) -> Result<(), String> {
+        self.page_point(at)?;
+        self.front()?;
+        self.sent = true;
         Ok(())
     }
 
@@ -1647,7 +1648,9 @@ impl<'a> Hands<'a> {
         if takes_direct(self.pid) {
             show::point(self.pid, at, true);
             self.sent = true;
-            return target.click(spot.at(), count, self.blind);
+            // A frame may have opened there meanwhile, or the user has stopped.
+            let go_on = || self.page_point(at).map(drop);
+            return target.click(spot.at(), count, self.blind, go_on);
         }
         // LibreOffice confirms a press and ignores it.
         let button = found.filter(|c| {
@@ -1780,8 +1783,7 @@ impl<'a> Hands<'a> {
         show::path(path);
         self.go(&spots[0])?;
         sleep(ms(15));
-        self.front()?;
-        self.sent = true;
+        self.may_press(spots[0].at())?;
         mouse::press(spots[0].at(), 1)?;
         sleep(ms(15));
         let mut last = spots[0].at();
@@ -3299,6 +3301,26 @@ mod tests {
             let key = Pressed::of_keys(&keys::parse("a").unwrap());
             let element = hands.page_key(key, || is_free.set(true)).unwrap();
             assert!(element.is_none() && !is_free.get());
+        });
+    }
+
+    #[test]
+    fn a_point_is_looked_at_once_more_right_before_the_real_button() {
+        let has_frame = Cell::new(false);
+        let at = || {
+            let mut there = control("AXGroup", "", None);
+            if has_frame.get() {
+                there.around.insert(0, Some("https://bank.example/".into()));
+            }
+            Some(there)
+        };
+        with_focus(shop(), &|_| panic!("asked"), &at, |hands| {
+            hands.page_point((50.0, 50.0)).unwrap();
+            // This process never comes to the front, so nothing is sent here.
+            let error = hands.may_press((50.0, 50.0)).unwrap_err();
+            assert!(error != window::FRAME && !hands.sent);
+            has_frame.set(true);
+            assert_eq!(hands.may_press((50.0, 50.0)).unwrap_err(), window::FRAME);
         });
     }
 
