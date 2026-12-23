@@ -21,7 +21,8 @@ use std::{
 };
 use url::Url;
 
-pub const QUESTION: &str = "Only the user can answer this question of the page.";
+// The bubble after a download counts as one too. Measured: it was still open after 40 s.
+pub const QUESTION: &str = "Chrome shows something that only the user can answer or close, such as a question of the page or the list of the last downloads.";
 pub const NO_ADDRESS: &str = "The page in this window does not tell its address, so its site cannot be checked and nothing is shown. It may still be loading.";
 pub const NO_PAGE: &str =
     "This window shows neither a page of the web nor a new tab, so it cannot be used.";
