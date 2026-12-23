@@ -239,13 +239,14 @@ async function describe(tab, at, found, isKey, allowed, input) {
   const page = scriptsOf(tab, frame);
   const field = page && (await at.resolve(frame, ownId, page));
 
+  const isStaying = input && input.stays();
   const isExpected = input && at.expect(frame, world, input, isKey ? own : target, inside);
   const guard = field && at.call(frame, askGuard, field);
   const names = [main, ...around].map(one => at.named(frame, one));
   // The last one, so nothing is older than this.
   const rest = at.call(frame, inspect, hit, [list, isKey, x, y, ...closed]);
-  const [isOpen, said, facts, mainNow, ...aroundNow] = await Promise.all([isExpected, guard, rest, ...names]);
-  if (!facts || (input && isOpen !== true)) throw new Error(CHANGED);
+  const [stays, isOpen, said, facts, mainNow, ...aroundNow] = await Promise.all([isStaying, isExpected, guard, rest, ...names]);
+  if (!facts || (input && !(isOpen === true && stays))) throw new Error(CHANGED);
   // It comes from the world of the page, which can answer anything.
   const marks = Array.isArray(said) && said.length === 2 && said.every(one => typeof one === 'boolean') ? said : null;
 
@@ -396,6 +397,8 @@ export async function again(tab, stop, { query, token }, kind, isSame, act) {
   });
   try {
     if (!isSame(token, found.token)) throw new Error(CHANGED);
+    // The page was slow, and may be left before the input is there.
+    while (input && !input.isCertain()) if (!(await input.stays().catch(() => false))) throw new Error(CHANGED);
     return await act({ ...found, input });
   } finally {
     await input?.open();

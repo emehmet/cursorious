@@ -1,6 +1,6 @@
 // The tabs the debugger is attached to.
 import { AHEAD, BINDING, GUARD, OFF, ON, WOULD_ASK } from './guard.js';
-import { ARRIVED, GATE, WORLD } from './gate.js';
+import { ARRIVED, GATE, HOLD, WORLD } from './gate.js';
 import { Told, check, cut, send } from './link.js';
 import { begun, isShown } from './windows.js';
 
@@ -9,9 +9,13 @@ const DEBUGGER = '1.3';
 const SOON = 3000;
 /** Longest wait for a page that may not answer, for example during a dialog. */
 const PATIENCE = 300;
-/** The same for all frames of a page together. */
+/** The same for the frames that come with a page, all together. */
 const FRAMES = 1000;
-const BUSY = 'A part of the page does not answer, so nothing was sent to it. Look again.';
+/** And before an input, for one that is only busy. The gates stay shut longer than this. */
+const BUSY = 3000;
+const busy = site => `A part of the page${site ? ` from ${site}` : ''} does not answer, so nothing was sent to the page. Look again.`;
+/** Until a page that was about to be left is gone, or stays. */
+const LEAVES = 1000;
 const LONGEST_PAYLOAD = 64 * 1024;
 const LONGEST_TEXT = 10_000;
 const MOST_TOLD = 50;
@@ -55,7 +59,7 @@ const newState = tab => ({
   /** The way to its end, once that has begun. */
   leaving: null,
   /** The page itself is `null`, frames with a process of their own have an id. */
-  sessions: new Map([[null, {}]]),
+  sessions: new Map([[null, { waiting: new Set() }]]),
   /** Those of the page's own scripts, with their session, frame and number there. */
   contexts: new Map(),
   /** Frames that are being prepared. */
@@ -77,14 +81,18 @@ const newState = tab => ({
   inputs: new Map(),
   /** Until its end no new frame begins to run. */
   shut: null,
+  /** What shuts a frame meanwhile. */
+  shutting: null,
   timer: 0,
 });
 
 const say = (tab, session, method, params) =>
   chrome.debugger.sendCommand(session ? { tabId: tab, sessionId: session } : { tabId: tab }, method, params);
-/** Measured: what was sent to a frame that goes meanwhile is never answered. So it fails with the frame. */
+/**
+ * Measured: what was sent to a frame that goes meanwhile is never answered. So
+ * it fails with the frame.
+ */
 async function tell({ tab, sessions }, session, method, params) {
-  if (!session) return say(tab, null, method, params);
   const waiting = sessions.get(session)?.waiting;
   if (!waiting) throw new Error('The frame is gone.');
   return new Promise((done, fail) => {
@@ -178,6 +186,26 @@ async function watch(state, session) {
   // It was switched off meanwhile, and perhaps on again with a script of its own.
   else await removeScript(state, session, identifier);
 }
+/** Switches on again what `idle` has switched off. */
+const resume = (state, session) =>
+  Promise.all([focus(state, session, true), watch(state, session), attachFrames(state, session)]);
+/**
+ * A document that comes without a request, for example from the pages Chrome keeps
+ * for going back. It may be older than the attachment. Whoever looks at it asks
+ * for its site, as always.
+ */
+async function takeBack(state, session) {
+  // Measured: its scripts are told of a little later.
+  for (const ms of [0, 50, 200]) {
+    await wait(ms);
+    if (!state.sessions.has(session)) return;
+    const all = await tree(state, session).catch(() => []);
+    await Promise.allSettled([
+      everywhere(state, state.isOn ? `${GUARD}; ${ON}` : GUARD, session),
+      ...all.map(frame => inWorld(state, frame, state.shutting ?? GATE)),
+    ]);
+  }
+}
 const removeScript = (state, session, identifier) =>
   tell(state, session, 'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
 
@@ -224,6 +252,9 @@ async function prepare(state, session, still) {
   if (state.isOn) await focus(state, session, true);
   still();
   await say('Page.enable');
+  // A page that Chrome has loaded ahead would be there without a request.
+  if (!session) await tell(state, null, 'Page.setPrerenderingAllowed', { isAllowed: false }).catch(() => {});
+  still();
   await say('Runtime.enable');
   await say('Runtime.addBinding', { name: BINDING });
   await say('Runtime.addBinding', { name: ARRIVED, executionContextName: WORLD });
@@ -293,11 +324,7 @@ export function attach(tab, stop) {
     try {
       if (before) {
         await Promise.all([...state.sessions].map(async ([session, { isPrepared }]) => {
-          if (!isPrepared) return;
-          const work = Promise.all([
-            focus(state, session, true), watch(state, session), attachFrames(state, session),
-          ]);
-          await (session ? work.catch(() => {}) : work);
+          if (isPrepared) await (session ? resume(state, session).catch(() => {}) : resume(state, session));
         }));
       } else {
         await chrome.debugger.attach({ tabId: tab }, DEBUGGER);
@@ -336,6 +363,7 @@ async function leave(state) {
     dialog && !dialog.isOfUser && answerDialog(state, dialog, false),
     ...failHeld(state),
     guardOff(state),
+    state.main && inWorld(state, { session: null, frame: state.main }, `${GATE}.free()`).catch(() => {}),
   ]);
   await unwatch(state);
   tellAnswered(tab);
@@ -563,10 +591,32 @@ export const pressing = tab => (working(tab).pressedAt = Date.now());
 /** Runs in the world of its own that a frame has. */
 async function inWorld(state, { session, frame }, expression) {
   const { executionContextId } = await tell(state, session, 'Page.createIsolatedWorld', { frameId: frame, worldName: WORLD });
-  const params = { expression, contextId: executionContextId, returnByValue: true };
+  return inContext(state, { session, context: executionContextId }, expression);
+}
+async function inContext(state, { session, context }, expression) {
+  const params = { expression, contextId: context, returnByValue: true };
   const { result, exceptionDetails } = await tell(state, session, 'Runtime.evaluate', params);
   if (exceptionDetails) throw new Error('The gate does not answer.');
   return result?.value;
+}
+
+/** One that waits for its guard cannot get any input yet. */
+const isRunning = (state, { session }) => {
+  const { isPrepared, isWaiting } = state.sessions.get(session) ?? {};
+  return isPrepared || !isWaiting;
+};
+/** Fails with the site of a frame that does not answer in time. */
+async function inTime(state, late, frames, work) {
+  const missing = new Set(frames);
+  const all = Promise.all(frames.map(async frame => {
+    const answer = await work(frame).catch(() => null);
+    missing.delete(frame);
+    return answer;
+  }));
+  const answers = await Promise.race([all, late]);
+  if (answers) return answers;
+  const url = web([...missing].find(({ session }) => session)?.url ?? '');
+  throw new Told(busy(url && new URL(url).origin));
 }
 
 /**
@@ -576,20 +626,37 @@ async function inWorld(state, { session, frame }, expression) {
  */
 export async function shut(tab, kind) {
   const state = working(tab);
+  const late = wait(BUSY).then(() => null);
+  for (let tries = 0; ; tries++) {
+    // Only then the others are shut, as the user cannot press anything there meanwhile.
+    const frames = (await allFrames(state)).filter(one => isRunning(state, one));
+    const sessions = [...new Map(frames.map(one => [one.session, one])).values()];
+    await inTime(state, late, sessions, ({ session }) => tell(state, session, 'Runtime.evaluate', { expression: '0' }));
+    const input = await shutOnce(state, kind, late);
+    // The next page may be there at any moment, and what is sent would go to it.
+    if (input.left >= LEAVES) return input;
+    await input.open();
+    if (tries === 2) throw new Error('changed');
+    await wait(LEAVES - input.left);
+  }
+}
+async function shutOnce(state, kind, late) {
   const number = ++numbers;
-  const input = { from: null, isRight: undefined, isSaid: null };
+  const input = { from: null, isRight: undefined, isWritten: false, isSaid: null };
   const isSaid = new Promise(done => (input.isSaid = done));
   state.inputs.set(number, input);
   let goOn;
   state.shut = new Promise(done => (goOn = done));
-  const shutting = `${GATE}.shut(${number}, ${JSON.stringify(kind)})`;
+  const shutting = (state.shutting = `${GATE}.shut(${number}, ${JSON.stringify(kind)})`);
   const scripts = [];
   let all = [];
+  let left = 0;
   let isOver = false;
 
   const open = async () => {
     isOver = true;
     state.inputs.delete(number);
+    if (state.shutting === shutting) state.shutting = null;
     goOn();
     const openIn = frames => Promise.allSettled(frames.map(frame => inWorld(state, frame, `${GATE}.open(${number})`)));
     const removed = scripts.map(([session, script]) => script.then(({ identifier }) => removeScript(state, session, identifier)));
@@ -600,16 +667,19 @@ export async function shut(tab, kind) {
   };
   /** Frames come and go, so one that fails is looked for once more. */
   const shutAll = async mayFail => {
-    // One that waits for its guard cannot get any input yet.
-    const isRunning = ({ session }) => {
-      const { isPrepared, isWaiting } = state.sessions.get(session) ?? {};
-      return isPrepared || !isWaiting;
-    };
-    all = (await allFrames(state)).filter(isRunning);
-    const done = await Promise.all(all.map(frame => inWorld(state, frame, shutting).catch(() => false)));
-    if (isOver || done.every(isShut => isShut === true)) return;
+    all = (await allFrames(state)).filter(one => isRunning(state, one));
+    // Each gives how long ago its document was about to be left.
+    const done = await inTime(state, late, all, frame => inWorld(state, frame, shutting));
+    left = done[0];
+    if (isOver || done.every(ago => typeof ago === 'number')) return;
     if (!mayFail) throw new Error('changed');
     await shutAll(false);
+  };
+  /** Whether the page stays until what is sent now is there, and since when that is known. */
+  let since = 0;
+  const stays = async () => {
+    since = Date.now();
+    return (await inWorld(state, all[0], `${GATE}.stays(${number})`)) === true;
   };
   try {
     // First for the documents that are still to come, so that none is left out.
@@ -617,33 +687,42 @@ export async function shut(tab, kind) {
       const script = tell(state, session, 'Page.addScriptToEvaluateOnNewDocument', { source: shutting, worldName: WORLD });
       scripts.push([session, script]);
     }
-    const work = Promise.allSettled(scripts.map(([, script]) => script)).then(() => shutAll(true));
-    work.catch(() => {});
-    const isLate = await Promise.race([work.then(() => false), wait(FRAMES).then(() => true)]);
-    if (isLate) throw new Told(BUSY);
+    await inTime(state, late, scripts, ([, script]) => script);
+    await shutAll(true);
   } catch (error) {
     await open();
     throw error;
   }
+  const arrived = async ms => {
+    await Promise.race([isSaid, wait(ms)]);
+    return input.isRight;
+  };
   return {
-    number, open,
+    number, open, left, stays,
+    /** Half of that time is for the way to the page. */
+    isCertain: () => Date.now() - since < HOLD / 2,
     /** Only what this context says of its own counts as a yes. */
     from: (session, context) => (input.from = { session, context }),
     /** True or false, or undefined if nothing came in time. */
-    async arrived(ms) {
-      await Promise.race([isSaid, wait(ms)]);
-      return input.isRight;
+    arrived,
+    /** The same after all of a key or a text. The page may have sent the keyboard on before it was written. */
+    async ended(ms) {
+      if (!(await arrived(ms))) return input.isRight;
+      // What was said until now is here before the answer to this. The page may be gone by then.
+      const isThere = await Promise.race([inContext(state, input.from, `${GATE}.isThere(${number})`).catch(() => null), wait(ms)]);
+      return input.isRight && (kind !== 'text' || input.isWritten || isThere === true);
     },
   };
 }
 /** A no counts from anywhere, and stays. */
 function hearArrival(state, session, payload, context) {
-  const { number, isRight } = JSON.parse(payload);
+  const { number, isRight, isWritten } = JSON.parse(payload);
   const input = state.inputs.get(number);
   if (!input) return;
   const { from } = input;
   const isItsOwn = from?.session === session && from.context === context;
   input.isRight = input.isRight !== false && isRight === true && isItsOwn;
+  input.isWritten ||= isWritten === true && isItsOwn;
   input.isSaid();
 }
 
@@ -685,10 +764,11 @@ const on = {
     if (name === BINDING) hear(state, session, payload, executionContextId);
     if (name === ARRIVED) hearArrival(state, session, payload, executionContextId);
   },
-  'Page.frameNavigated'(state, session, { frame }) {
+  'Page.frameNavigated'(state, session, { frame, type }) {
     if (!session && !frame.parentId) state.main = frame.id;
     const mine = state.sessions.get(session);
     if (session && mine?.frame === frame.id) mine.url = frame.url;
+    if (type === 'BackForwardCacheRestore') takeBack(state, session);
   },
   'Page.javascriptDialogOpening'(state, session, { type, message }) {
     const text = cut(String(message), LONGEST_TEXT);

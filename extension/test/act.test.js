@@ -180,14 +180,14 @@ test('without a gate that is shut nothing is sent, and it is opened again', asyn
   await open();
   const { ok } = await aim();
   calls.length = 0;
-  page.isShut = false;
+  page.left = null;
   assert.deepEqual(await ask('press', { tab: 7, aim: ok.token, count: 1 }), { error: 'changed' });
   assert.deepEqual(inputs(), []);
   assert.equal(gates().at(-1)[0], 'open');
   // A page that stands still.
   const evaluate = answers['Runtime.evaluate'];
   answers['Runtime.evaluate'] = params => (/\.shut\(/.test(params.expression) ? new Promise(() => {}) : evaluate(params));
-  assert.match((await ask('press', { tab: 7, aim: ok.token, count: 1 })).error, /does not answer, so nothing was sent/);
+  assert.match((await ask('press', { tab: 7, aim: ok.token, count: 1 }, 5000)).error, /does not answer, so nothing was sent/);
   assert.deepEqual(inputs(), []);
 });
 
@@ -244,10 +244,10 @@ test('text goes only where the keyboard was', async () => {
   Object.assign(page.facts, { isInput: true, editable: true });
   const { ok } = await aim({ focus: true });
   const insert = text => ask('insert', { tab: 7, aim: ok.token, text });
-  assert.deepEqual(await insert('Ada'), { ok: { sure: true } });
+  assert.deepEqual(await insert('Ada'), { ok: { sure: true, value: 'Ada' } });
   // Suggestions are no other field.
   Object.assign(page, { item: 8, name: 'Ada Lovelace' });
-  assert.deepEqual(await insert(' L'), { ok: { sure: true } });
+  assert.deepEqual(await insert(' L'), { ok: { sure: true, value: 'Ada L' } });
   assert.equal(page.value, 'Ada L');
   assert.ok((await insert('x'.repeat(201))).error);
   for (const change of [() => (page.hit = 6), () => (page.loader = 'L2'), () => (page.marks = [true, false]), () => (page.facts.editable = false)]) {
@@ -260,6 +260,140 @@ test('text goes only where the keyboard was', async () => {
   }
 });
 
+test('what a field makes of a text is told, unless it is secret', async () => {
+  await open();
+  const insert = async change => {
+    begin();
+    Object.assign(page.facts, { isInput: true, editable: true });
+    change?.();
+    const { ok } = await aim({ focus: true });
+    return (await ask('insert', { tab: 7, aim: ok.token, text: '1234567' })).ok;
+  };
+  const becomes = value => () => (page.asked = name => name === 'valueOf' && (page.value = value));
+  assert.deepEqual(await insert(becomes('1,234,567')), { sure: true, value: '1,234,567' });
+  assert.deepEqual(await insert(becomes('')), { sure: true, value: '' });
+  // The page has made a password of it, or it is too long to be told as a whole.
+  assert.deepEqual(await insert(becomes(null)), { sure: true, value: null });
+  assert.deepEqual(await insert(becomes('x'.repeat(5000))), { sure: true, value: null });
+  assert.deepEqual(await insert(() => (page.facts.secret = true)), { sure: true, value: null });
+  // It has sent the keyboard on, after it was written or before.
+  assert.equal((await insert(() => (page.keyboard = null))).sure, true);
+  assert.equal((await insert(() => Object.assign(page, { keyboard: null, isWritten: false }))).sure, false);
+  // An editor that writes everything itself.
+  assert.equal((await insert(() => (page.isWritten = false))).sure, true);
+});
+
+test('a key that the page sends elsewhere is not told as typed', async () => {
+  await open();
+  const { ok } = await aim({ focus: true });
+  const evaluate = answers['Runtime.evaluate'];
+  answers['Runtime.evaluate'] = params => {
+    const [, isThere, number] = /\.(isThere)\((\d+)/.exec(params.expression) ?? [];
+    // It has arrived, and then the page has moved the keyboard. That is told a little later.
+    const payload = JSON.stringify({ number: Number(number), isRight: false });
+    if (isThere) happens(7, 'Runtime.bindingCalled', { name: 'cursoriousArrived', executionContextId: 9, payload });
+    return evaluate(params);
+  };
+  assert.deepEqual(await ask('key', { tab: 7, aim: ok.token, key: 'a' }), { ok: { sure: false } });
+});
+
+test('a page that is being left gets no input until it is clear where it goes', async () => {
+  await open();
+  const { ok } = await aim();
+  const press = () => ask('press', { tab: 7, aim: ok.token, count: 1 }, 5000);
+  page.left = 700;
+  page.asked = name => name === 'find' && (page.left = 5000);
+  const from = Date.now();
+  const pressed = press();
+  await until('it is opened again', () => gates().at(-1)?.[0] === 'open');
+  assert.deepEqual(inputs(), []);
+  page.left = 1000;
+  assert.deepEqual(await pressed, { ok: { sure: true } });
+  assert.ok(Date.now() - from >= 300);
+  // One that is left again and again.
+  calls.length = 0;
+  page.left = 950;
+  assert.deepEqual(await press(), { error: 'changed' });
+  assert.deepEqual(inputs(), []);
+  // One that is left while it is looked at, at once or because that takes long.
+  for (const ms of [0, 200]) {
+    Object.assign(page, { left: 1e6, stays: ms > 0 });
+    const evaluate = answers['Runtime.callFunctionOn'];
+    answers['Runtime.callFunctionOn'] = async params => {
+      if (ms && /^function askGuard/.test(params.functionDeclaration)) {
+        await new Promise(done => setTimeout(done, ms));
+        page.stays = false;
+      }
+      return evaluate(params);
+    };
+    assert.deepEqual(await press(), { error: 'changed' }, `${ms} ms`);
+    assert.deepEqual(inputs(), []);
+    answers['Runtime.callFunctionOn'] = evaluate;
+  }
+});
+
+/** The page answers, and this frame as `work` says. */
+const sessionAnswers = work => {
+  for (const method of ['Page.getFrameTree', 'Page.createIsolatedWorld', 'Runtime.evaluate', 'Page.addScriptToEvaluateOnNewDocument']) {
+    const answer = answers[method];
+    answers[method] = (params, tab, session) => (session === 's' ? work(method, () => answer?.(params, tab, session)) : answer?.(params, tab, session)) ?? {};
+  }
+};
+
+test('a busy frame is waited for, and named if it takes too long', async () => {
+  await open();
+  const url = 'https://busy.example/x?secret';
+  happens(7, 'Target.attachedToTarget', { sessionId: 's', targetInfo: { type: 'iframe', targetId: 's', url } });
+  await until('it is prepared', isRunning('s'));
+  const { ok } = await aim();
+  const press = () => ask('press', { tab: 7, aim: ok.token, count: 1 }, 5000);
+  let until0 = Infinity;
+  const isBusy = async (method, answer) => {
+    while (Date.now() < until0) await new Promise(done => setTimeout(done, 10));
+    return method === 'Page.getFrameTree'
+      ? { frameTree: { frame: { id: 's', url, securityOrigin: 'https://busy.example', loaderId: 'S' } } }
+      : answer();
+  };
+  sessionAnswers(isBusy);
+  let from = Date.now();
+  const { error } = await press();
+  assert.match(error, /from https:\/\/busy\.example does not answer, so nothing was sent/);
+  const time = Date.now() - from;
+  assert.ok(time >= 2900 && time < 4000, `${time}`);
+  assert.deepEqual(inputs(), []);
+  // Nobody was kept from pressing anything there meanwhile.
+  assert.deepEqual(gates().filter(([what]) => what === 'shut'), []);
+  from = Date.now();
+  until0 = from + 1500;
+  assert.deepEqual(await press(), { ok: { sure: true } });
+  assert.ok(Date.now() - from >= 1500);
+  assert.ok(gates().some(([what, session]) => what === 'shut' && session === 's'));
+});
+
+test('a page that comes back without a request gets its guard and its gate', async () => {
+  await open();
+  const { ok } = await aim();
+  const back = () => happens(7, 'Page.frameNavigated', { frame: { id: 'main 7', url: `${SITE}/old` }, type: 'BackForwardCacheRestore' });
+  const said = part => calls.some(c => c.method === 'Runtime.evaluate' && c.params.expression.includes(part));
+  calls.length = 0;
+  back();
+  await until('both are there', () => said('function guard(') && said('function gate('));
+  // While an input is on its way the gate is shut at once.
+  const answer = answers['Input.dispatchMouseEvent'];
+  let shuts;
+  answers['Input.dispatchMouseEvent'] = async params => {
+    if (params.type === 'mousePressed') {
+      const count = () => gates().filter(([what]) => what === 'shut').length;
+      shuts = count();
+      back();
+      await until('it is shut', () => count() > shuts);
+    }
+    return answer(params);
+  };
+  await ask('press', { tab: 7, aim: ok.token, count: 1 });
+  assert.ok(shuts);
+});
+
 test('a field is filled in parts, each after a look at the keyboard', async () => {
   await open();
   Object.assign(page.facts, { isInput: true, editable: true });
@@ -268,7 +402,11 @@ test('a field is filled in parts, each after a look at the keyboard', async () =
   assert.deepEqual(await set(text), { ok: { value: text } });
   assert.deepEqual(inputs().map(p => p.text.length), [199, 200, 52]);
   page.value = '';
-  page.asked = name => name === 'holds' && (page.hit = 6);
+  const answer = answers['Input.insertText'];
+  answers['Input.insertText'] = params => {
+    answer(params);
+    page.hit = 6;
+  };
   assert.match((await set(text)).error, /only a part/);
   assert.equal(page.value.length, 199);
   begin();

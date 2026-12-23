@@ -2,7 +2,7 @@
 // first, see aim.js. After the application has decided, the input goes there only
 // if nothing about it has changed.
 import { CHANGED, again, look, redrawn } from './aim.js';
-import { choose, hasKeyboard, holds, setValue, takeKeyboard, valueOf } from './inspect.js';
+import { choose, hasKeyboard, setValue, takeKeyboard, valueOf } from './inspect.js';
 import { keyOf } from './keys.js';
 import { Told, check } from './link.js';
 import { command, pressing } from './tabs.js';
@@ -15,6 +15,8 @@ const BESIDE = [-1, -1];
 const ARRIVES = 300;
 /** Of a text, before the field is looked at again. */
 const PART = 200;
+/** What `valueOf` gives of one. */
+const LONGEST_VALUE = 5000;
 const TWICE = 'It changed after the first click, so there was no second one. Look again.';
 const NO_FIELD = 'This is neither a text field nor a list with options. Press it instead.';
 const NO_OPTION = 'There is not exactly one option with this text. Look again.';
@@ -109,7 +111,7 @@ export async function key({ tab, aim: number, key: combo, stop }) {
 const strike = (tab, stop, { frame, input }, params) =>
   sending(tab, stop, async () => {
     await stroke(tab, frame, params, stop);
-    return input.arrived(ARRIVES);
+    return input.ended(ARRIVES);
   });
 async function stroke(tab, frame, params, stop) {
   await command(tab, frame, 'Input.dispatchKeyEvent', { type: params.text ? 'keyDown' : 'rawKeyDown', ...params });
@@ -118,21 +120,29 @@ async function stroke(tab, frame, params, stop) {
   await command(tab, frame, 'Input.dispatchKeyEvent', { type: 'keyUp', ...up });
 }
 
-/** Types where the keyboard is, without line breaks. */
+/**
+ * Types where the keyboard is, without line breaks. Many fields change what is
+ * typed, so the answer only brings what the field holds then, if that is no secret.
+ */
 export async function insert({ tab, aim: number, text, stop }) {
   if (typeof text !== 'string' || text.length > PART) throw new Error(`Text comes in parts of ${PART} characters.`);
-  return { sure: await put(tab, stop, aimedAt(tab, number).token, text) };
+  return put(tab, stop, aimedAt(tab, number).token, text);
 }
 /**
  * One part of a text, for the field of this token and only while it has the
  * keyboard. That is looked for from the page down through all frames.
  */
 const put = (tab, stop, token, text) =>
-  again(tab, stop, { query: { focus: true }, token }, 'text', isSameField, ({ frame, hit, call, input }) =>
-    sending(tab, stop, async () => {
+  again(tab, stop, { query: { focus: true }, token }, 'text', isSameField, async ({ frame, hit, element, call, input }) => {
+    const sure = await sending(tab, stop, async () => {
       await command(tab, frame, 'Input.insertText', { text });
-      return (await input.arrived(ARRIVES)) && call(frame, holds, hit, [text]);
-    }));
+      return input.ended(ARRIVES);
+    });
+    const mayTell = sure && element.secret === false;
+    const value = mayTell ? await call(frame, valueOf, hit).catch(() => null) : null;
+    // Of a longer one the end is missing.
+    return { sure, value: value?.length < LONGEST_VALUE ? value : null };
+  });
 
 /** Replaces what a field holds, or chooses an option. Gives what it holds then. */
 export async function set({ tab, aim: number, text, stop }) {
@@ -159,7 +169,7 @@ export async function set({ tab, aim: number, text, stop }) {
       await again(tab, stop, { query: { focus: true }, token }, 'key', isSameField, clear);
     }
     for (const [i, part] of partsOf(text).entries()) {
-      const sure = await put(tab, stop, token, part).catch(error => {
+      const { sure } = await put(tab, stop, token, part).catch(error => {
         check(stop);
         throw i ? new Told(PARTLY) : error;
       });

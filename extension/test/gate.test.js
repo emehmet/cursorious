@@ -1,0 +1,321 @@
+// The gate alone, in a page of a few elements that behaves like Chrome when it
+// gets input. What Chrome really does is measured in tests/chrome/hostile.js.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+const { gate, HOLD = 0 } = await import(process.env.GATE ?? '../gate.js');
+
+class Listens {
+  all = [];
+  addEventListener(type, f) {
+    if (!this.all.some(one => one.type === type && one.f === f)) this.all.push({ type, f });
+  }
+  hears(event) {
+    for (const { type, f } of this.all) if (type === event.type && !event.isStopped) f(event);
+  }
+}
+class HTMLElement extends Listens {
+  constructor(root, parent = null, { shadow = null, isEdited = false, ...more } = {}) {
+    super();
+    Object.assign(this, { root, parent, shadow, isEdited, value: '', ...more });
+  }
+  focus() {
+    chrome.focus(this);
+  }
+}
+class HTMLInputElement extends HTMLElement {}
+class ShadowRoot extends Listens {
+  active = null;
+  constructor(host) {
+    super();
+    this.host = host;
+  }
+  getSelection = () => ({ anchorNode: this.at ?? null });
+}
+Object.assign(globalThis, { HTMLElement, HTMLInputElement, HTMLTextAreaElement: class {}, HTMLSelectElement: class {}, ShadowRoot });
+globalThis.InputEvent = class {};
+
+const document = { active: null, hit: null };
+let window;
+const own = node => node.root === document;
+const hostOf = node => (own(node) ? null : node.root.host);
+/** Who hears of something at this node, from the outside in, and what it is called there. */
+const pathOf = node => {
+  const path = [];
+  for (let one = node; one; one = one.parent ?? hostOf(one)) {
+    path.push(one);
+    if (!one.parent && one.root instanceof ShadowRoot) path.push(one.root);
+  }
+  return path;
+};
+const topmost = node => (own(node) ? node : topmost(hostOf(node)));
+
+const said = [];
+/** What Chrome does. `onPage` is what the page does when it hears of an event. */
+const chrome = {
+  onPage: () => {},
+  isPassive: false,
+  send(type, node, more = {}) {
+    const event = Object.assign(new InputEvent(), {
+      type, isTrusted: true, timeStamp: performance.now(), detail: 0, eventPhase: 1, defaultPrevented: false, isStopped: false,
+      target: topmost(node),
+      composedPath: () => pathOf(topmost(node)),
+      preventDefault: () => chrome.isPassive || (event.defaultPrevented = true),
+      stopImmediatePropagation: () => (event.isStopped = true),
+      ...more,
+    });
+    window.hears(event);
+    if (!event.isStopped) {
+      chrome.isPassive = !!chrome.promises;
+      chrome.onPage(event);
+      chrome.isPassive = false;
+    }
+    event.eventPhase = 0;
+    return !event.defaultPrevented;
+  },
+  focused: () => {
+    let node = document.active;
+    for (let root = node.shadow; root?.active; root = node.shadow) node = root.active;
+    return node;
+  },
+  focus(node) {
+    const before = chrome.focused();
+    const event = { type: 'blur', isTrusted: true, target: before };
+    // Nobody outside hears of what only moves inside of a shadow root.
+    const outside = pathOf(node);
+    const hearing = pathOf(before).filter(one => one instanceof ShadowRoot).filter(one => !outside.includes(one) || one === before.root);
+    chrome.moving = node;
+    if (before === node) return;
+    if (topmost(before) !== topmost(node)) window.hears(event);
+    hearing.forEach(root => root.hears(event));
+    if (chrome.moving !== node) return;
+    for (let one = node; one; one = hostOf(one)) one.root.active = one;
+    if (node.shadow) node.shadow.active = null;
+    document.at = own(node) ? node : hostOf(node).parent ?? {};
+    pathOf(node).filter(one => one instanceof ShadowRoot).forEach(root => root.hears({ type: 'focus', isTrusted: true, target: node }));
+  },
+  /** As `Input.insertText` does it: it writes where the keyboard is at the end. */
+  write(text) {
+    for (const type of ['beforeinput', 'textInput']) if (!chrome.send(type, chrome.focused())) return;
+    const node = chrome.focused();
+    node.value += text;
+    chrome.send('input', node);
+  },
+  type(text) {
+    if (chrome.send('keydown', chrome.focused()) && chrome.send('keypress', chrome.focused())) chrome.write(text);
+    chrome.send('keyup', chrome.focused());
+  },
+};
+
+const later = (work, ms) => setTimeout(work, ms).unref();
+
+function page() {
+  window = new Listens();
+  window.top = window;
+  window.getSelection = () => ({ anchorNode: document.at });
+  said.length = 0;
+  Object.assign(chrome, { onPage: () => {}, promises: false });
+  const world = { cursoriousArrived: text => said.push(JSON.parse(text)) };
+  const contains = (one, other) => !!other && (one === other || contains(one, other.parent));
+  const dom = () => ({
+    rootOf: node => node.root, activeOf: root => root.active, hitIn: root => root.hit ?? null, contains,
+    shadowOf: node => (node.shadow?.isOpen ? node.shadow : null), editedOf: node => node.isEdited, bodyOf: () => null, topOf: () => null,
+  });
+  // Every page has a world of its own.
+  const names = ['globalThis', 'window', 'document', 'setTimeout', 'dom', 'hold'];
+  const state = new Function(...names, `return (${gate})(dom, hold)`)(world, window, document, later, dom, HOLD);
+  const body = new HTMLElement(document);
+  document.active = body;
+  return {
+    state, body,
+    field: (parent = body, type = 'text') => new HTMLInputElement(parent.root ?? parent, parent.root ? parent : null, { type }),
+    editor: () => new HTMLElement(document, body, { isEdited: true }),
+    /** Something with a shadow root, and a field in it. */
+    inside: (parent, isOpen, type = 'password') => {
+      const host = parent.isEdited && parent.isHost ? parent : new HTMLElement(document, parent, { isEdited: true });
+      host.shadow = Object.assign(new ShadowRoot(host), { isOpen });
+      return new HTMLInputElement(host.shadow, null, { type });
+    },
+  };
+}
+/** Shuts it for an input, names the node and acts. Gives what was said at the end. */
+let numbers = 0;
+function during(state, kind, node, act, inside = null) {
+  const number = ++numbers;
+  state.shut(number, kind);
+  if (node) assert.equal(state.expect(number, node, inside), true);
+  act();
+  const mine = said.filter(one => one.number === number);
+  const isThere = state.isThere?.(number);
+  state.open(number);
+  return mine.length ? !mine.some(one => !one.isRight) && (kind === 'press' || mine.at(-1).isWritten || isThere) : null;
+}
+
+const PHASES = ['keydown', 'keypress', 'beforeinput', 'textInput'];
+const KINDS = { text: () => chrome.write('geheim'), key: () => chrome.type('a') };
+
+for (const [kind, act] of Object.entries(KINDS)) {
+  test(`no ${kind} follows the keyboard into a password, whenever it goes there`, () => {
+    for (const where of ['beside the editor', 'in the editor', 'in an open root', 'in a closed root', 'from a field', 'from a field in the same root']) {
+      for (const promises of [false, true]) {
+        for (const phase of kind === 'text' ? PHASES.slice(2) : PHASES) {
+          const { state, body, field, editor, inside } = page();
+          let own = where.startsWith('from') ? field() : editor();
+          let password = where.startsWith('in a') ? inside(own, where === 'in an open root') : field(where === 'in the editor' ? own : body, 'password');
+          if (where === 'from a field in the same root') {
+            password = inside(body, false);
+            own = field(password.root);
+          }
+          chrome.focus(own);
+          chrome.promises = promises;
+          chrome.onPage = ({ type }) => type === phase && chrome.focus(password);
+          const isSure = during(state, kind, own, act);
+          const what = `${where}, ${phase}${promises ? ', promises not to prevent' : ''}`;
+          assert.equal(password.value, '', what);
+          assert.equal(isSure, false, what);
+        }
+      }
+    }
+  });
+}
+
+test('nor does one that was there before the input', () => {
+  for (const isOpen of [true, false]) {
+    const { state, editor, inside } = page();
+    const own = editor();
+    own.isHost = true;
+    const password = inside(own, isOpen);
+    chrome.focus(own);
+    const isSure = during(state, 'text', own, () => {
+      chrome.focus(password);
+      chrome.write('geheim');
+    }, own.shadow);
+    assert.deepEqual([password.value, isSure], ['', false]);
+  }
+});
+
+test('a shadow root that comes only then gets nothing before the page writes', () => {
+  const { state, editor, inside } = page();
+  const own = editor();
+  own.isHost = true;
+  chrome.focus(own);
+  let password;
+  chrome.onPage = ({ type }) => {
+    if (type !== 'beforeinput') return;
+    password = inside(own, false);
+    chrome.focus(password);
+  };
+  assert.equal(during(state, 'text', own, () => chrome.write('geheim')), false);
+  assert.equal(password.value, '');
+});
+
+test('a field that becomes a password gets nothing any more', () => {
+  const { state, field } = page();
+  const own = field();
+  chrome.focus(own);
+  chrome.onPage = ({ type }) => type === 'beforeinput' && (own.type = 'password');
+  assert.equal(during(state, 'text', own, () => chrome.write('geheim')), false);
+  assert.equal(own.value, '');
+});
+
+test('what a field does with a text is its own affair', () => {
+  for (const [what, script] of [
+    ['nothing', () => {}],
+    ['changes it', (event, own) => event.type === 'input' && (own.value = '1,234')],
+    ['empties itself', (event, own) => event.type === 'input' && (own.value = '')],
+    ['sends the keyboard on', (event, own, next) => event.type === 'input' && chrome.focus(next)],
+    ['writes it itself and sends the keyboard on', (event, own, next) => {
+      if (event.type !== 'beforeinput') return;
+      event.preventDefault();
+      own.value += 'x';
+      chrome.focus(next);
+    }],
+  ]) {
+    for (const [kind, act] of Object.entries(KINDS)) {
+      const { state, field } = page();
+      const [own, next] = [field(), field()];
+      chrome.focus(own);
+      chrome.onPage = event => script(event, own, next);
+      assert.equal(during(state, kind, own, act), true, `${what}, ${kind}`);
+      assert.equal(next.value, '');
+    }
+  }
+});
+
+test('what can only be the user’s goes on everywhere', () => {
+  for (const isNamed of [true, false]) {
+    const { state, field } = page();
+    const [own, other] = [field(), field()];
+    chrome.focus(other);
+    const heard = [];
+    chrome.onPage = ({ type, detail }) => heard.push(`${type}${detail || ''}`);
+    document.hit = other;
+    during(state, 'press', isNamed && own, () => chrome.type('a'));
+    assert.deepEqual(heard.splice(0), ['keydown', 'keypress', 'beforeinput', 'textInput', 'input', 'keyup']);
+    assert.equal(other.value, 'a');
+    for (const kind of ['key', 'text']) {
+      during(state, kind, isNamed && own, () => {
+        for (const type of ['pointermove', 'pointerdown', 'pointerup']) chrome.send(type, other);
+        chrome.send('click', other, { detail: 1 });
+        // This one comes of a key, for example one that a button has for itself.
+        chrome.send('click', other);
+      });
+      assert.deepEqual(heard.splice(0), ['pointermove', 'pointerdown', 'pointerup', 'click1']);
+    }
+    during(state, 'press', isNamed && own, () => chrome.send('pointerdown', other));
+    assert.deepEqual(heard, []);
+  }
+});
+
+test('Return in a field presses the button of its form', () => {
+  const { state, field } = page();
+  const [own, button, other] = [field(), field(), field()];
+  own.form = button.form = {};
+  chrome.focus(own);
+  const heard = [];
+  chrome.onPage = ({ type, target }) => type === 'click' && heard.push(target);
+  assert.equal(during(state, 'key', own, () => {
+    chrome.send('keydown', own);
+    chrome.send('click', button);
+  }), true);
+  during(state, 'key', own, () => chrome.send('click', other));
+  assert.deepEqual(heard, [button]);
+});
+
+test('a picture with the name of a method does not make the gate hang', () => {
+  const { state, field } = page();
+  const [own, other] = [field(), field()];
+  document.host = field();
+  chrome.focus(other);
+  assert.equal(during(state, 'text', own, () => chrome.write('x')), false);
+  delete document.host;
+});
+
+test('a page is not left before an input that is on its way is here', async () => {
+  const { state, field } = page();
+  const own = field();
+  chrome.focus(own);
+  const leave = () => {
+    const from = performance.now();
+    chrome.send('beforeunload', own);
+    return performance.now() - from;
+  };
+  // Nothing is on its way.
+  assert.ok(leave() < HOLD / 2);
+  assert.equal(state.shut(1000, 'key'), 0, 'it is just being left');
+  state.open(1000);
+  await new Promise(done => setTimeout(done, 60));
+  const since = state.shut(1001, 'key');
+  assert.ok(since >= 40 && since < 1000, since);
+  assert.ok(state.stays(1001) && state.expect(1001, own, null));
+  const time = leave();
+  assert.ok(time >= HOLD && time < HOLD * 3, time);
+  assert.ok(!state.stays(1001));
+  state.open(1001);
+  // Once it is here nobody waits.
+  state.shut(1002, 'key');
+  state.expect(1002, own, null);
+  chrome.send('keydown', own);
+  assert.ok(leave() < HOLD / 2);
+  state.open(1002);
+});

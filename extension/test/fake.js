@@ -117,8 +117,8 @@ attached.clear();
 
 /** Lets everything run that does not wait for a timer. */
 export const settle = () => new Promise(done => setImmediate(() => setImmediate(done)));
-export async function until(what, isThere) {
-  const end = Date.now() + 2500;
+export async function until(what, isThere, ms = 2500) {
+  const end = Date.now() + ms;
   while (!isThere()) {
     assert.ok(Date.now() < end, `never happened: ${what}`);
     await new Promise(done => setTimeout(done, 5));
@@ -143,12 +143,12 @@ export async function start() {
 }
 
 /** One command. Its answer without the id, once it is there. */
-export async function ask(cmd, fields = {}) {
+export async function ask(cmd, fields = {}, ms) {
   const id = ++ids;
   const from = port;
   from.onMessage.fire({ id, stop: 0, cmd, ...fields });
   let answer;
-  await until(`an answer to ${cmd}`, () => (answer = sent.find(m => m.id === id)));
+  await until(`an answer to ${cmd}`, () => (answer = sent.find(m => m.id === id)), ms);
   const { id: _, ...rest } = answer;
   return rest;
 }

@@ -2,4 +2,5 @@
 import './link.test.js';
 import './tabs.test.js';
 import './read.test.js';
+import './gate.test.js';
 import './act.test.js';

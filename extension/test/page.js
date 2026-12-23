@@ -7,13 +7,15 @@ const NODE = 5;
 /**
  * What Chrome says of it. A test changes this, also between two commands. `hit`
  * is the node on top, `facts` what `inspect` finds and `arrives` where the gate
- * sees the input: true, false or null for nowhere. `from` is the context that says so.
+ * sees the input: true, false or null for nowhere. `from` is the context that says so,
+ * and `isWritten` whether a text has been written. `left` is how long ago the page was
+ * about to be left. Then the gate gives null, or false for `stays`, if it is not shut.
  */
 export const page = {};
 export function begin(tab = 7) {
   Object.assign(page, {
     hit: NODE, loader: 'L1', role: 'button', name: 'Save', item: null, leaves: false, around: [], marks: [false, false],
-    arrives: true, from: 9, isShut: true, rect: [10, 20, 100, 40], isReached: true, url: `${SITE}/`, frame: null, keyboard: true, value: '',
+    arrives: true, from: 9, left: 1e6, stays: true, isWritten: true, rect: [10, 20, 100, 40], isReached: true, url: `${SITE}/`, frame: null, keyboard: true, value: '',
     facts: {
       tag: 'button', isEditor: false, isLabel: false, isInput: false, isLost: false, opens: null, takes: 'text', isDisabled: false,
       editable: false, canvas: false, href: null, action: null, submits: false, search: false, download: false, secret: false,
@@ -31,14 +33,13 @@ export function begin(tab = 7) {
     inspect: ([known]) => ({ result: known.objectId ? { value: page.facts } : { objectId: 'list' } }),
     askGuard: () => ({ result: { value: page.marks } }),
     expect: ([number]) => ({ result: { value: number.value === shut && !!(expected = shut) } }),
-    holds: ([text]) => ({ result: { value: page.value.includes(text.value) } }),
     choose: ([text]) => ({ result: text.value === page.option ? { value: true } : {} }),
     hasKeyboard: () => ({ result: { value: page.keyboard ? { isEmpty: !page.value } : null } }),
     valueOf: () => ({ result: { value: page.value } }),
   };
   const arrives = () => {
     if (expected === null || page.arrives === null) return;
-    const payload = JSON.stringify({ number: expected, isRight: page.arrives });
+    const payload = JSON.stringify({ number: expected, isRight: page.arrives, isWritten: page.isWritten });
     expected = null;
     happens(tab, 'Runtime.bindingCalled', { name: 'cursoriousArrived', executionContextId: page.from, payload });
   };
@@ -52,8 +53,10 @@ export function begin(tab = 7) {
       const number = /\.shut\((\d+), /.exec(expression)?.[1];
       if (number) {
         shut = Number(number);
-        return { result: { value: page.isShut } };
+        return { result: { value: page.left } };
       }
+      if (/\.stays\(/.test(expression)) return { result: { value: page.stays } };
+      if (/\.isThere\(/.test(expression)) return { result: { value: page.keyboard } };
       return expression === 'document' ? { result: { objectId: 'document' } } : { result: { value: false } };
     },
     'Runtime.callFunctionOn': ({ functionDeclaration, arguments: args }) => {

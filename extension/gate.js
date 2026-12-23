@@ -6,69 +6,113 @@ import { dom } from './dom.js';
 export const WORLD = 'cursorious';
 /** Only there in that world. */
 export const ARRIVED = 'cursoriousArrived';
+/** A page that is being left stands still for so long while an input is on its way. */
+export const HOLD = 300;
 
 /** Gives the gate of this frame, and makes it if there is none. Every use of it says this again. */
-function gate(dom) {
+export function gate(dom, hold) {
   // An element with this name would be found without `hasOwn`.
   if (Object.hasOwn(globalThis, 'gate')) {
     globalThis.gate.listen();
     return globalThis.gate;
   }
-  const { rootOf, activeOf, hitIn, contains } = dom();
+  const { rootOf, activeOf, hitIn, contains, shadowOf, editedOf, bodyOf, topOf } = dom();
 
   const POINTER = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu'];
-  const KEYBOARD = ['keydown', 'keypress', 'beforeinput', 'textInput', 'keyup'];
+  /** Right after these, something is written where the keyboard is then. */
+  const WRITES = ['beforeinput', 'textInput'];
+  const KEYBOARD = ['keydown', 'keypress', ...WRITES, 'keyup'];
   const MOVES = ['pointermove', 'mousemove', 'pointerover', 'mouseover', 'pointerout', 'mouseout', 'pointerenter', 'mouseenter', 'pointerleave', 'mouseleave'];
   /** What the input begins with. */
   const FIRST = { press: 'pointerdown', key: 'keydown', text: 'beforeinput' };
   /** Should nobody open it again. It counts only while scripts can run, so a page cannot sit it out. */
-  const LONGEST = 3000;
+  const LONGEST = 5000;
   /** The last few, as an event can come long after it was sent. */
   const inputs = [];
+  /** What the page was given to hear and Chrome has not written yet, with its input. */
+  let writing = [];
 
-  /** Whether an event is for the node an input is meant for. */
-  const isAt = (event, { node, inside }) => {
+  const isPassword = node => node instanceof HTMLInputElement && node.type === 'password';
+  const isField = node => [HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement].some(type => node instanceof type);
+  // A document gives an element with this name.
+  const hostOf = root => (root instanceof ShadowRoot ? root.host : null);
+  /** What of a node an event can name. Of a closed shadow root it only tells what that belongs to. */
+  const pathTo = (event, node) => {
     const path = event.composedPath();
-    const isPointer = POINTER.includes(event.type);
-    const holds = (root, one) => {
-      const found = isPointer ? hitIn(root, event.clientX, event.clientY) : activeOf(root);
-      return one ? !!found && contains(one, found) : found === null;
-    };
-    // Of a closed shadow root events only tell what it belongs to.
-    if (path.includes(node)) return path[0] !== node || !inside || holds(inside, null);
-    let host = rootOf(node).host;
-    while (host && !path.includes(host)) ({ host } = rootOf(host));
-    return !!host && holds(rootOf(node), node);
+    let seen = node;
+    while (seen && !path.includes(seen)) seen = hostOf(rootOf(seen));
+    return seen ? path.slice(0, path.indexOf(seen) + 1) : null;
   };
+
+  /** Whether a press goes to the node an input is meant for. */
+  const isPressed = (event, { node, inside }) => {
+    const hit = root => hitIn(root, event.clientX, event.clientY);
+    const path = pathTo(event, node);
+    if (!path) return false;
+    if (path.at(-1) === node) return path[0] !== node || !inside || hit(inside) === null;
+    const found = hit(rootOf(node));
+    return !!found && contains(node, found);
+  };
+  /** Whether the node itself has the keyboard, and not a field in it. */
+  const hasKeyboard = ({ node, inside }) => {
+    const root = rootOf(node);
+    const active = activeOf(root) ?? (root === document ? bodyOf(document) ?? topOf(document) : null);
+    if (active !== node) return false;
+    const own = shadowOf(node) ?? inside;
+    return !own || !activeOf(own);
+  };
+  /** Whether a text would be written into it. A shadow root it has got since then is not known, but the selection is in there. */
+  const isWritten = node => {
+    if (isField(node) || node.editContext) return true;
+    const root = rootOf(node);
+    const at = editedOf(node) && (root === document ? window : root).getSelection()?.anchorNode;
+    return !!at && contains(node, at);
+  };
+  const isTyped = (event, input) => {
+    const { node } = input;
+    const path = pathTo(event, node);
+    if (!path || !hasKeyboard(input) || isPassword(node) !== input.isPassword) return false;
+    return !path.slice(0, -1).some(isField) && (!WRITES.includes(event.type) || isWritten(node));
+  };
+  /** A click that a key causes: on the node, on the button of its form or on the next one of its group. */
+  const isCaused = (event, { node }) => {
+    const path = pathTo(event, node);
+    const target = event.composedPath()[0];
+    return !!path || (isField(node) && ((!!node.form && target.form === node.form) || (node.type === 'radio' && target.type === 'radio' && target.name === node.name)));
+  };
+
   const isMeant = (input, event) => {
     const { kind, node } = input;
     const { type } = event;
     const isFirst = type === FIRST[kind];
+    // No pointer causes these, and no key the others. So they are the user's.
+    const isOfKey = KEYBOARD.includes(type) || (type === 'click' && !event.detail);
+    if ((kind === 'press') === isOfKey) return true;
     if (!node) {
-      if (isFirst) tell(input, false);
+      if (isFirst || (kind !== 'press' && type === 'click')) tell(input, false);
       return false;
     }
-    if (MOVES.includes(type)) return true;
     if (kind === 'press') {
-      // Meanwhile the user may type here.
-      if (KEYBOARD.includes(type)) return true;
-      return isFirst ? tell(input, isAt(event, input)) : input.isRight !== false;
+      if (MOVES.includes(type)) return true;
+      return isFirst ? tell(input, isPressed(event, input)) : input.isRight !== false;
     }
-    // Return in a field presses the button of the form.
-    if (POINTER.includes(type)) return input.isRight !== false;
-    const isRight = isAt(event, input);
+    if (type === 'click') return (input.isRight !== false && isCaused(event, input)) || tell(input, false);
+    const isRight = isTyped(event, input);
     // After Tab the key is let go elsewhere.
     if (isFirst || (!isRight && type !== 'keyup')) tell(input, isRight);
+    if (isRight && WRITES.includes(type)) writing = [...writing.filter(one => one.event.eventPhase), { event, input }];
     return isRight;
   };
   const tell = (input, isRight) => {
-    input.isRight = isRight;
-    globalThis.cursoriousArrived(JSON.stringify({ number: input.number, isRight }));
+    // A no stays.
+    input.isRight = input.isRight !== false && isRight;
+    globalThis.cursoriousArrived(JSON.stringify({ number: input.number, isRight, isWritten: !!input.isWritten }));
     return isRight;
   };
+  const inputAt = ({ timeStamp }) => inputs.findLast(({ from, to }) => timeStamp >= from && timeStamp <= to);
   const receive = event => {
     if (!event.isTrusted) return;
-    const input = inputs.findLast(({ from, to }) => event.timeStamp >= from && event.timeStamp <= to);
+    const input = inputAt(event);
     let isOpen = !input;
     try {
       isOpen ||= isMeant(input, event);
@@ -79,30 +123,101 @@ function gate(dom) {
     event.stopImmediatePropagation();
     event.preventDefault();
   };
+  /** The keyboard goes elsewhere while the page hears of a text, and Chrome would write it there. */
+  const move = event => {
+    if (!event.isTrusted || event.target === window) return;
+    for (const { event: one, input } of writing) {
+      if (!one.eventPhase) continue;
+      // The page writes it itself, and then goes on as it likes.
+      if (one.defaultPrevented) input.isWritten = true;
+      else one.preventDefault();
+      // A listener that has promised not to prevent anything cannot. Then the keyboard comes back.
+      if (!one.defaultPrevented) HTMLElement.prototype.focus.call(input.node);
+      tell(input, !!input.isWritten);
+    }
+  };
+  /** It has been written. Where the keyboard goes now does not matter any more. */
+  const note = event => {
+    // Others are changed by the pointer of the user.
+    const input = event.isTrusted && event instanceof InputEvent && inputAt(event);
+    if (!input?.node || input.kind === 'press') return;
+    input.isWritten = !!pathTo(event, input.node) && hasKeyboard(input);
+    tell(input, input.isWritten);
+  };
+
+  /**
+   * Going back may bring another page without a request, and then what is sent goes
+   * there. So the page is not left before an input that was already sent is here.
+   */
+  let left = -Infinity;
+  const leave = event => {
+    if (!event.isTrusted) return;
+    left = null;
+    setTimeout(() => (left = performance.now()));
+    const input = inputs.at(-1);
+    if (!input || input.to !== Infinity || input.isRight !== undefined) return;
+    input.isLeft = true;
+    for (const end = performance.now() + hold; performance.now() < end;);
+  };
+
+  /**
+   * Chrome keeps no page for going back while it has one of these with an address
+   * to talk to. It never talks to anybody.
+   */
+  let anchor = null;
+  const stay = () => {
+    if (window !== window.top || anchor) return;
+    try {
+      anchor = new RTCPeerConnection();
+      anchor.addIceCandidate({ candidate: 'candidate:1 1 udp 1 127.0.0.1 9 typ host', sdpMid: '0' }).catch(() => {});
+    } catch {
+      // Then `leave` has to do.
+    }
+  };
 
   const state = {
     /** Does nothing where it still listens. `document.open` takes all listeners away. */
     listen() {
       for (const type of [...POINTER, ...KEYBOARD, ...MOVES]) window.addEventListener(type, receive, { capture: true, passive: false });
+      window.addEventListener('blur', move, true);
+      window.addEventListener('input', note, true);
+      window.addEventListener('beforeunload', leave, true);
+      stay();
     },
-    /** Nothing gets through from now on. */
+    /** Nothing gets through from now on. Gives how long ago the page was about to be left. */
     shut(number, kind) {
       const input = { number, kind, node: null, from: performance.now(), to: Infinity };
       inputs.push(input);
       if (inputs.length > 10) inputs.shift();
       setTimeout(() => state.open(number), LONGEST);
-      return true;
+      return left === null ? 0 : Math.min(performance.now() - left, 1e6);
     },
     /** Only what is for this node. `inside` is its closed shadow root, if it has one. */
     expect(number, node, inside) {
       const input = inputs.find(one => one.number === number);
-      if (input) Object.assign(input, { node, inside });
-      return !!input;
+      if (!input || input.to !== Infinity) return false;
+      Object.assign(input, { node, inside, isPassword: isPassword(node) });
+      // Inside of a shadow root the keyboard moves without a word to anybody around it.
+      for (let root = rootOf(node); hostOf(root); root = rootOf(hostOf(root))) root.addEventListener('blur', move, true);
+      (shadowOf(node) ?? inside)?.addEventListener('focus', move, true);
+      return true;
+    },
+    /** Whether the page has not been left since it was shut. For its main frame. */
+    stays: number => inputs.some(one => one.number === number && one.to === Infinity && !one.isLeft),
+    /** Whether the keyboard is still where the input went. */
+    isThere(number) {
+      const input = inputs.find(one => one.number === number);
+      return !!input?.node && input.isRight === true && hasKeyboard(input);
     },
     /** What was sent until now still counts, whenever it comes. */
     open(number) {
       const input = inputs.find(one => one.number === number);
       if (input) input.to = Math.min(input.to, performance.now());
+    },
+    /** The tab is let go, and Chrome may keep the page again. */
+    free() {
+      anchor?.close();
+      anchor = null;
     },
   };
   Object.defineProperty(globalThis, 'gate', { value: state });
@@ -110,6 +225,6 @@ function gate(dom) {
   return state;
 }
 
-export const GATE = `(${gate})(${dom})`;
+export const GATE = `(${gate})(${dom}, ${HOLD})`;
 /** For one node of the frame. `this` is the node. */
 export const EXPECT = `function expect(number, inside) { return ${GATE}.expect(number, this, inside); }`;

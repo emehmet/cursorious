@@ -178,13 +178,9 @@ export function hasKeyboard() {
   const { rootOf, activeOf } = dom();
   return activeOf(rootOf(this)) === this ? { isEmpty: !(this.value ?? this.innerText).length } : null;
 }
+/** Null where it has become a password. */
 export function valueOf() {
-  return (this.value ?? this.innerText).slice(0, 5000);
-}
-/** Whether a text is in it. Spaces do not count, as an editor writes some of them as others. */
-export function holds(text) {
-  const plain = one => one.replace(/\s+/g, '');
-  return plain(this.value ?? this.innerText).includes(plain(text));
+  return this.type === 'password' ? null : (this.value ?? this.innerText).slice(0, 5000);
 }
 /** Kinds without a text that could be typed. */
 export function setValue(text) {
