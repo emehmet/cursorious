@@ -435,15 +435,57 @@ export function placing(tab, all, view) {
   return place;
 }
 
+/** Whether a frame is one of these sites. */
+function allowing(sites) {
+  const allowed = new Set(sites.map(siteOf));
+  allowed.delete(null);
+  return frame => !!frame.origin && allowed.has(siteOfFrame(frame));
+}
+
+/** Gives what asks for all of one frame. */
+function reading(tab, all, view) {
+  const place = placing(tab, all, view);
+  const snapshot = once(session =>
+    command(tab, { session }, 'DOMSnapshot.captureSnapshot', { computedStyles: [MASK] }));
+  return async frame => {
+    const [{ ratio }, { nodes }, shot, at] = await Promise.all([
+      view,
+      command(tab, frame, 'Accessibility.getFullAXTree', { frameId: frame.frame }),
+      snapshot(frame.session),
+      // One that is not shown has no place.
+      place(frame).catch(() => null),
+    ]);
+    // After the rest, so that a field that was shown in between is marked.
+    const boxes = boxesOf(shot, frame.frame, at, ratio, await marksOf(tab, frame));
+    return { frame, nodes, boxes, seen: at?.seen, secrets: secretsOf(nodes, boxes) };
+  };
+}
+const secretsIn = parts => parts.reduce((all, part) => all.union(part.secrets), new Set());
+
+/**
+ * What a field holds, told as `read` would do it. Null if it is secret, if its
+ * name repeats a secret, as both are told together, and if that cannot be found
+ * out in time. `node` is its number in this frame.
+ */
+export async function telling(tab, sites, { frame, node, name, value }) {
+  const work = async () => {
+    const all = await frames(tab);
+    const parts = await Promise.all(all.filter(allowing(sites)).map(reading(tab, all, measure(tab, all[0]))));
+    const mine = parts.find(part => part.frame.frame === frame.frame && part.frame.loader === frame.loader);
+    if (mine?.boxes.get(node)?.secret !== false) return null;
+    const hide = hiding(secretsIn(parts));
+    return hide(name, name.length) === name ? hide(value, LONGEST_NAME) : null;
+  };
+  return Promise.race([work().catch(() => null), wait(ALIVE).then(() => null)]);
+}
+
 /**
  * The page as the application knows it, see page.rs. Only frames of `sites` are
  * read. The others are named, and so is one that does not answer in time.
  */
 export async function read({ tab, sites, stop }) {
   if (!Array.isArray(sites)) throw new Error('The sites are missing.');
-  const allowed = new Set(sites.map(siteOf));
-  allowed.delete(null);
-  const isAllowed = frame => !!frame.origin && allowed.has(siteOfFrame(frame));
+  const isAllowed = allowing(sites);
 
   const [silent, late] = [wait(ALIVE), wait(PAGE)];
   const all = await Promise.race([frames(tab), silent]);
@@ -461,23 +503,9 @@ export async function read({ tab, sites, stop }) {
   if (!isAllowed(main)) return notRead;
 
   const view = measure(tab, main);
-  const place = placing(tab, all, view);
-  const snapshot = once(session =>
-    command(tab, { session }, 'DOMSnapshot.captureSnapshot', { computedStyles: [MASK] }));
-  const readFrame = async frame => {
-    const [{ ratio }, { nodes }, shot, at] = await Promise.all([
-      view,
-      command(tab, frame, 'Accessibility.getFullAXTree', { frameId: frame.frame }),
-      snapshot(frame.session),
-      // One that is not shown has no place.
-      place(frame).catch(() => null),
-    ]);
-    // After the rest, so that a field that was shown in between is marked.
-    const boxes = boxesOf(shot, frame.frame, at, ratio, await marksOf(tab, frame));
-    return { frame, nodes, boxes, seen: at?.seen, secrets: secretsOf(nodes, boxes) };
-  };
-  const reading = new Map([main, ...others.filter(isAllowed)].map(frame => [frame, readFrame(frame)]));
-  for (const work of reading.values()) work.catch(() => {});
+  const readFrame = reading(tab, all, view);
+  const working = new Map([main, ...others.filter(isAllowed)].map(frame => [frame, readFrame(frame)]));
+  for (const work of working.values()) work.catch(() => {});
 
   // Chrome only says that it cannot find something.
   const orChanged = async error => {
@@ -486,7 +514,7 @@ export async function read({ tab, sites, stop }) {
     throw now?.[0]?.frame === main.frame && now[0].loader === main.loader ? error : new Error(PAGE_CHANGED);
   };
   const isAlive = await Promise.race([view, silent]).catch(orChanged);
-  const page = isAlive && (await Promise.race([reading.get(main), late]).catch(orChanged));
+  const page = isAlive && (await Promise.race([working.get(main), late]).catch(orChanged));
   if (!page) return noAnswer;
   const soon = wait(FRAMES);
   // Without what is secret in a frame it could stay readable elsewhere.
@@ -494,7 +522,7 @@ export async function read({ tab, sites, stop }) {
     if (error.message === TOO_MANY) throw error;
     return null;
   };
-  const rest = await Promise.all(others.map(frame => Promise.race([reading.get(frame)?.catch(orNull), soon])));
+  const rest = await Promise.all(others.map(frame => Promise.race([working.get(frame)?.catch(orNull), soon])));
 
   // Another page may have come into a frame meanwhile, from another site too.
   const after = await Promise.race([frames(tab), wait(FRAMES)]);
@@ -504,7 +532,7 @@ export async function read({ tab, sites, stop }) {
     after.some(now => now.frame === frame && now.loader === loader && now.origin === origin);
   if (!isSame(main)) throw new Error(PAGE_CHANGED);
   const known = [page, ...rest.filter(Boolean)];
-  const hide = hiding(known.reduce((all, part) => all.union(part.secrets), new Set()));
+  const hide = hiding(secretsIn(known));
   const parts = known.filter(part => isSame(part.frame));
 
   // The numbers of nodes begin anew in every document.

@@ -244,10 +244,10 @@ test('text goes only where the keyboard was', async () => {
   Object.assign(page.facts, { isInput: true, editable: true });
   const { ok } = await aim({ focus: true });
   const insert = text => ask('insert', { tab: 7, aim: ok.token, text });
-  assert.deepEqual(await insert('Ada'), { ok: { sure: true, value: 'Ada' } });
+  assert.deepEqual(await insert('Ada'), { ok: { sure: true, value: null } });
   // Suggestions are no other field.
   Object.assign(page, { item: 8, name: 'Ada Lovelace' });
-  assert.deepEqual(await insert(' L'), { ok: { sure: true, value: 'Ada L' } });
+  assert.deepEqual(await insert(' L'), { ok: { sure: true, value: null } });
   assert.equal(page.value, 'Ada L');
   assert.ok((await insert('x'.repeat(201))).error);
   for (const change of [() => (page.hit = 6), () => (page.loader = 'L2'), () => (page.marks = [true, false]), () => (page.facts.editable = false)]) {
@@ -272,6 +272,20 @@ test('what a field makes of a text is told, unless it is secret', async () => {
   const becomes = value => () => (page.asked = name => name === 'valueOf' && (page.value = value));
   assert.deepEqual(await insert(becomes('1,234,567')), { sure: true, value: '1,234,567' });
   assert.deepEqual(await insert(becomes('')), { sure: true, value: '' });
+  // What was typed needs no look at the page.
+  calls.length = 0;
+  assert.deepEqual(await insert(becomes('Nr. 123 45 67')), { sure: true, value: null });
+  assert.ok(!methods(7).includes('DOMSnapshot.captureSnapshot'));
+  // The page shows a secret there, or in the name that is told with it.
+  const shows = (value, more) => () => {
+    becomes(value)();
+    Object.assign(page, { secrets: ['hunter22secret'] }, more);
+  };
+  assert.deepEqual(await insert(shows('It is hunter22secret.')), { sure: true, value: 'It is [hidden].' });
+  assert.deepEqual(await insert(shows('1,234,567', { name: 'Not hunter22secret' })), { sure: true, value: null });
+  // It cannot be found out, or the field is a secret one by now.
+  assert.deepEqual(await insert(shows('hunter22secret', { secrets: null })), { sure: true, value: null });
+  assert.deepEqual(await insert(shows('1,234,567', { isSecretNow: true })), { sure: true, value: null });
   // The page has made a password of it, or it is too long to be told as a whole.
   assert.deepEqual(await insert(becomes(null)), { sure: true, value: null });
   assert.deepEqual(await insert(becomes('x'.repeat(5000))), { sure: true, value: null });
@@ -489,6 +503,17 @@ test('a field is filled in parts, each after a look at the keyboard', async () =
   const text = `${'x'.repeat(199)}😀${'y'.repeat(250)}`;
   assert.deepEqual(await set(text), { ok: { value: text } });
   assert.deepEqual(inputs().map(p => p.text.length), [199, 200, 52]);
+  // The same words, and what the page has made of them.
+  const becomes = async (value, secrets = []) => {
+    Object.assign(page, { value: '', secrets, asked: name => name === 'valueOf' && (page.value = value) });
+    const { ok } = await set('Ada');
+    page.asked = null;
+    return ok.value;
+  };
+  assert.equal(await becomes(' Ada\u00a0'), 'Ada');
+  assert.equal(await becomes('ADA'), 'ADA');
+  assert.equal(await becomes('hunter22secret', ['hunter22secret']), '[hidden]');
+  assert.equal(await becomes('hunter22secret', null), null);
   page.value = '';
   const answer = answers['Input.insertText'];
   answers['Input.insertText'] = params => {

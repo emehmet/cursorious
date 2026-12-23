@@ -10,12 +10,13 @@ const NODE = 5;
  * sees the input: true, false or null for nowhere. `from` is the context that says so,
  * and `isWritten` whether a text has been written. `left` is how long ago the page was
  * about to be left. Then the gate gives null, or false for `stays`, if it is not shut.
+ * `secrets` is what is in other fields, or null if that cannot be found out.
  */
 export const page = {};
 export function begin(tab = 7) {
   Object.assign(page, {
     hit: NODE, loader: 'L1', role: 'button', name: 'Save', item: null, leaves: false, around: [], marks: [false, false],
-    arrives: true, from: 9, left: 1e6, stays: true, isWritten: true, rect: [10, 20, 100, 40], isReached: true, url: `${SITE}/`, frame: null, keyboard: true, value: '',
+    arrives: true, from: 9, left: 1e6, stays: true, isWritten: true, rect: [10, 20, 100, 40], isReached: true, url: `${SITE}/`, frame: null, keyboard: true, value: '', secrets: [], isSecretNow: false,
     facts: {
       tag: 'button', isEditor: false, isLabel: false, isInput: false, isLost: false, opens: null, takes: 'text', isDisabled: false,
       editable: false, canvas: false, href: null, action: null, submits: false, search: false, download: false, secret: false,
@@ -57,6 +58,7 @@ export function begin(tab = 7) {
       }
       if (/\.stays\(/.test(expression)) return { result: { value: page.stays } };
       if (/\.isThere\(/.test(expression)) return { result: { value: page.keyboard } };
+      if (/secrets\?/.test(expression)) return { result: page.secrets ? { objectId: 'marks' } : { value: null } };
       return expression === 'document' ? { result: { objectId: 'document' } } : { result: { value: false } };
     },
     'Runtime.callFunctionOn': ({ functionDeclaration, arguments: args }) => {
@@ -64,14 +66,28 @@ export function begin(tab = 7) {
       page.asked?.(name);
       return functions[name]?.(args) ?? { result: {} };
     },
-    'Runtime.getProperties': () => ({
-      result: parts().map((node, i) => ({ name: String(i), value: i === 4 ? { value: page.leaves } : object(node) })),
+    'Runtime.getProperties': ({ objectId }) => ({
+      result: objectId === 'marks' ? [] : parts().map((node, i) => ({ name: String(i), value: i === 4 ? { value: page.leaves } : object(node) })),
     }),
     'DOM.describeNode': ({ objectId }) => ({ node: { backendNodeId: nodeOf(objectId) } }),
     'DOM.resolveNode': ({ backendNodeId }) => ({ object: object(backendNodeId) }),
     'Accessibility.getPartialAXTree': ({ objectId }) => {
       const [role, name] = page.around[nodeOf(objectId) - 100] ?? [page.role, page.name];
       return { nodes: [{ role: { value: role }, name: { value: name } }] };
+    },
+    'Accessibility.getFullAXTree': () => ({ nodes: [] }),
+    'DOMSnapshot.captureSnapshot': () => {
+      if (!page.secrets) throw new Error('It cannot be found out.');
+      const strings = [`main ${tab}`, 'INPUT', 'type', 'password', 'text', ...page.secrets];
+      const all = [NODE, ...page.secrets.map((_, i) => 200 + i)];
+      return { strings, documents: [{
+        frameId: 0, scrollOffsetX: 0, scrollOffsetY: 0, layout: { nodeIndex: [], bounds: [], styles: [] },
+        nodes: {
+          backendNodeId: all, nodeName: all.map(() => 1), nodeValue: all.map(() => -1),
+          attributes: all.map((_, i) => [2, i || page.isSecretNow ? 3 : 4]),
+          inputValue: { index: page.secrets.map((_, i) => i + 1), value: page.secrets.map((_, i) => i + 5) }, textValue: { index: [], value: [] },
+        },
+      }] };
     },
     'Input.dispatchMouseEvent': ({ type }) => type === 'mousePressed' && arrives(),
     'Input.dispatchKeyEvent': ({ type }) => type !== 'keyUp' && arrives(),

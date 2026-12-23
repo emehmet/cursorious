@@ -54,4 +54,19 @@ export default async ({ agent, ok, page, site, inWorker, until }) => {
   ok('but by its text, and that is asked for', named.asked.includes('Delete account'), named);
   const sent = await run({ press: 'Words for logout' }, { type: 'x' }, { key: 'return' });
   ok('return in a search that signs out is asked for', sent.asked.includes('its address says “logout”'), sent);
+
+  // What a field holds is told like everything else that is read.
+  const call = (...steps) => agent.call('do', { tab, steps });
+  await call({ go: `${site}/mirror.html` });
+  const told = {};
+  for (const [name, id] of [['Mail', 'mail'], ['Note', 'note']]) {
+    await js(`void (${id}.value = ${id}.textContent = '', ${id}.focus())`);
+    told[`type ${name}`] = JSON.stringify(await call({ type: 'Ankara' }));
+    told[`fill ${name}`] = JSON.stringify(await call({ fill: { [name]: 'Ankara' } }));
+  }
+  const all = Object.entries(told);
+  ok('a secret that the page shows in another field is not told', all.every(([, one]) => /holds “Yours: \[hidden\]”/.test(one) && !one.includes('hunter')), told);
+  await js('void (shows = text => text.toUpperCase(), mail.value = "", mail.focus())');
+  const changed = await call({ type: 'Ankara' });
+  ok('and what is none is', changed.page_said?.includes('“Mail” holds “ANKARA” now.'), changed);
 };

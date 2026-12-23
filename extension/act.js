@@ -5,6 +5,7 @@ import { CHANGED, again, look, redrawn } from './aim.js';
 import { choose, hasKeyboard, setValue, takeKeyboard, valueOf } from './inspect.js';
 import { keyOf } from './keys.js';
 import { Told, check } from './link.js';
+import { telling } from './read.js';
 import { command, pressing } from './tabs.js';
 
 /** What Chrome scrolls for one line of a wheel. */
@@ -46,7 +47,7 @@ export async function aim({ tab, sites, stop, id, cmd, ...query }) {
   const found = await look(tab, { ...query, sites, stop }, (of, frame, at) => mouse(of, frame, 'mouseMoved', at, { button: 'none' }));
   if (!found.token) return found;
   const number = ++numbers;
-  aims.set(tab, { number, query, token: found.token });
+  aims.set(tab, { number, query, sites, token: found.token });
   const { element, opens, takes, place, point } = found;
   return { ...found.sites, ...element, opens, takes, place, point, token: number };
 }
@@ -120,35 +121,44 @@ async function stroke(tab, frame, params, stop) {
   await command(tab, frame, 'Input.dispatchKeyEvent', { type: 'keyUp', ...up });
 }
 
+/** Text without what an editor or a field for numbers adds between the characters. */
+const plain = text => text.replace(/\s+/g, '');
 /**
  * Types where the keyboard is, without line breaks. Many fields change what is
- * typed, so the answer only brings what the field holds then, if that is no secret.
+ * typed. Then the answer brings what the field holds, if that is no secret.
  */
 export async function insert({ tab, aim: number, text, stop }) {
   if (typeof text !== 'string' || text.length > PART) throw new Error(`Text comes in parts of ${PART} characters.`);
-  return put(tab, stop, aimedAt(tab, number).token, text);
+  const { token, sites } = aimedAt(tab, number);
+  const { sure, held } = await put(tab, stop, token, text);
+  const isChanged = held && held.value.length < LONGEST_VALUE && !plain(held.value).includes(plain(text));
+  return { sure, value: isChanged ? await telling(tab, sites, held) : null };
+}
+/** What this field holds, for `telling`. Null if it is a secret one. */
+async function heldBy({ frame, node, hit, element, call }) {
+  const value = element.secret === false ? await call(frame, valueOf, hit) : null;
+  return typeof value === 'string' ? { frame, node: node.backendNodeId, name: element.name ?? '', value } : null;
 }
 /**
  * One part of a text, for the field of this token and only while it has the
  * keyboard. That is looked for from the page down through all frames.
  */
 const put = (tab, stop, token, text) =>
-  again(tab, stop, { query: { focus: true }, token }, 'text', isSameField, async ({ frame, hit, element, call, input }) => {
+  again(tab, stop, { query: { focus: true }, token }, 'text', isSameField, async found => {
+    const { frame, input } = found;
     const sure = await sending(tab, stop, async () => {
       await command(tab, frame, 'Input.insertText', { text });
       return input.ended(ARRIVES);
     });
-    const mayTell = sure && element.secret === false;
-    const value = mayTell ? await call(frame, valueOf, hit).catch(() => null) : null;
-    // Of a longer one the end is missing.
-    return { sure, value: value?.length < LONGEST_VALUE ? value : null };
+    return { sure, held: sure ? await heldBy(found).catch(() => null) : null };
   });
 
-/** Replaces what a field holds, or chooses an option. Gives what it holds then. */
+/** Replaces what a field holds, or chooses an option. Gives what it holds then, or null if that is not to be told. */
 export async function set({ tab, aim: number, text, stop }) {
   if (typeof text !== 'string') throw new Error('The text is missing.');
-  const { query, token } = aimedAt(tab, number);
-  return again(tab, stop, { query, token }, null, isSame, async ({ frame, hit, takes, element, call }) => {
+  const { query, token, sites } = aimedAt(tab, number);
+  const { held, ...answer } = await again(tab, stop, { query, token }, null, isSame, async found => {
+    const { frame, hit, takes, element, call } = found;
     check(stop);
     if (takes === 'option') {
       const isChosen = await call(frame, choose, hit, [text]);
@@ -157,7 +167,7 @@ export async function set({ tab, aim: number, text, stop }) {
     }
     if (takes === 'value') {
       await call(frame, setValue, hit, [text]);
-      return { value: await call(frame, valueOf, hit) };
+      return { held: await heldBy(found) };
     }
     if (!element.editable) throw new Told(NO_FIELD);
     await call(frame, takeKeyboard, hit);
@@ -175,8 +185,12 @@ export async function set({ tab, aim: number, text, stop }) {
       });
       if (!sure) return { value: '', sure };
     }
-    return { value: await call(frame, valueOf, hit) };
+    return { held: await heldBy(found) };
   });
+  if (held === undefined) return answer;
+  // An editor writes some spaces as others.
+  const isAsGiven = held && held.value.replaceAll('\u00a0', ' ').trim() === text.trim();
+  return { value: isAsGiven ? text : held && (await telling(tab, sites, held)) };
 }
 /** Never cuts a character in two. */
 function partsOf(text) {
