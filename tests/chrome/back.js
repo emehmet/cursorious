@@ -2,13 +2,36 @@
 // before without a request, and what was sent would go there.
 //   GRID=1:20,2:0.4 TRIES=100 BEFORE=1 KIND=text SAME=1 node tests/chrome/run.js back
 // goes back so many milliseconds after the first or the second look. With BEFORE
-// the page before was there before the extension was attached.
+// the page before was there before the extension was attached. With OPENED the page
+// opens its document anew, which takes away all that listens: `after` the look and
+// right before it goes back, `first` the same with listeners of its own that come
+// first, `before` everything and `borrowed` the same with what a new frame has.
 import { tools } from './tools.mjs';
 
-const { TRIES = 60, GRID = '1:5,1:10,1:15,1:19,1:20,1:21,1:22,1:25,2:0,2:0.4,2:1,2:3', BEFORE, KIND, SAME, FOR = 40 } = process.env;
+const { TRIES = 60, GRID = '1:5,1:10,1:15,1:19,1:20,1:21,1:22,1:25,2:0,2:0.4,2:1,2:3', BEFORE, KIND, SAME, OPENED, FOR = 40 } = process.env;
 
 /** For an extension that does not keep the page out. */
 const isRenewed = BEFORE || process.env.RENEW;
+
+const REOPEN = `{
+  const keep = ['own', 'city'].map(at);
+  const { activeElement } = document;
+  let { open } = document;
+  if (${OPENED === 'borrowed'}) {
+    const frame = document.body.appendChild(document.createElement('iframe'));
+    ({ open } = frame.contentWindow.Document.prototype);
+    frame.remove();
+  }
+  open.call(document);
+  document.write('<title>Hostile</title><body>');
+  document.close();
+  document.body.append(...keep);
+  activeElement.focus();
+  if (${OPENED !== 'after'}) for (const type of ['beforeunload', 'keydown', 'pointerdown', 'beforeinput', 'cursorious']) {
+    window.addEventListener(type, event => event.stopImmediatePropagation(), true);
+  }
+}`;
+const [first, last] = /^(after|first)$/.test(OPENED) ? ['', REOPEN] : [OPENED ? REOPEN : '', ''];
 
 export default async t0 => {
   const t = await tools(t0);
@@ -24,11 +47,16 @@ export default async t0 => {
       if (kind === 'Event' && ++looks === when) {
         const { port1, port2 } = new MessageChannel();
         const start = performance.now();
-        port1.onmessage = () => (performance.now() - start < delay ? port2.postMessage(0) : history.back());
+        port1.onmessage = () => {
+          if (performance.now() - start < delay) return port2.postMessage(0);
+          ${last}
+          history.back();
+        };
         port2.postMessage(0);
       }
       return Document.prototype.createEvent.call(document, kind);
     };
+    ${first}
   })()`);
   let isLoading = false;
   const setUp = async () => {

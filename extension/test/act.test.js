@@ -438,6 +438,8 @@ test('a page that comes back without a request gets its guard and its gate', asy
   calls.length = 0;
   back();
   await until('both are there', () => said('function guard(') && said('function gate('));
+  const order = ['gate', 'guard'].map(name => calls.findIndex(c => c.method === 'Runtime.evaluate' && c.params.expression.includes(`function ${name}(`)));
+  assert.ok(order[0] < order[1], 'the guard keeps things from whoever listens later');
   // While an input is on its way the gate is shut at once.
   const answer = answers['Input.dispatchMouseEvent'];
   let shuts;

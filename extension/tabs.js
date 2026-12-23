@@ -204,10 +204,9 @@ async function takeBack(state, session) {
     await wait(ms);
     if (!state.sessions.has(session)) return;
     const all = await tree(state, session).catch(() => []);
-    await Promise.allSettled([
-      everywhere(state, state.isOn ? `${GUARD}; ${ON}` : GUARD, session),
-      ...all.map(frame => inWorld(state, frame, state.shutting ?? GATE)),
-    ]);
+    // Before the guard here too, see `prepare`.
+    await Promise.allSettled(all.map(frame => inWorld(state, frame, state.shutting ?? GATE)));
+    await everywhere(state, state.isOn ? `${GUARD}; ${ON}` : GUARD, session);
   }
 }
 const removeScript = (state, session, identifier) =>

@@ -13,6 +13,9 @@ class Listens {
   hears(event) {
     for (const { type, f } of this.all) if (type === event.type && !event.isStopped) f(event);
   }
+  dispatchEvent(event) {
+    this.hears(event);
+  }
 }
 class HTMLElement extends Listens {
   constructor(root, parent = null, { shadow = null, isEdited = false, ...more } = {}) {
@@ -37,6 +40,14 @@ class ShadowRoot extends Listens {
 }
 Object.assign(globalThis, { HTMLElement, HTMLInputElement, HTMLTextAreaElement: class {}, HTMLSelectElement: class {}, ShadowRoot });
 globalThis.InputEvent = class {};
+/** What Chrome tells of the document itself. */
+let changes;
+globalThis.MutationObserver = class {
+  constructor(f) {
+    changes = f;
+  }
+  observe() {}
+};
 
 const document = { active: null, hit: null };
 let window;
@@ -122,6 +133,7 @@ const later = (work, ms) => setTimeout(work, ms).unref();
 function page() {
   window = new Listens();
   window.top = window;
+  window.visualViewport = new Listens();
   window.getSelection = () => ({ anchorNode: document.at });
   said.length = 0;
   Object.assign(chrome, { onPage: () => {}, promises: false });
@@ -129,7 +141,7 @@ function page() {
   const contains = (one, other) => !!other && (one === other || contains(one, other.parent));
   const dom = () => ({
     rootOf: node => node.root, activeOf: root => root.active, hitIn: root => root.hit ?? null, contains,
-    shadowOf: node => (node.shadow?.isOpen ? node.shadow : null), editedOf: node => node.isEdited, contextOf: node => node.context ?? null, bodyOf: () => null, topOf: () => null,
+    shadowOf: node => (node.shadow?.isOpen ? node.shadow : null), editedOf: node => node.isEdited, contextOf: node => node.context ?? null, bodyOf: root => root.body ?? null, topOf: root => root.top ?? null,
   });
   // Every page has a world of its own.
   const names = ['globalThis', 'window', 'document', 'setTimeout', 'dom', 'hold'];
@@ -158,7 +170,7 @@ function during(state, kind, node, act, inside = null) {
   const mine = said.filter(one => one.number === number);
   const isThere = state.isThere?.(number);
   state.open(number);
-  return mine.length ? !mine.some(one => !one.isRight) && (kind === 'press' || mine.at(-1).isWritten || isThere) : null;
+  return mine.length ? !mine.some(one => !one.isRight) && (kind !== 'text' || mine.at(-1).isWritten || isThere) : null;
 }
 
 const PHASES = ['keydown', 'keypress', 'beforeinput', 'textInput'];
@@ -321,6 +333,63 @@ test('a picture with the name of a method does not make the gate hang', () => {
   delete document.host;
 });
 
+/** As `document.open` does it. `listens` is what the page adds before anybody else can. */
+const TOLD = {
+  'by the guard': () => window.visualViewport.dispatchEvent(new Event('cursorious')),
+  'by Chrome': () => changes(),
+};
+const reopen = (tell, listens = () => {}) => {
+  window.all = [];
+  listens();
+  tell();
+};
+
+test('a document that is opened anew has its gate at once', () => {
+  for (const [how, tell] of Object.entries(TOLD)) {
+    for (const [kind, act] of Object.entries({ ...KINDS, press: () => chrome.send('pointerdown', chrome.focused()) })) {
+      // Before the input it is a page like any other.
+      const { state, field } = page();
+      const own = field();
+      chrome.focus(own);
+      document.hit = own;
+      reopen(tell);
+      const other = field();
+      chrome.focus(other);
+      assert.equal(during(state, kind, own, act), false, `${kind}, ${how}`);
+      assert.equal(other.value, '');
+      chrome.focus(own);
+      assert.equal(during(state, kind, own, act), true, `${kind}, ${how}`);
+
+      // After the look nothing of it counts any more.
+      state.shut(++numbers, kind);
+      reopen(tell);
+      assert.ok(!state.stays(numbers));
+      assert.equal(state.expect(numbers, own, null), false);
+      state.open(numbers);
+      const heard = [];
+      own.value = '';
+      const isSure = during(state, kind, own, () => {
+        reopen(tell);
+        chrome.onPage = ({ type }) => heard.push(type);
+        act();
+      });
+      assert.deepEqual([isSure, own.value, heard], [false, '', []], `${kind}, ${how}`);
+    }
+  }
+});
+
+test('one that a press itself opens anew has got it', () => {
+  const { state, field } = page();
+  const own = field();
+  chrome.focus(own);
+  chrome.onPage = ({ type }) => type === 'click' && reopen(TOLD['by the guard']);
+  assert.equal(during(state, 'key', own, () => {
+    chrome.send('keydown', own);
+    chrome.send('click', own);
+    chrome.send('keyup', own);
+  }), true);
+});
+
 test('a page is not left before an input that is on its way is here', async () => {
   const { state, field } = page();
   const own = field();
@@ -345,6 +414,11 @@ test('a page is not left before an input that is on its way is here', async () =
   assert.ok(time >= HOLD && time < HOLD * 3, time);
   assert.ok(!state.stays(1001));
   state.open(1001);
+  // Also when the page has just taken away all that listens.
+  state.shut(1003, 'key');
+  reopen(TOLD['by the guard']);
+  assert.ok(leave() >= HOLD);
+  state.open(1003);
   // Once it is here nobody waits.
   state.shut(1002, 'key');
   state.expect(1002, own, null);

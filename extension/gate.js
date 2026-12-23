@@ -27,6 +27,8 @@ export function gate(dom, hold) {
   const FIRST = { press: 'pointerdown', key: 'keydown', text: 'beforeinput' };
   /** Should nobody open it again. It counts only while scripts can run, so a page cannot sit it out. */
   const LONGEST = 5000;
+  /** Said by the guard when a document has been opened anew, see there. */
+  const OPENED = 'cursorious';
   /** The last few, as an event can come long after it was sent. */
   const inputs = [];
   /** What the page was given to hear and Chrome has not written yet, with its input. */
@@ -88,7 +90,7 @@ export function gate(dom, hold) {
     // No pointer causes these, and no key the others. So they are the user's.
     const isOfKey = KEYBOARD.includes(type) || (type === 'click' && !event.detail);
     if ((kind === 'press') === isOfKey) return true;
-    if (!node) {
+    if (!node || input.isOld) {
       if (isFirst || (kind !== 'press' && type === 'click')) tell(input, false);
       return false;
     }
@@ -201,9 +203,24 @@ export function gate(dom, hold) {
     }
   };
 
+  // Chrome tells of what the guard cannot know, for example another tab of the same
+  // site, only a little later.
+  const observer = new MutationObserver(() => state.listen());
+  let isHeard = false;
+  const hear = () => (isHeard = true);
   const state = {
-    /** Does nothing where it still listens. `document.open` takes all listeners away. */
+    /**
+     * Does nothing where it still listens. `document.open` takes all listeners away,
+     * and what was looked at before that does not count any more.
+     */
     listen() {
+      // The first document of a frame hands its window on to the next.
+      observer.observe(document, { childList: true });
+      isHeard = false;
+      window.dispatchEvent(new Event(OPENED));
+      if (isHeard) return;
+      for (const input of inputs) if (input.to === Infinity) input.isOld = true;
+      window.addEventListener(OPENED, hear, true);
       for (const type of [...POINTER, ...KEYBOARD, ...MOVES]) window.addEventListener(type, receive, { capture: true, passive: false });
       window.addEventListener('blur', move, true);
       window.addEventListener('focus', enter, true);
@@ -222,7 +239,7 @@ export function gate(dom, hold) {
     /** Only what is for this node. `inside` is its closed shadow root, if it has one. */
     expect(number, node, inside) {
       const input = inputs.find(one => one.number === number);
-      if (!input || input.to !== Infinity) return false;
+      if (!input || input.to !== Infinity || input.isOld) return false;
       Object.assign(input, { node, inside, isPassword: isPassword(node) });
       // Inside of a shadow root the keyboard moves without a word to anybody around it.
       for (let root = rootOf(node); hostOf(root); root = rootOf(hostOf(root))) root.addEventListener('blur', move, true);
@@ -231,7 +248,7 @@ export function gate(dom, hold) {
       return true;
     },
     /** Whether the page has not been left since it was shut. For its main frame. */
-    stays: number => inputs.some(one => one.number === number && one.to === Infinity && !one.isLeft),
+    stays: number => inputs.some(one => one.number === number && one.to === Infinity && !one.isLeft && !one.isOld),
     /** Whether the keyboard is still where the input went. */
     isThere(number) {
       const input = inputs.find(one => one.number === number);
@@ -250,6 +267,8 @@ export function gate(dom, hold) {
   };
   Object.defineProperty(globalThis, 'gate', { value: state });
   state.listen();
+  // At once, or a page could put its own before all this. `document.open` leaves this one.
+  window.visualViewport.addEventListener(OPENED, state.listen);
   return state;
 }
 

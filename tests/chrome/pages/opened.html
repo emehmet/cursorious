@@ -1,0 +1,34 @@
+<!doctype html><title>Opened</title><body>
+<script>
+  // `?MS` opens its document anew so long after the look, and puts something else
+  // there that tells the page around it what it gets.
+  const HTML = '<style>* { margin: 0 } input, button { display: block; width: 200px; height: 40px }</style>';
+  const FIELD = '<input id="own" aria-label="City">', BUTTON = '<button id="press">Tamam</button>';
+  const at = id => document.getElementById(id);
+  document.body.innerHTML = HTML + FIELD + BUTTON;
+  let looks = 0;
+  function again() {
+    const type = document.activeElement.id;
+    document.open();
+    for (const type of ['keydown', 'keypress', 'beforeinput', 'textInput', 'input', 'pointerdown', 'mousedown', 'click', 'cursorious']) {
+      addEventListener(type, event => {
+        if (type !== 'cursorious') parent.postMessage(type, '*');
+        event.stopImmediatePropagation();
+      }, true);
+    }
+    document.write(`${HTML}<input id="own" type="password"><button id="press">Öde</button>`);
+    document.close();
+    at(type || 'own').focus();
+  }
+  const delay = Number(location.search.slice(1));
+  document.createEvent = kind => {
+    if (kind === 'Event' && ++looks === 2) {
+      const { port1, port2 } = new MessageChannel();
+      const start = performance.now();
+      port1.onmessage = () => (performance.now() - start < delay ? port2.postMessage(0) : again());
+      port2.postMessage(0);
+    }
+    return Document.prototype.createEvent.call(document, kind);
+  };
+  at('own').focus();
+</script>

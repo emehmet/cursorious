@@ -18,6 +18,14 @@ function guard() {
    */
   const state = { until: 0 };
   const isOn = () => Date.now() < state.until;
+  // A page can put its own in the place of these later.
+  const { apply } = Reflect;
+  const { Event } = window;
+  const { addEventListener, dispatchEvent } = EventTarget.prototype;
+  const getter = (type, key) => {
+    const { get } = Object.getOwnPropertyDescriptor(type, key);
+    return of => apply(get, of, []);
+  };
   const tell = what => ask?.(JSON.stringify(what));
 
   // While a question is open nothing can move the time ahead.
@@ -44,14 +52,14 @@ function guard() {
     window.dispatchEvent(trial);
     return trial.defaultPrevented || !!trial.returnValue;
   };
-  window.addEventListener('beforeunload', event => {
+  const onLeave = event => {
     const hasAsked = event.defaultPrevented || !!event.returnValue;
     if (event === trial) olderAsks = hasAsked;
     if (!event.isTrusted || !isOn()) return;
     // Handlers from before the guard run first, and Chrome asks for them.
     if (!hasAsked) event.stopImmediatePropagation();
     tell({ what: 'unload', asks: !hasAsked && wouldAsk() });
-  });
+  };
   // These addresses are loaded without a request that could be held, so the page
   // stays. Measured: this comes before `beforeunload` and names the address.
   window.navigation?.addEventListener('navigate', event => {
@@ -107,10 +115,7 @@ function guard() {
   };
   // A form gives its fields in place of its own properties.
   const { getAttribute, querySelectorAll } = Element.prototype;
-  const [parentOf, isIn, typeOf] = ['parentNode', 'isConnected', 'nodeType'].map(key => {
-    const { get } = Object.getOwnPropertyDescriptor(Node.prototype, key);
-    return node => get.call(node);
-  });
+  const [parentOf, isIn, typeOf] = ['parentNode', 'isConnected', 'nodeType'].map(key => getter(Node.prototype, key));
   const ofForm = (form, button) => {
     const get = name => button?.getAttribute(`form${name}`) ?? getAttribute.call(form, name);
     const target = get('target') || baseTarget();
@@ -157,10 +162,9 @@ function guard() {
     const link = event.composedPath().find(e => e instanceof Element && /^(a|area)$/i.test(e.localName));
     if (link) afterPage(event, () => ofLink(link));
   };
-  window.addEventListener('click', onClick, true);
-  window.addEventListener('submit', event => {
+  const onSubmit = event => {
     if (isOn()) afterPage(event, () => ofForm(event.target, event.submitter));
-  }, true);
+  };
 
   // These two send the window no event.
   const click = HTMLElement.prototype.click;
@@ -200,6 +204,7 @@ function guard() {
   };
   const observer = new MutationObserver(changes => {
     for (const { target, addedNodes, attributeName, oldValue } of changes) {
+      if (target === document) listen();
       if (attributeName === 'type' && /^password$/i.test(oldValue)) keep(target);
       if (attributeName) mark(target);
       for (const node of addedNodes) {
@@ -216,10 +221,7 @@ function guard() {
     });
   };
   look();
-  // The first document of a frame hands its window on to the next.
-  window.addEventListener('DOMContentLoaded', look, true);
-  // The observer does not see into shadow roots, but whoever types goes there.
-  window.addEventListener('focusin', event => mark(event.composedPath()[0]), true);
+  const onFocus = event => mark(event.composedPath()[0]);
   const isMarked = field => secrets.has(field);
   /**
    * Also those that have just been removed. Null where a sandbox lets no script
@@ -260,6 +262,42 @@ function guard() {
   Object.defineProperties(state, {
     isSecret: { value: isMarked }, secrets: { value: marked }, aimed: { value: aimed },
   });
+
+  /** Again whenever the page may have opened its document anew, as that takes all of these away. */
+  const listen = () => {
+    const hear = (type, f, isEarly = false) => apply(addEventListener, window, [type, f, isEarly]);
+    hear('beforeunload', onLeave);
+    hear('click', onClick, true);
+    hear('submit', onSubmit, true);
+    // The first document of a frame hands its window on to the next.
+    hear('DOMContentLoaded', look, true);
+    // The observer does not see into shadow roots, but whoever types goes there.
+    hear('focusin', onFocus, true);
+  };
+  listen();
+  // This stays, and the gate has heard of it before: it has to come before the guard
+  // there too. Both have to be back before the page can put its own first.
+  const [windowOf, viewOf] = [getter(Document.prototype, 'defaultView'), getter(window, 'visualViewport')];
+  apply(addEventListener, viewOf(window), ['cursorious', listen]);
+  const tellOpened = document => {
+    try {
+      // It may be that of another frame.
+      const opened = windowOf(document);
+      if (opened) apply(dispatchEvent, viewOf(opened), [new Event('cursorious')]);
+    } catch {
+      // Not a document.
+    }
+  };
+  for (const name of ['open', 'write', 'writeln']) {
+    const real = Document.prototype[name];
+    Document.prototype[name] = function () {
+      try {
+        return apply(real, this, arguments);
+      } finally {
+        tellOpened(this);
+      }
+    };
+  }
 
   Object.defineProperty(window, '__cursorious', { value: state });
 }
