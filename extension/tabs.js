@@ -63,6 +63,8 @@ const newState = tab => ({
   sessions: new Map([[null, { waiting: new Set() }]]),
   /** Those of the page's own scripts, with their session, frame and number there. */
   contexts: new Map(),
+  /** The same of the gates, see gate.js. */
+  worlds: new Map(),
   /** Frames that are being prepared. */
   preparing: new Set(),
   main: null,
@@ -593,9 +595,19 @@ async function forgetEmpty(tab) {
 export const pressing = tab => (working(tab).pressedAt = Date.now());
 
 /** Runs in the world of its own that a frame has. */
-async function inWorld(state, { session, frame }, expression) {
+const inWorld = async (state, frame, expression) => (await runIn(state, frame, expression)).value;
+/** The same, and also gives the number of that world. The next document has another one. */
+async function runIn(state, { session, frame }, expression) {
+  // A busy frame takes its time for every single answer.
+  const known = [...state.worlds.values()].findLast(of => of.session === session && of.frame === frame);
+  if (known) {
+    const work = inContext(state, { session, context: known.id }, expression);
+    const done = await work.then(value => ({ value, context: known.id }), () => null);
+    if (done) return done;
+  }
   const { executionContextId } = await tell(state, session, 'Page.createIsolatedWorld', { frameId: frame, worldName: WORLD });
-  return inContext(state, { session, context: executionContextId }, expression);
+  const value = await inContext(state, { session, context: executionContextId }, expression);
+  return { value, context: executionContextId };
 }
 async function inContext(state, { session, context }, expression) {
   const params = { expression, contextId: context, returnByValue: true };
@@ -605,10 +617,13 @@ async function inContext(state, { session, context }, expression) {
 }
 
 /** One that waits for its guard cannot get any input yet, and one that has crashed never does. */
-const isRunning = (state, { session }) => {
-  const { isPrepared, isWaiting, isCrashed } = state.sessions.get(session) ?? {};
+const isRunning = (state, session) => {
+  const { isPrepared, isWaiting, isCrashed } = state.sessions.get(session) ?? { isWaiting: true };
   return !isCrashed && (isPrepared || !isWaiting);
 };
+/** All these sessions, the page first. */
+const running = state =>
+  [...state.sessions].filter(([session]) => isRunning(state, session)).map(([session, { url }]) => ({ session, url }));
 /** Fails with the site of a frame that does not answer in time. */
 async function inTime(state, late, frames, work) {
   const missing = new Set(frames);
@@ -632,10 +647,8 @@ export async function shut(tab, kind) {
   const state = working(tab);
   const late = wait(BUSY).then(() => null);
   for (let tries = 0; ; tries++) {
-    // Only then the others are shut, as the user cannot press anything there meanwhile.
-    const frames = (await allFrames(state)).filter(one => isRunning(state, one));
-    const sessions = [...new Map(frames.map(one => [one.session, one])).values()];
-    await inTime(state, late, sessions, ({ session }) => tell(state, session, 'Runtime.evaluate', { expression: '0' }));
+    // Only when all answer they are shut, as the user cannot press anything there meanwhile.
+    await inTime(state, late, running(state), ({ session }) => tree(state, session));
     const input = await shutOnce(state, kind, late);
     // The next page may be there at any moment, and what is sent would go to it.
     if (input.left >= LEAVES) return input;
@@ -655,6 +668,7 @@ async function shutOnce(state, kind, late) {
   const scripts = [];
   let all = [];
   let left = 0;
+  let main = null;
   let isOver = false;
 
   const open = async () => {
@@ -663,7 +677,7 @@ async function shutOnce(state, kind, late) {
     if (state.shutting === shutting) state.shutting = null;
     goOn();
     const openIn = frames => Promise.allSettled(frames.map(frame => inWorld(state, frame, `${GATE}.open(${number})`)));
-    const removed = scripts.map(([session, script]) => script.then(({ identifier }) => removeScript(state, session, identifier)));
+    const removed = scripts.map(({ session, script }) => script.then(({ identifier }) => removeScript(state, session, identifier)));
     // Documents that came meanwhile have shut themselves.
     const isNew = ({ loader }) => !all.some(one => one.loader === loader);
     const late = Promise.allSettled(removed).then(() => allFrames(state)).then(now => openIn(now.filter(isNew)));
@@ -671,11 +685,14 @@ async function shutOnce(state, kind, late) {
   };
   /** Frames come and go, so one that fails is looked for once more. */
   const shutAll = async mayFail => {
-    all = (await allFrames(state)).filter(one => isRunning(state, one));
+    const sessions = running(state);
+    const trees = await inTime(state, late, sessions, ({ session }) => tree(state, session));
+    all = trees.flatMap(one => one ?? []);
+    const isMissing = sessions.some(({ session }, i) => !trees[i] && isRunning(state, session));
     // Each gives how long ago its document was about to be left.
-    const done = await inTime(state, late, all, frame => inWorld(state, frame, shutting));
-    left = done[0];
-    if (isOver || done.every(ago => typeof ago === 'number')) return;
+    const done = await inTime(state, late, all, frame => runIn(state, frame, shutting));
+    ({ value: left, context: main } = done[0] ?? {});
+    if (isOver || (!isMissing && done.every(one => typeof one?.value === 'number'))) return;
     if (!mayFail) throw new Error('changed');
     await shutAll(false);
   };
@@ -683,17 +700,19 @@ async function shutOnce(state, kind, late) {
   let since = 0;
   const stays = async () => {
     since = Date.now();
-    return (await inWorld(state, all[0], `${GATE}.stays(${number})`)) === true;
+    // Not in the next page, which has shut itself as well.
+    return (await inContext(state, { session: null, context: main }, `${GATE}.stays(${number})`)) === true;
   };
   try {
     // First for the documents that are still to come, so that none is left out.
-    for (const session of state.sessions.keys()) {
-      if (state.sessions.get(session).isCrashed) continue;
+    for (const [session, { url, isCrashed }] of state.sessions) {
+      if (isCrashed) continue;
       const script = tell(state, session, 'Page.addScriptToEvaluateOnNewDocument', { source: shutting, worldName: WORLD });
-      scripts.push([session, script]);
+      scripts.push({ session, url, script });
     }
-    await inTime(state, late, scripts, ([, script]) => script);
+    // What is sent to a frame after that also comes there after that.
     await shutAll(true);
+    await inTime(state, late, scripts, one => one.script);
   } catch (error) {
     await open();
     throw error;
@@ -757,13 +776,14 @@ function hear(state, session, payload, context) {
 const on = {
   'Runtime.executionContextCreated'(state, session, { context }) {
     const { isDefault, frameId } = context.auxData ?? {};
-    if (isDefault) state.contexts.set(context.uniqueId, { session, frame: frameId, id: context.id });
+    const of = isDefault ? state.contexts : context.name === WORLD ? state.worlds : null;
+    of?.set(context.uniqueId, { session, frame: frameId, id: context.id });
   },
   'Runtime.executionContextDestroyed'(state, session, { executionContextUniqueId }) {
-    state.contexts.delete(executionContextUniqueId);
+    for (const all of [state.contexts, state.worlds]) all.delete(executionContextUniqueId);
   },
   'Runtime.executionContextsCleared'(state, session) {
-    for (const [context, of] of state.contexts) if (of.session === session) state.contexts.delete(context);
+    for (const all of [state.contexts, state.worlds]) for (const [context, of] of all) if (of.session === session) all.delete(context);
   },
   'Runtime.bindingCalled'(state, session, { name, payload, executionContextId }) {
     if (name === BINDING) hear(state, session, payload, executionContextId);

@@ -1,5 +1,5 @@
 // The gate alone, in a page of a few elements that behaves like Chrome when it
-// gets input. What Chrome really does is measured in tests/chrome/hostile.js.
+// gets input. What Chrome really does is measured in tests/chrome/typed.js.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
@@ -34,6 +34,7 @@ class ShadowRoot extends Listens {
 }
 Object.assign(globalThis, { HTMLElement, HTMLInputElement, HTMLTextAreaElement: class {}, HTMLSelectElement: class {}, ShadowRoot });
 globalThis.InputEvent = class {};
+globalThis.BeforeUnloadEvent = class {};
 
 const document = { active: null, hit: null };
 let window;
@@ -297,7 +298,8 @@ test('a page is not left before an input that is on its way is here', async () =
   chrome.focus(own);
   const leave = () => {
     const from = performance.now();
-    chrome.send('beforeunload', own);
+    // Measured: Chrome does not mark this one as trusted.
+    window.hears(Object.assign(new BeforeUnloadEvent(), { type: 'beforeunload', isTrusted: false }));
     return performance.now() - from;
   };
   // Nothing is on its way.

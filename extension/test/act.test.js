@@ -332,6 +332,29 @@ test('a page that is being left gets no input until it is clear where it goes', 
   }
 });
 
+test('the next page does not count as the one that was shut', async () => {
+  await open();
+  const { ok } = await aim();
+  const evaluate = answers['Runtime.evaluate'];
+  const call = answers['Runtime.callFunctionOn'];
+  let world = 9;
+  answers['Runtime.evaluate'] = params => {
+    if (params.contextId !== undefined && params.contextId !== world) throw new Error('Cannot find context with specified id');
+    return evaluate(params);
+  };
+  answers['Page.createIsolatedWorld'] = () => ({ executionContextId: world });
+  answers['Runtime.callFunctionOn'] = async params => {
+    if (/^function askGuard/.test(params.functionDeclaration)) {
+      // It comes back while this takes its time, and has shut itself too.
+      await new Promise(done => setTimeout(done, 200));
+      world = 10;
+    }
+    return call(params);
+  };
+  assert.deepEqual(await ask('press', { tab: 7, aim: ok.token, count: 1 }), { error: 'changed' });
+  assert.deepEqual(inputs(), []);
+});
+
 /** The page answers, and this frame as `work` says. */
 const sessionAnswers = work => {
   for (const method of ['Page.getFrameTree', 'Page.createIsolatedWorld', 'Runtime.evaluate', 'Page.addScriptToEvaluateOnNewDocument']) {
@@ -368,6 +391,21 @@ test('a busy frame is waited for, and named if it takes too long', async () => {
   assert.deepEqual(await press(), { ok: { sure: true } });
   assert.ok(Date.now() - from >= 1500);
   assert.ok(gates().some(([what, session]) => what === 'shut' && session === 's'));
+});
+
+test('frames inside of one that answers slowly are shut too', async () => {
+  await open();
+  frame('s');
+  await until('it is prepared', isRunning('s'));
+  const { ok } = await aim();
+  const of = id => ({ frame: { id, url: SITE, securityOrigin: SITE, loaderId: id } });
+  sessionAnswers(async (method, answer) => {
+    await new Promise(done => setTimeout(done, 400));
+    return method === 'Page.getFrameTree' ? { frameTree: { ...of('s'), childFrames: [of('inner')] } } : answer();
+  });
+  assert.deepEqual(await ask('press', { tab: 7, aim: ok.token, count: 1 }, 5000), { ok: { sure: true } });
+  const before = gates().slice(0, gates().findIndex(([what]) => what === 'press'));
+  assert.equal(before.filter(([what, session]) => what === 'shut' && session === 's').length, 2);
 });
 
 test('a frame that has crashed is left out, and keeps nobody waiting', async () => {
