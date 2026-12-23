@@ -363,9 +363,10 @@ No notes were used in the benchmark runs above.
 - In a tab of Chrome a page can always press its own buttons and fill its own fields. So
   one that works against the agent can also make a press or a text land on another part
   of the same page. What goes to other sites is held back, with a few gaps: a page that
-  was open before the agent came to its tab and listens first, a page that is left again
-  and again, and a frame that crashes and comes back in the moment of an input. A field
-  that turns into a password while it is typed into can keep what was typed.
+  was open before the agent came to its tab, a page that is left again and again, and a
+  frame that crashes and comes back in the moment of an input. A field that turns into a
+  password while it is typed into can keep what was typed.
+- Editors that use `designMode` cannot be typed into in a tab.
 - Windows on another desktop (Space) are usually not listed.
 - Some applications, Pinta among them, do not describe their controls to macOS.
   There the agent needs window pictures.
