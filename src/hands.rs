@@ -17,7 +17,7 @@ use objc2_app_kit::NSRunningApplication;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::{HashMap, HashSet},
     rc::Rc,
     sync::Mutex,
@@ -751,7 +751,7 @@ pub fn picture(pid: i32, ticket: u64, pages: Option<Pages>) -> Result<image::Pic
     };
     let check = || {
         let window = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
-        let (areas, _) = ax::page_areas(pid, pages)?;
+        let areas = ax::page_areas(pid, pages)?;
         let view = ax::page_view(pid);
         let is_fine = |a: Option<&str>| pages(a) || window::is_new_tab(a);
         if view.pages.iter().any(|a| !is_fine(a.as_deref())) {
@@ -2816,20 +2816,7 @@ pub fn run(
         let (number, _) = ax::reached_at(pid, x, y)?;
         ax::element_at(pid, Some(number), x, y)
     };
-    let kept: RefCell<Option<ax::KeptAreas>> = RefCell::new(None);
-    let areas = |may_be_kept: bool| {
-        let last = kept
-            .borrow()
-            .as_ref()
-            .filter(|_| may_be_kept)
-            .and_then(|k| k.again());
-        if let Some(last) = last {
-            return Ok(last);
-        }
-        let (areas, now) = ax::page_areas(pid, pages.ok_or("Not in Chrome.")?)?;
-        kept.replace(Some(now));
-        Ok(areas)
-    };
+    let areas = || ax::page_areas(pid, pages.ok_or("Not in Chrome.")?);
     let opens = web.map_or(&[][..], |(_, _, asked)| &asked.opens);
     let web = web.map(|(pages, asks, asked)| {
         Rc::new(Web {
@@ -3187,7 +3174,7 @@ mod tests {
             view: &|| view.clone(),
             focus: &|| Some(element.clone()),
             at: &|_| Some(element.clone()),
-            areas: &|_| Ok(areas.clone()),
+            areas: &|| Ok(areas.clone()),
             behind: false,
             typed: Cell::new(false),
             unasked: Cell::new(false),

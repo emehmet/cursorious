@@ -33,6 +33,8 @@ pub const PRIVATE_MENU: &str = "This menu lists private titles. Name the whole p
 pub const BAR: &str = "Nothing was sent. While the address bar has the keyboard, only Return, Escape, Left, Right, Home, End, Backspace, Delete and cmd+a go there, and no text that begins with @. Fill it with the whole address or the words to search for, then send Return.";
 pub const FILL_FIRST: &str = "Nothing was sent. Fill the address first, in the same call.";
 pub const NOT_FILLED: &str = "The address bar did not take exactly this text, so it cannot be opened. Fill it again, with the whole address or the words to search for.";
+const TOO_LARGE: &str =
+    "This page is too large to look through for frames of other sites, so nothing was dragged.";
 pub const DRAG: &str = "Nothing was sent. In Chrome a drag has to begin, stay and end in the same page, as Chrome opens what is dropped on its tabs and bars.";
 pub const OUT_OF_SIGHT: &str = "This window is hidden or minimized and does not tell which page it shows, so the user could not be asked about the site. Ask the user to show the window, then call again.";
 const MESSAGE: &str =
@@ -609,41 +611,6 @@ pub struct Areas {
     pub new_tab: bool,
     /// What may be a frame that is not told as one, see `may_hide_frame`.
     pub closed: Vec<Rect>,
-    /// From an earlier look, see `Kept`.
-    pub is_kept: bool,
-}
-/// The pages and frames of an earlier look in the same call, as looking through a long
-/// page again takes a second or more. Where they are now is asked every time. A frame
-/// that is new since then is not among them, so `is_all` is false.
-pub struct Kept<N> {
-    pages: Vec<(Option<String>, N)>,
-    frames: Vec<N>,
-}
-impl<N: Node> Kept<N> {
-    pub fn of(filter: &Filter<N>) -> Self {
-        let frames = filter.frames.iter().map(|(_, f)| f.clone());
-        Kept {
-            pages: filter
-                .tops
-                .iter()
-                .map(|p| (p.address(), p.clone()))
-                .collect(),
-            frames: frames.collect(),
-        }
-    }
-    /// `None`: another page may be there now.
-    pub fn again(&self) -> Option<Areas> {
-        let is_same = |(address, page): &(Option<String>, N)| {
-            address.is_some() && page.address() == *address && page.place().is_some()
-        };
-        let is_same = !self.pages.is_empty() && self.pages.iter().all(is_same);
-        is_same.then(|| Areas {
-            pages: self.pages.iter().filter_map(|(_, p)| p.place()).collect(),
-            frames: self.frames.iter().filter_map(Node::place).collect(),
-            is_kept: true,
-            ..Areas::default()
-        })
-    }
 }
 /// Whether something of a page that has nothing in it may be a frame. Measured: one with
 /// the role "button" is only a button, but a point in it reaches its page. Not those that
@@ -1048,8 +1015,7 @@ pub struct Web<'a> {
     pub focus: &'a dyn Fn() -> Option<Element>,
     /// What the window has at a point of the screen.
     pub at: &'a dyn Fn((f64, f64)) -> Option<Element>,
-    /// `true`: those of an earlier look will do, see `Kept`.
-    pub areas: &'a dyn Fn(bool) -> Result<Areas, String>,
+    pub areas: &'a dyn Fn() -> Result<Areas, String>,
     /// The window is not the one in front, so keys are sent right to it.
     pub behind: bool,
     /// Something was typed, or a text had the focus from the beginning.
@@ -1180,12 +1146,7 @@ impl Web<'_> {
         Err(UNKNOWN.into())
     }
     pub fn point(&self, at: (f64, f64)) -> Result<Spot, String> {
-        let kept = (self.areas)(true)?;
-        let element = match self.hit(at, &kept) {
-            // Frames may have moved, so only a new look can tell.
-            Err(_) if kept.is_kept => self.hit(at, &(self.areas)(false)?)?,
-            element => element?,
-        };
+        let element = self.hit(at, &(self.areas)()?)?;
         Ok(Spot {
             at,
             is_private: element.is_private(),
@@ -1199,7 +1160,10 @@ impl Web<'_> {
             return Err(DRAG.into());
         };
         // On the way nothing but the frames is known, so all of them have to be.
-        let areas = (self.areas)(false)?;
+        let areas = (self.areas)()?;
+        if !areas.is_all {
+            return Err(TOO_LARGE.into());
+        }
         let inside = |at: &&(f64, f64)| areas.frames.iter().any(|r| r.contains(**at));
         if path.iter().any(|at| inside(&at)) {
             return Err(FRAME.into());
@@ -1471,7 +1435,7 @@ mod tests {
                 view,
                 focus,
                 at: &|_| focus(),
-                areas: &|_| Ok(areas.clone()),
+                areas: &|| Ok(areas.clone()),
                 behind: false,
                 typed: Cell::new(false),
                 unasked: Cell::new(false),
@@ -1804,7 +1768,7 @@ mod tests {
             },
             focus: &|| None,
             at: &|_| None,
-            areas: &|_| Ok(all()),
+            areas: &|| Ok(all()),
             behind: false,
             typed: Cell::new(false),
             unasked: Cell::new(false),
@@ -2066,100 +2030,6 @@ mod tests {
             rect(10.0, 550.0, 400.0, 50.0),
         ];
         assert_eq!(areas.closed_in_sight(&window), seen);
-    }
-
-    #[test]
-    fn a_long_page_is_looked_through_once_for_the_points_of_a_call() {
-        let user = User::that_may(SHOP);
-        let row = |around: &[&str]| Some(control("AXStaticText", "Row", around));
-        let (looks, turn) = (Cell::new(0), Cell::new(0));
-        let frame = Rect {
-            x: 0.0,
-            y: 50.0,
-            w: 10.0,
-            h: 10.0,
-        };
-        let areas = |may_be_kept: bool| {
-            let is_kept = may_be_kept && looks.get() > 0;
-            looks.set(looks.get() + usize::from(!is_kept));
-            Ok(Areas {
-                is_kept,
-                is_all: !is_kept,
-                // It has been scrolled away since the first look.
-                frames: if looks.get() < 2 { vec![frame] } else { vec![] },
-                ..Areas::default()
-            })
-        };
-        let web = |at: &dyn Fn((f64, f64)) -> Option<Element>, run: &dyn Fn(&Web)| {
-            run(&Web {
-                pages: &|address| user.may(address),
-                asks: &|_| panic!("asked"),
-                view: &|| showing(SHOP),
-                focus: &|| None,
-                at,
-                areas: &areas,
-                behind: true,
-                typed: Cell::new(false),
-                unasked: Cell::new(false),
-                filled: Filled::default(),
-                moves: Cell::new(true),
-            })
-        };
-        web(&|_| row(&[SHOP]), &|web| {
-            for x in [1.0, 2.0, 3.0] {
-                assert_eq!(web.point((x, 1.0)).unwrap().at(), (x, 1.0));
-            }
-            assert_eq!(looks.get(), 1);
-            // Where a frame was, only a new look tells.
-            web.point((5.0, 55.0)).unwrap();
-            assert_eq!(looks.get(), 2);
-            // On a drag the frames on the way matter.
-            web.path(&[(1.0, 1.0), (2.0, 2.0)], true).unwrap_err();
-            assert_eq!(looks.get(), 3);
-        });
-        // A frame that came later is not among those, but the point tells it, also when
-        // the first answer was from before.
-        let late = |_| match turn.replace(turn.get() + 1) {
-            0 => row(&[SHOP]),
-            _ => row(&[BANK, SHOP]),
-        };
-        web(&late, &|web| {
-            assert_eq!(web.point((1.0, 1.0)).unwrap_err(), FRAME)
-        });
-    }
-
-    #[test]
-    fn an_earlier_look_is_kept_for_the_same_page_only() {
-        let frame = at(5.0, 6.0, 70.0, 80.0, page(BANK, vec![]));
-        let mut shop = page_below();
-        shop.inner.push(frame);
-        let may: Pages = &|address| address == Some(SHOP);
-        let kept = Kept::of(&read(window(vec![shop.clone()]), may).1);
-        let areas = kept.again().unwrap();
-        assert!(areas.is_kept && !areas.is_all);
-        let rect = |x, y, w, h| Rect { x, y, w, h };
-        assert_eq!(areas.frames, [rect(5.0, 6.0, 70.0, 80.0)]);
-        assert_eq!(areas.pages, [rect(60.0, 297.0, 900.0, 473.0)]);
-        let gone = Fake {
-            place: None,
-            ..shop.clone()
-        };
-        for (address, page) in [(Some(BANK), shop.clone()), (None, shop), (Some(SHOP), gone)] {
-            let pages = vec![(address.map(String::from), page)];
-            assert!(Kept {
-                pages,
-                frames: vec![]
-            }
-            .again()
-            .is_none());
-        }
-        let nothing: Vec<(Option<String>, Fake)> = vec![];
-        assert!(Kept {
-            pages: nothing,
-            frames: vec![]
-        }
-        .again()
-        .is_none());
     }
 
     #[test]
@@ -2641,7 +2511,7 @@ mod tests {
                         _ => place(right, 400.0),
                     })
                 },
-                areas: &|_| Ok(areas.clone()),
+                areas: &|| Ok(areas.clone()),
                 behind: false,
                 typed: Cell::new(false),
                 unasked: Cell::new(false),
@@ -2676,6 +2546,40 @@ mod tests {
         };
         let path = [left, (50.0, 320.0), below];
         assert_eq!(drag(BANK, &closed, &path, true).unwrap_err(), FRAME);
+        // There may be more frames on the way.
+        let some = Areas::default();
+        assert_eq!(
+            drag(BANK, &some, &[left, below], true).unwrap_err(),
+            TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn every_point_looks_for_the_frames_anew() {
+        let user = User::that_may(SHOP);
+        // A press at the first point opens a frame under the second one. What is at a
+        // point may still be told as before.
+        let looks = Cell::new(0);
+        let areas = || {
+            looks.set(looks.get() + 1);
+            Ok(Areas {
+                frames: vec![rect(0.0, 50.0, 10.0, 10.0); looks.get() - 1],
+                ..all()
+            })
+        };
+        let row = || Some(control("AXStaticText", "Row", &[SHOP]));
+        user.within(&|| showing(SHOP), &row, &all(), |web| {
+            let web = Web {
+                areas: &areas,
+                filled: Filled::default(),
+                typed: Cell::new(false),
+                unasked: Cell::new(false),
+                moves: Cell::new(true),
+                ..*web
+            };
+            web.point((5.0, 5.0)).unwrap();
+            assert_eq!(web.point((5.0, 55.0)).unwrap_err(), FRAME);
+        });
     }
 
     #[test]
@@ -2861,7 +2765,7 @@ mod tests {
                 view: &|| view.clone(),
                 focus: &|| Some(bar.clone()),
                 at: &|_| None,
-                areas: &|_| Ok(all()),
+                areas: &|| Ok(all()),
                 behind,
                 typed: Cell::new(false),
                 unasked: Cell::new(false),

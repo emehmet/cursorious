@@ -1,7 +1,7 @@
 //! macOS Accessibility: reading a window and pressing its controls without
 //! moving the pointer. Derived from OpenDive.
 use crate::{
-    chrome::window::{self, Areas, Element, Filter, Kept, Node, View},
+    chrome::window::{self, Areas, Element, Filter, Node, View},
     direct,
     hands::Pages,
     owners::{self, Owner, Seen},
@@ -1797,16 +1797,9 @@ pub fn means_bar(pid: i32, name: &str) -> bool {
     false
 }
 
-/// What `page_areas` has found, for the next point.
-pub struct KeptAreas(Kept<Cf>);
-impl KeptAreas {
-    pub fn again(&self) -> Option<Areas> {
-        self.0.again()
-    }
-}
 /// Where the pages are, and the frames that may not be used. It reads nothing else,
 /// so it gets further in a large page than `read_window`.
-pub fn page_areas(pid: i32, pages: Pages) -> Result<(Areas, KeptAreas), String> {
+pub fn page_areas(pid: i32, pages: Pages) -> Result<Areas, String> {
     let window = application(pid).and_then(|app| front_window(&app));
     let window = window.ok_or_else(|| no_window(pid))?;
     let started = Instant::now();
@@ -1839,17 +1832,14 @@ pub fn page_areas(pid: i32, pages: Pages) -> Result<(Areas, KeptAreas), String> 
             let frames = filter.frames.iter();
             // Not measured: Chrome keeps them ready, so they count only with a size.
             let mut lists = filter.lists.iter().filter_map(Cf::rect);
-            let kept = KeptAreas(Kept::of(&filter));
-            let areas = Areas {
+            Ok(Areas {
                 pages: filter.tops.iter().filter_map(Cf::rect).collect(),
                 frames: frames.filter_map(|(_, f)| f.rect()).collect(),
                 is_all,
                 suggests: lists.any(|r| r.w > 1.0 && r.h > 1.0),
                 new_tab: filter.new_tab,
                 closed,
-                is_kept: false,
-            };
-            Ok((areas, kept))
+            })
         }
     }
 }
