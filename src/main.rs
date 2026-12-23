@@ -130,12 +130,21 @@ fn watch_escape() {
     std::mem::forget(monitor);
 }
 
+fn serve() {
+    let result = tokio::runtime::Runtime::new().and_then(|rt| rt.block_on(server::serve()));
+    eprintln!("The server stopped: {result:?}");
+    std::process::exit(1);
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some(arg) if chrome::bridge::is_ours(arg) => std::process::exit(chrome::bridge::run()),
         Some("--mcp") => std::process::exit(server::bridge()),
         Some("--version") => return println!("cursorious {}", env!("CARGO_PKG_VERSION")),
         _ => {}
+    }
+    if server::answers().is_some() {
+        return serve();
     }
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -214,11 +223,7 @@ fn main() {
     }
     status.setMenu(Some(&menu));
 
-    std::thread::spawn(|| {
-        let result = tokio::runtime::Runtime::new().and_then(|rt| rt.block_on(server::serve()));
-        eprintln!("The server stopped: {result:?}");
-        std::process::exit(1);
-    });
+    std::thread::spawn(serve);
     app.run();
     drop((status, target, awake));
 }

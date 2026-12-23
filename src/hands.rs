@@ -1,7 +1,10 @@
 //! The steps of one call: press, draw, type and wait in one application.
 use crate::{
     ax::{self, Control, Focus, Press, Rect, Window},
-    chrome::window::{self, is_chrome, Asks, Filled, Input, Pressed, Spot, View, Web},
+    chrome::{
+        sites,
+        window::{self, is_chrome, Asks, Filled, Input, Pressed, Spot, View, Web},
+    },
     consent,
     cover::Cover,
     direct::{self, Active, Target},
@@ -77,7 +80,7 @@ pub struct Ring {
 /// Names and texts in the order they were sent. Choosing one field may change
 /// which others are there.
 #[derive(Clone, Debug)]
-pub struct Fields(Vec<(String, String)>);
+pub struct Fields(pub(crate) Vec<(String, String)>);
 
 impl<'de> Deserialize<'de> for Fields {
     fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
@@ -121,7 +124,10 @@ pub enum Step {
     Scroll([f64; 3]),
     WaitText(String),
     WaitMs(u64),
+    /// Another page. Only in a tab of Chrome.
+    Go(String),
 }
+pub const GO_NEEDS_TAB: &str = "\"go\" works only together with \"tab\".";
 
 /// `opening`: the application may be started without any further step.
 pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
@@ -200,6 +206,7 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
             Step::Key(k) => keys::parse(k).map(|_| ())?,
             Step::WaitMs(n) if *n > 5000 => return Err("Wait at most 5000 ms.".into()),
             Step::WaitMs(_) => {}
+            Step::Go(url) => sites::web(url).map(|_| ())?,
         }
     }
     Ok(())
@@ -2734,6 +2741,7 @@ impl<'a> Hands<'a> {
                 .point([*x, *y])
                 .and_then(|at| self.scroll(at, lines.round() as i32)),
             Step::WaitText(text) => self.wait_text(window, text),
+            Step::Go(_) => Err(GO_NEEDS_TAB.into()),
             Step::WaitMs(n) => {
                 let until = Instant::now() + ms(*n);
                 loop {

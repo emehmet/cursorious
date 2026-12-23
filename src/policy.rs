@@ -195,7 +195,6 @@ pub fn risky_steps(steps: &[Step], text_focused: bool) -> Vec<String> {
 /// What a step in a tab of Chrome reaches, as the extension reports it. All but
 /// `site` comes from the page, which may want to hide what a step does.
 /// A field that is missing gets the value of `default`.
-#[allow(dead_code)] // Task 8
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct Element {
@@ -250,7 +249,6 @@ impl Default for Element {
     }
 }
 
-#[allow(dead_code)] // Task 8
 #[derive(Clone, Copy, Debug)]
 pub enum Act<'a> {
     Press,
@@ -260,7 +258,6 @@ pub enum Act<'a> {
     Choose(&'a str),
 }
 
-#[allow(dead_code)] // Task 8
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Go,
@@ -288,13 +285,11 @@ const NO_WEB: &str = "This link does not open a page of the web. Leave it to the
 const UNSAVED: &str = "This may leave the page, which has text that is not saved. Leave it to the user, or open the address in a new tab.";
 
 /// Whether a step may reach this element of a page.
-#[allow(dead_code)] // Task 8
 pub fn judge(element: Option<&Element>, act: &Act) -> Verdict {
     weigh(element, act).unwrap_or_else(Verdict::Refuse)
 }
 
-/// For links, `go`, `new` and pop-ups, on allowed sites too.
-#[allow(dead_code)] // Tasks 8 and 9
+/// For `go` and `new`, and for pop-ups, on allowed sites too.
 pub fn judge_address(url: &Url) -> Verdict {
     match (web(url.as_str()), address_word(url)) {
         (Err(why), _) => Verdict::Refuse(why),
@@ -350,7 +345,7 @@ fn weigh(element: Option<&Element>, act: &Act) -> Result<Verdict, String> {
     }
 }
 
-fn is_break(c: char) -> bool {
+pub fn is_break(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
 }
 fn drawing(site: &str) -> Verdict {

@@ -276,6 +276,20 @@ impl Channel {
         result
     }
 
+    /// Only handles what happens, for so long.
+    pub fn listen(
+        &self,
+        ticket: u64,
+        time: Duration,
+        on_event: &mut dyn FnMut(Event) -> Result<(), String>,
+    ) -> Result<(), Failure> {
+        const NOBODY: u64 = 0;
+        match self.wait(NOBODY, ticket, time, on_event) {
+            Err(Failure::Unknown) | Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn wait(
         &self,
         id: u64,

@@ -1,0 +1,39 @@
+<!doctype html><title>Steps</title>
+<p id="out">Nothing yet</p>
+<label>Name <input id="name" value="old"></label>
+<label>Day <input id="day" type="date"></label>
+<label>Country <select id="country"><option>Norway<option value="pe">Peru</select></label>
+<form><label>Password <input id="password" type="password"></label></form>
+<label>File <input id="file" type="file"></label>
+<div id="note" contenteditable role="textbox" aria-label="Note" style="border:1px solid">old</div>
+<button id="bold">Bold</button>
+<button id="twice">Twice</button>
+<button id="delete">Sil</button>
+<button id="renamed">Sil</button>
+<button id="swapped">Remove draft</button>
+<div id="hover">Rest here</div>
+<button id="late">Later</button>
+<button id="away">Away soon</button>
+<form id="search" role="search" action="/steps.html"><input name="q" aria-label="Search"></form>
+<div id="box" aria-label="Box" role="region" style="height:60px;overflow:auto"><div style="height:2000px">Scroll</div></div>
+<div style="height:1500px"></div>
+<button id="low">Low</button>
+<iframe id="shop" title="Payment" width="300" height="200"></iframe>
+<div style="height:900px"></div>
+<script>
+  const at = id => document.getElementById(id);
+  const log = [];
+  const say = text => {
+    log.push(text);
+    at('out').textContent = `Did ${log.join(', ')}`;
+  };
+  at('shop').src = `http://localhost:${location.port}/pay.html`;
+  for (const id of ['bold', 'delete', 'renamed', 'swapped', 'low']) at(id).onclick = e => say(`${id} ${e.isTrusted}`);
+  at('twice').ondblclick = e => say(`twice ${e.isTrusted}`);
+  at('hover').onmouseenter = () => say('hover');
+  at('late').onclick = () => setTimeout(() => (document.title = 'Came later', at('out').textContent = 'All is there'), 700);
+  at('away').onclick = () => setTimeout(() => (location.href = `http://localhost:${location.port}/other.html`), 150);
+  for (const id of ['name', 'day', 'country']) {
+    for (const type of ['input', 'change']) at(id).addEventListener(type, () => (at(id).dataset[type] = at(id).value));
+  }
+</script>

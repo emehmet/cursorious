@@ -40,6 +40,9 @@ extern "C" {
 /// True when the user has switched the questions off in the menu. Only the menu
 /// can turn this on; there is no tool for it. Stopping turns it off again.
 pub fn allow_all() -> bool {
+    if crate::server::answers().is_some() {
+        return false;
+    }
     NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("allowAll"))
 }
 pub fn set_allow_all(on: bool) {

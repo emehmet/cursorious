@@ -8,17 +8,24 @@ use super::{
 use crate::{
     direct,
     guard::Guard,
-    hands::{clean, quoted, shorten, Step},
-    stop, turkish,
+    hands::{clean, is_missing, quoted, shorten, Fields, Names, Place, Step},
+    keys::{self, Named},
+    policy::{is_break, judge, judge_address, Act, Element, Verdict},
+    server, stop, turkish,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
 use url::Url;
+
+/// Milliseconds. The extension of the tests answers at once.
+const fn or_in_tests(real: u64, in_tests: u64) -> Duration {
+    Duration::from_millis(if cfg!(test) { in_tests } else { real })
+}
 
 /// How long the extension may take. The time of the user does not count.
 const QUICK: Duration = Duration::from_secs(5);
@@ -27,9 +34,31 @@ const ATTACH: Duration = Duration::from_secs(15);
 const GO: Duration = Duration::from_secs(30);
 /// The extension gives up a little earlier itself, see read.js.
 const READ: Duration = Duration::from_secs(8);
+/// Looking at an element and acting on it. A page may be slow.
+const ACT: Duration = or_in_tests(10_000, 1000);
+/// How long a name is waited for.
+const APPEARS: Duration = Duration::from_secs(2);
+/// As in windows.
+const TEXT_APPEARS: Duration = Duration::from_secs(5);
+/// A page is at rest when it has not changed for so long, but nobody waits longer
+/// than the second one.
+const REST: Duration = or_in_tests(300, 40);
+const LONGEST_REST: Duration = Duration::from_secs(3);
+/// Between two looks at a page that is still changing.
+const AGAIN: Duration = or_in_tests(250, 40);
+/// The extension takes no more of a text at once, in units of UTF-16.
+const PART: usize = 200;
 /// A page can cause events without end.
 const MOST_EVENTS: usize = 50;
 const SECRET_SITE: &str = "The address of this page contains something that is secret in the page, so its site cannot be checked and nothing is shown.";
+const READ_CHANGED: &str = "The page changed while it was read. Look again.";
+/// What the extension says when an element is not what it was.
+const CHANGED: &str = "changed";
+const CHANGED_SHOWN: &str = "It changed meanwhile. Look again.";
+const NOT_SURE: &str = "It is not sure that it arrived. Look again before you repeat it.";
+const NO_SITE: &str =
+    "What is there belongs to a frame without a site, so nobody can be asked about it. Leave it to the user.";
+const UNSAVED: &str = "The page holds text that is not saved, so it stays. Leave it to the user, or open the address in a new tab.";
 const NO_PAGE: &str = "This tab shows no page of the web, and only those can be used.";
 
 pub enum Target {
@@ -48,7 +77,6 @@ pub struct Args {
 
 /// What only the user decides. `false` is also the answer when there is none.
 pub trait Questions {
-    #[allow(dead_code)] // Task 8
     fn risky(&mut self, what: &str) -> bool;
     /// `address`: it is about to be opened.
     fn site(&mut self, site: &Site, address: Option<&str>) -> bool;
@@ -76,10 +104,11 @@ impl Questions for Dialogs {
         let (header, message) = tab_question(site, title, turkish());
         (self.ask)(&header, &message, self.ticket)
     }
-    // Nothing asks these yet, and until then the answer is no.
-    fn risky(&mut self, _what: &str) -> bool {
-        false
+    fn risky(&mut self, what: &str) -> bool {
+        let header = action_header("Google Chrome", turkish());
+        (self.ask)(&header, what, self.ticket)
     }
+    // Nothing asks these yet, and until then the answer is no.
     fn leave(&mut self, _site: &Site) -> bool {
         false
     }
@@ -286,6 +315,9 @@ fn open(
     args: &Args,
 ) -> Result<Value, String> {
     let site = Site::from(url);
+    if let Some(what) = risk_of(url)? {
+        allow_risky(allowed, questions, &what)?;
+    }
     allowed.site(&site, || questions.site(&site, Some(url.as_str())))?;
     let channel = channel::for_new_tab().ok_or_else(channel::why_none)?;
     let group = json!({"group": client});
@@ -342,7 +374,7 @@ fn use_tab(
 /// Chrome may come to the front by itself while the user is elsewhere.
 fn keep_user(chrome: i32) -> Option<Guard> {
     // Tests have no Chrome, and the user goes on with their work meanwhile.
-    if cfg!(test) {
+    if cfg!(test) || server::answers().is_some() {
         return None;
     }
     let user = direct::front_pid();
@@ -358,21 +390,96 @@ fn work(
 ) -> Result<Value, String> {
     let _guard = keep_user(tab.channel.pid());
     let _working = tab.channel.work(tab.chrome_tab);
-    let mut run = Run::new(tab, questions, args.steps.is_some());
+    let mut run = Run::new(tab, questions, args);
     run.attach()?;
     if let Some(url) = url {
         run.go(url)?;
+        if args.steps.as_ref().is_some_and(|steps| !steps.is_empty()) {
+            run.settled()?;
+        }
     }
-    if let Some(steps) = args.steps.as_ref().filter(|steps| !steps.is_empty()) {
-        run.steps(steps)?;
+    match &args.steps {
+        Some(steps) => run.steps(steps),
+        None => run.read().map(|page| run.report(&page)),
     }
-    let started = Instant::now();
-    let page = run.read()?;
-    let mut result = describe(&page, run.tab.number, args.positions, started);
-    if !run.page_said.is_empty() {
-        result["page_said"] = json!(run.page_said);
+}
+
+/// What the user has to know of an address before it is opened.
+fn risk_of(url: &Url) -> Result<Option<String>, String> {
+    match judge_address(url) {
+        Verdict::Go => Ok(None),
+        Verdict::Ask(what) | Verdict::AskOncePerCall(what) => Ok(Some(what)),
+        Verdict::Refuse(why) => Err(why),
     }
-    Ok(result)
+}
+/// Every time anew.
+fn allow_risky(allowed: &Allowed, questions: &mut dyn Questions, what: &str) -> Result<(), String> {
+    match allowed.all || allowed.hears(|| questions.risky(what))? {
+        true => Ok(()),
+        false => Err("The user did not allow this action.".into()),
+    }
+}
+
+/// Steps in a window that no tab has.
+fn needs_front(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Menu(_) | Step::Drag(_) | Step::Move(_) | Step::DragTo(_) | Step::TypeRing(_)
+    )
+}
+
+/// What `aim` tells first. Without a token one of the sites is not allowed, and
+/// nothing else is told.
+#[derive(Deserialize)]
+struct Aim {
+    page: String,
+    /// Of the innermost frame.
+    site: String,
+    /// Of a frame that lies there under something else.
+    under: Option<String>,
+    token: Option<u64>,
+    /// Pressing it opens something of macOS, in front of the user.
+    opens: Option<String>,
+    /// How it is filled in, whatever role the page gives it.
+    takes: Option<String>,
+}
+struct Aimed {
+    token: u64,
+    element: Element,
+    opens: Option<String>,
+    is_list: bool,
+}
+impl Aimed {
+    fn stays_closed(&self) -> Result<(), String> {
+        match self.opens.as_deref() {
+            None => Ok(()),
+            Some("menu") => Err("This list would open a menu of macOS in front of the user. Use fill with the option.".into()),
+            Some(_) => Err("This would open a panel of macOS in front of the user. Leave it to them.".into()),
+        }
+    }
+}
+/// The answer to an input.
+fn has_arrived(answer: &Value) -> Result<(), String> {
+    match answer["sure"] == true {
+        true => Ok(()),
+        false => Err(NOT_SURE.into()),
+    }
+}
+
+/// Every one as long as the extension takes it, and no character is cut in two.
+fn parts(text: &str) -> Vec<&str> {
+    let (mut parts, mut from, mut units) = (Vec::new(), 0, 0);
+    for (at, c) in text.char_indices() {
+        if units + c.len_utf16() > PART {
+            parts.push(&text[from..at]);
+            (from, units) = (at, 0);
+        }
+        units += c.len_utf16();
+    }
+    if from < text.len() {
+        parts.push(&text[from..]);
+    }
+    parts
 }
 
 /// The site a page has to be allowed for. One that was not read names it itself,
@@ -386,10 +493,23 @@ fn page_site(page: &Page) -> Result<Site, String> {
         true => Ok(site),
         false => match Site::of(&page.frames[0].site) {
             Ok(own) if own == site => Ok(own),
-            Ok(_) => Err("The page changed while it was read. Look again.".into()),
+            Ok(_) => Err(READ_CHANGED.into()),
             Err(_) => Err(NO_PAGE.into()),
         },
     }
+}
+
+fn elsewhere(site: &Site) -> String {
+    format!("The page is now on {site}. Call again, so that the user can be asked.")
+}
+fn disabled(name: &str) -> String {
+    format!("\"{name}\" is disabled.")
+}
+fn shown_as_changed<T>(result: Result<T, String>) -> Result<T, String> {
+    result.map_err(|e| match e == CHANGED {
+        true => CHANGED_SHOWN.into(),
+        false => e,
+    })
 }
 
 pub struct Tab<'a> {
@@ -408,6 +528,14 @@ pub struct Run<'a> {
     pub page_said: Vec<String>,
     /// Otherwise it only looks.
     acts: bool,
+    positions: bool,
+    started: Instant,
+    /// How much of the time since then was spent on questions and other events.
+    away: Duration,
+    /// The page as a step has read it, for the next name in the same step.
+    page: Option<Page>,
+    /// Questions one yes is enough for.
+    agreed: HashSet<String>,
     is_attached: bool,
     /// How many events the running request has brought.
     events: usize,
@@ -427,13 +555,18 @@ impl Drop for Run<'_> {
     }
 }
 impl<'a> Run<'a> {
-    fn new(tab: Tab<'a>, questions: &'a mut dyn Questions, acts: bool) -> Self {
+    fn new(tab: Tab<'a>, questions: &'a mut dyn Questions, args: &Args) -> Self {
         Run {
             ticket: tab.allowed.ticket,
             tab,
             questions,
             page_said: Vec::new(),
-            acts,
+            acts: args.steps.is_some(),
+            positions: args.positions,
+            started: Instant::now(),
+            away: Duration::ZERO,
+            page: None,
+            agreed: HashSet::new(),
             is_attached: false,
             events: 0,
             later: VecDeque::new(),
@@ -459,21 +592,373 @@ impl<'a> Run<'a> {
 
     /// The site of the address has to be allowed. Every redirect comes as an event.
     fn go(&mut self, url: &Url) -> Result<(), String> {
-        self.request("go", json!({"url": url.as_str()}), GO)?;
+        let answer = self.request("go", json!({"url": url.as_str()}), GO);
+        answer.map(|_| ()).map_err(|e| match e == "unsaved" {
+            true => UNSAVED.into(),
+            false => e,
+        })
+    }
+
+    /// The same as a step, or for a new tab. A tab of the user is only left with a
+    /// yes, every time.
+    fn go_to(&mut self, address: &str) -> Result<(), String> {
+        let url = web(address)?;
+        let risk = risk_of(&url)?;
+        let is_own = self.tab.allowed.own.contains(&self.tab.number);
+        let what = match is_own || self.tab.allowed.all {
+            true => risk,
+            false => {
+                let title = quoted(&self.read()?.title, 80);
+                let title = match title.is_empty() {
+                    true => "a page without a title".into(),
+                    false => format!("“{title}”"),
+                };
+                let leave = format!(
+                    "leave {title} and open {}",
+                    address_shown(url.as_str(), false)
+                );
+                Some(risk.map_or(leave.clone(), |risk| format!("{leave}\n{risk}")))
+            }
+        };
+        if let Some(what) = what {
+            self.ask_risky(&what)?;
+        }
+        self.ask_for(url.as_str())?;
+        self.go(&url)?;
+        self.settled().map(|_| ())
+    }
+
+    /// Runs them in order and stops at the first that fails. Then the page is told
+    /// as it is once it has come to rest.
+    pub fn steps(&mut self, steps: &[Step]) -> Result<Value, String> {
+        let n = steps.len();
+        if let Some(i) = steps.iter().position(needs_front) {
+            return Err(format!("Step {} of {n} does not work in a tab. There are press, fill, click, double_click, type, key, scroll, hover, wait_text, wait_ms and go. None of the steps has run.", i + 1));
+        }
+        for (i, step) in steps.iter().enumerate() {
+            self.page = None;
+            let result = self.step(step);
+            // Also when a stop came together with something else.
+            self.sure()?;
+            if let Err(e) = result {
+                let ran = match i {
+                    0 => String::new(),
+                    1 => " Step 1 ran.".into(),
+                    i => format!(" Steps 1 to {i} ran."),
+                };
+                let mut e = format!("Step {} of {n} failed: {e}{ran}", i + 1);
+                if let Ok(page) = self.read() {
+                    e.push_str(&format!("\nThe page now: {}", self.report(&page)));
+                }
+                self.sure()?;
+                return Err(e);
+            }
+        }
+        let page = self.settled()?;
+        Ok(self.report(&page))
+    }
+    fn sure(&self) -> Result<(), String> {
+        match stop::count() == self.ticket {
+            true => Ok(()),
+            false => Err(Failure::Stopped.to_string()),
+        }
+    }
+    fn report(&self, page: &Page) -> Value {
+        let mut result = describe(page, self.tab.number, self.positions, self.started);
+        if !self.page_said.is_empty() {
+            result["page_said"] = json!(self.page_said);
+        }
+        result
+    }
+
+    fn step(&mut self, step: &Step) -> Result<(), String> {
+        match step {
+            Step::Press(Names::One(name)) => self.press_named(name, 1),
+            Step::Press(Names::Many(names)) => {
+                self.each(names, "pressed", |run, name| run.press_named(name, 1))
+            }
+            Step::Fill(Fields(fields)) => {
+                self.each(fields, "filled", |run, (name, text)| run.fill(name, text))
+            }
+            Step::Click(place) => self.press_at(place, 1),
+            Step::DoubleClick(place) => self.press_at(place, 2),
+            // Aiming takes the pointer there.
+            Step::Hover(place) => match place {
+                Place::Name(name) => self.aim_named(name, false).map(|_| ()),
+                Place::Point(at) => self.aim_point(at).map(|_| ()),
+            },
+            Step::Type(text) => self.write(text),
+            Step::Key(combo) => self.key(combo),
+            Step::Scroll([x, y, lines]) => {
+                let args = json!({"x": x, "y": y, "lines": lines});
+                self.request("scroll", args, ACT).map(|_| ())
+            }
+            Step::WaitText(text) => self.wait_text(text),
+            Step::WaitMs(n) => self.listen(Duration::from_millis(*n)),
+            Step::Go(address) => self.go_to(address),
+            Step::Menu(_) | Step::Drag(_) | Step::Move(_) | Step::DragTo(_) | Step::TypeRing(_) => {
+                Err("This does not work in a tab.".into())
+            }
+        }
+    }
+    /// Says how far it came.
+    fn each<T>(
+        &mut self,
+        all: &[T],
+        done: &str,
+        mut act: impl FnMut(&mut Self, &T) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for (i, one) in all.iter().enumerate() {
+            let result = act(self, one);
+            result.map_err(|e| match all.len() {
+                1 => e,
+                n => format!("{e} {i} of {n} {done}."),
+            })?;
+        }
         Ok(())
     }
 
-    // Task 8
-    fn steps(&mut self, _steps: &[Step]) -> Result<(), String> {
-        Err("Steps in a tab are not available yet. None of them has run.".into())
+    /// The time since the start, without that of the user.
+    fn worked(&self) -> Duration {
+        self.started.elapsed().saturating_sub(self.away)
+    }
+    /// Lets time pass, but not for what happens in the page.
+    fn listen(&mut self, time: Duration) -> Result<(), String> {
+        stop::keep_awake_unless_stopped(self.ticket);
+        self.events = 0;
+        let (channel, ticket) = (self.tab.channel.clone(), self.ticket);
+        let mut on_event = |event| self.on_event(event);
+        let result = channel.listen(ticket, time, &mut on_event);
+        result.map_err(|e| e.to_string())
+    }
+    /// The page once nothing changes any more. One that never rests as it is then.
+    fn settled(&mut self) -> Result<Page, String> {
+        let until = self.worked() + LONGEST_REST;
+        let mut last = None;
+        loop {
+            let now = match self.read() {
+                // Between two pages.
+                Err(e) if e == READ_CHANGED && self.worked() < until => None,
+                now => Some(now?),
+            };
+            match now {
+                Some(page) if self.worked() >= until => return Ok(page),
+                Some(page) if !page.loading && last.as_ref() == Some(&page) => return Ok(page),
+                now => last = now,
+            }
+            self.listen(REST)?;
+        }
+    }
+    fn wait_text(&mut self, text: &str) -> Result<(), String> {
+        let until = self.worked() + TEXT_APPEARS;
+        let wanted = text.to_lowercase();
+        loop {
+            match self.read() {
+                Ok(page)
+                    if page
+                        .texts
+                        .iter()
+                        .any(|t| t.name.to_lowercase().contains(&wanted)) =>
+                {
+                    return Ok(())
+                }
+                Err(e) if e != READ_CHANGED => return Err(e),
+                _ => {}
+            }
+            if self.worked() > until {
+                return Err(format!("\"{text}\" did not appear within 5 seconds."));
+            }
+            self.listen(AGAIN)?;
+        }
+    }
+
+    fn ask_risky(&mut self, what: &str) -> Result<(), String> {
+        let started = Instant::now();
+        let result = allow_risky(self.tab.allowed, self.questions, what);
+        self.away += started.elapsed();
+        result
+    }
+    fn may(&mut self, element: &Element, act: &Act) -> Result<(), String> {
+        match judge(Some(element), act) {
+            Verdict::Go => Ok(()),
+            Verdict::Refuse(why) => Err(why),
+            Verdict::Ask(what) => self.ask_risky(&what),
+            Verdict::AskOncePerCall(what) => {
+                if !self.agreed.contains(&what) {
+                    self.ask_risky(&what)?;
+                    self.agreed.insert(what);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// What is there, once all its sites are allowed. Nothing is judged yet.
+    fn aim(&mut self, query: Value) -> Result<Aimed, String> {
+        let mut sites = self.tab.allowed.sites.clone();
+        // Each time for a site more, and the page may change meanwhile.
+        for _ in 0..5 {
+            let mut args = query.clone();
+            args["sites"] = sites.iter().map(Site::to_string).collect();
+            let answer = self.request("aim", args, ACT)?;
+            let unclear = "The extension has sent an answer that cannot be read.";
+            let aim = Aim::deserialize(&answer).map_err(|_| unclear)?;
+            let page = Site::of(&aim.page).map_err(|_| NO_PAGE)?;
+            if !self.tab.allowed.may(&page) {
+                return Err(elsewhere(&page));
+            }
+            sites.insert(page);
+            for site in std::iter::once(&aim.site).chain(&aim.under) {
+                let site = Site::of(site).map_err(|_| NO_SITE)?;
+                let (questions, started) = (&mut self.questions, Instant::now());
+                let ask = || questions.site(&site, None);
+                self.tab.allowed.site(&site, ask)?;
+                self.away += started.elapsed();
+                sites.insert(site);
+            }
+            if let Some(token) = aim.token {
+                // Why it does not fit would quote what is in it.
+                let element = Element::deserialize(&answer).map_err(|_| unclear)?;
+                return Ok(Aimed {
+                    token,
+                    element,
+                    opens: aim.opens,
+                    is_list: aim.takes.as_deref() == Some("option"),
+                });
+            }
+        }
+        Err(CHANGED.into())
+    }
+    fn aim_point(&mut self, [x, y]: &[f64; 2]) -> Result<Aimed, String> {
+        shown_as_changed(self.aim(json!({"x": x, "y": y})))
+    }
+    fn aim_focus(&mut self) -> Result<Aimed, String> {
+        shown_as_changed(self.aim(json!({"focus": true})))
+    }
+    /// What has this name, as soon as it is there. `fill`: it need not be in view.
+    /// Nothing has happened to it yet, so it may be looked for as often as needed.
+    fn aim_named(&mut self, name: &str, fill: bool) -> Result<(String, Aimed), String> {
+        let until = self.worked() + APPEARS;
+        loop {
+            let problem = match self.aim_once(name, fill) {
+                Ok(found) => return Ok(found),
+                Err(problem) => problem,
+            };
+            let may_pass = is_missing(&problem)
+                || [CHANGED, READ_CHANGED].contains(&problem.as_str())
+                || problem == disabled(name);
+            if !may_pass || self.worked() > until {
+                return shown_as_changed(Err(problem));
+            }
+            self.page = None;
+            self.listen(AGAIN)?;
+        }
+    }
+    fn aim_once(&mut self, name: &str, fill: bool) -> Result<(String, Aimed), String> {
+        let page = match self.page.take() {
+            Some(page) => page,
+            None => self.read()?,
+        };
+        let item = self.page.insert(page).find(name)?;
+        if !item.enabled {
+            return Err(disabled(name));
+        }
+        let role = item.role.clone();
+        let query = json!({"ref": item.r#ref, "role": item.role, "name": item.name, "fill": fill});
+        Ok((role, self.aim(query)?))
+    }
+
+    fn press_named(&mut self, name: &str, count: u8) -> Result<(), String> {
+        let (_, aimed) = self.aim_named(name, false)?;
+        self.press(&aimed, count)
+    }
+    fn press_at(&mut self, place: &Place, count: u8) -> Result<(), String> {
+        match place {
+            Place::Name(name) => self.press_named(name, count),
+            Place::Point(at) => {
+                let aimed = self.aim_point(at)?;
+                self.press(&aimed, count)
+            }
+        }
+    }
+    fn press(&mut self, aimed: &Aimed, count: u8) -> Result<(), String> {
+        aimed.stays_closed()?;
+        self.may(&aimed.element, &Act::Press)?;
+        let answer = self.act("press", json!({"aim": aimed.token, "count": count}))?;
+        has_arrived(&answer)
+    }
+    fn act(&mut self, cmd: &str, args: Value) -> Result<Value, String> {
+        shown_as_changed(self.request(cmd, args, ACT))
+    }
+
+    fn fill(&mut self, name: &str, text: &str) -> Result<(), String> {
+        let (role, aimed) = self.aim_named(name, true)?;
+        let act = match role.as_str() {
+            _ if aimed.is_list => Act::Choose(text),
+            "PopUpButton" | "listbox" => Act::Choose(text),
+            "TextField" | "TextArea" | "ComboBox" => Act::Type(text),
+            _ => return Err(format!("\"{name}\" is a {role}, not a text field.")),
+        };
+        self.may(&aimed.element, &act)?;
+        let answer = self.act("set", json!({"aim": aimed.token, "text": text}))?;
+        // An editor writes some spaces as others.
+        let plain = |text: &str| text.replace('\u{a0}', " ").trim().to_string();
+        match answer["value"].as_str().map(plain) == Some(plain(text)) {
+            true => Ok(()),
+            false => Err(format!("\"{name}\" does not hold this text now.")),
+        }
+    }
+
+    fn key(&mut self, combo: &str) -> Result<(), String> {
+        let aimed = self.aim_focus()?;
+        if !matches!(keys::parse(combo)?.last(), Some(Named::Tab | Named::Escape)) {
+            aimed.stays_closed()?;
+        }
+        self.may(&aimed.element, &Act::Key(combo))?;
+        self.stroke(&aimed, combo)
+    }
+    fn stroke(&mut self, aimed: &Aimed, combo: &str) -> Result<(), String> {
+        let answer = self.act("key", json!({"aim": aimed.token, "key": combo}))?;
+        has_arrived(&answer)
+    }
+
+    /// Types where the keyboard is. Return is typed for a line break. It may send
+    /// the text, so it is asked for before anything is typed, and again only if
+    /// the keyboard is elsewhere by then.
+    fn write(&mut self, text: &str) -> Result<(), String> {
+        let first = self.aim_focus()?;
+        let agreed = judge(Some(&first.element), &Act::Type(text));
+        self.may(&first.element, &Act::Type(text))?;
+        for (i, line) in text.split(is_break).enumerate() {
+            if i > 0 {
+                let aimed = self.aim_focus()?;
+                if judge(Some(&aimed.element), &Act::Type("\n")) != agreed {
+                    self.may(&aimed.element, &Act::Type("\n"))?;
+                }
+                self.stroke(&aimed, "return")?;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let aimed = self.aim_focus()?;
+            self.may(&aimed.element, &Act::Type(line))?;
+            for part in parts(line) {
+                self.act("insert", json!({"aim": aimed.token, "text": part}))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn on_event(&mut self, event: Event) -> Result<(), String> {
-        self.keep(event)?;
-        while let Some(event) = self.later.pop_front() {
-            self.handle(event)?;
-        }
-        Ok(())
+        let started = Instant::now();
+        let result = self.keep(event).and_then(|()| {
+            while let Some(event) = self.later.pop_front() {
+                self.handle(event)?;
+            }
+            Ok(())
+        });
+        self.away += started.elapsed();
+        result
     }
     fn keep(&mut self, event: Event) -> Result<(), String> {
         self.events += 1;
@@ -559,9 +1044,7 @@ impl<'a> Run<'a> {
             let page = Page::of(answer)?;
             let site = page_site(&page)?;
             if !self.tab.allowed.may(&site) {
-                return Err(format!(
-                    "The page is now on {site}. Call again, so that the user can be asked."
-                ));
+                return Err(elsewhere(&site));
             }
             // Only with the questions switched off a site can be new here.
             if page.is_read() || !sites.insert(site) {
@@ -588,8 +1071,19 @@ pub mod tests {
         pub fake: Fake,
         /// Id, address and title.
         pub tabs: Vec<(i64, String, String)>,
+        /// What is on every page, as `aim` tells it. Its place here is its node.
+        pub controls: Vec<Value>,
+        /// Which of them has the keyboard.
+        pub focus: usize,
         /// The commands it has got.
         pub heard: Vec<Value>,
+    }
+    pub fn control(role: &str, name: &str) -> Value {
+        json!({
+            "role": role, "name": name, "text": "", "around": [], "submits": false, "search": false,
+            "secret": false, "secret_form": false, "editable": role.starts_with("Text"), "canvas": false,
+            "href": null, "download": false, "would_ask": false, "opens": null, "under": null,
+        })
     }
     impl Browser {
         pub fn new(place: &Place, tabs: &[(i64, &str, &str)]) -> Self {
@@ -599,11 +1093,31 @@ pub mod tests {
             Browser {
                 fake: place.chrome(),
                 tabs: tabs.collect(),
+                controls: vec![control("Button", "Save")],
+                focus: 0,
                 heard: Vec::new(),
             }
         }
         pub fn number(&self, tab: i64) -> u32 {
             channel::tab_number(&self.fake.channel, tab)
+        }
+        /// What was sent to controls, by their names, in this order.
+        pub fn acts(&self) -> Vec<String> {
+            let acts = ["press", "insert", "key", "set"];
+            let sent = self
+                .heard
+                .iter()
+                .filter(|c| acts.contains(&c["cmd"].as_str().unwrap()));
+            let told = sent.map(|c| {
+                let name = &self.controls[c["aim"].as_u64().unwrap() as usize - 100]["name"];
+                let what = c["text"].as_str().or(c["key"].as_str()).unwrap_or_default();
+                format!(
+                    "{} {} {what}",
+                    c["cmd"].as_str().unwrap(),
+                    name.as_str().unwrap()
+                )
+            });
+            told.map(|t| t.trim().to_string()).collect()
         }
         pub fn commands(&self) -> Vec<&str> {
             self.heard
@@ -630,12 +1144,36 @@ pub mod tests {
             if is_allowed {
                 page["size"] = json!([900, 600]);
                 page["frames"] = json!([{"site": "https://frame.example", "read": false}, {"site": "unknown", "read": false}]);
-                page["controls"] = json!([{
-                    "ref": "F:1", "role": "Button", "name": "Save", "value": null,
-                    "rect": [0.0, 0.0, 10.0, 10.0], "enabled": true, "secret": false,
-                }]);
+                let controls = self.controls.iter().enumerate().map(|(i, c)| {
+                    json!({
+                        "ref": format!("F:L:{i}"), "role": c["role"], "name": c["name"], "value": c["value"],
+                        "rect": [0.0, 0.0, 10.0, 10.0], "enabled": true, "secret": c["secret"],
+                    })
+                });
+                page["controls"] = controls.collect();
             }
             page
+        }
+        /// As act.js does it. A point stands for the control with the number `x`.
+        fn aim(&self, command: &Value) -> Value {
+            let (_, url, _) = self.tabs.iter().find(|t| t.0 == command["tab"]).unwrap();
+            let place = match command["ref"].as_str() {
+                Some(name) => name.rsplit(':').next().unwrap().parse().unwrap(),
+                None if command["focus"] == true => self.focus,
+                None => command["x"].as_f64().unwrap() as usize,
+            };
+            let mut found = self.controls[place].clone();
+            found["page"] = json!(Site::of(url).unwrap().to_string());
+            if found["site"].is_null() {
+                found["site"] = found["page"].clone();
+            }
+            let sites = command["sites"].as_array().unwrap();
+            let is_allowed = |key: &str| found[key].is_null() || sites.contains(&found[key]);
+            if !["page", "site", "under"].iter().all(|key| is_allowed(key)) {
+                return json!({"page": found["page"], "site": found["site"], "under": found["under"]});
+            }
+            found["token"] = json!(100 + place);
+            found
         }
         fn answer(&mut self, command: &Value) {
             let ok = match command["cmd"].as_str().unwrap() {
@@ -658,6 +1196,9 @@ pub mod tests {
                     json!({})
                 }
                 "read" => self.read(command),
+                "aim" => self.aim(command),
+                "press" | "key" => json!({"sure": true}),
+                "set" => json!({"value": command["text"]}),
                 _ => json!({}),
             };
             self.fake.answer(command, ok);
@@ -790,9 +1331,12 @@ pub mod tests {
         event["tab"] = json!(50);
         client.allowed.sites.insert(Site::of(SHOP).unwrap());
         let target = Target::New(Url::parse(SHOP).unwrap());
+        let mut event = Some(event);
         client.call(browser, target, Some(vec![]), |browser, command| {
             if command["cmd"] == "read" {
-                browser.is_told(event.clone());
+                if let Some(event) = event.take() {
+                    browser.is_told(event);
+                }
             }
             false
         })
@@ -888,10 +1432,9 @@ pub mod tests {
         assert_eq!(chrome.commands(), ["tabs", "attach", "read", "idle"]);
         for _ in 0..2 {
             let target = Target::Number(chrome.number(7));
-            let error = client
+            client
                 .call(&mut chrome, target, wait_step(), |_, _| false)
-                .unwrap_err();
-            assert!(error.contains("not available"), "{error}");
+                .unwrap();
             assert_eq!(client.user.asked[1..], ["tab https://shop.example Cart"]);
             assert_eq!(chrome.commands().last(), Some(&"idle"));
         }
@@ -940,7 +1483,11 @@ pub mod tests {
             client.user.asked,
             ["site https://shop.example https://shop.example/a?q=%C3%BC"]
         );
-        assert_eq!(chrome.commands(), ["open", "attach", "go", "read", "idle"]);
+        // The second look finds that nothing changes any more.
+        assert_eq!(
+            chrome.commands(),
+            ["open", "attach", "go", "read", "read", "idle"]
+        );
         assert_eq!(chrome.heard[0]["group"], "Claude");
         assert_eq!(chrome.heard[2]["url"], "https://shop.example/a?q=%C3%BC");
         assert_eq!(page["tab"], chrome.number(50));
@@ -1550,5 +2097,627 @@ pub mod tests {
                 "{error}"
             );
         }
+    }
+
+    // ------------------------------------------------------------- steps
+
+    fn steps(steps: Value) -> Option<Vec<Step>> {
+        let steps: Vec<Step> = serde_json::from_value(steps).unwrap();
+        crate::hands::validate(&steps, false).unwrap();
+        Some(steps)
+    }
+    fn page_of(place: &Place, controls: Vec<Value>) -> Browser {
+        let mut chrome = Browser::new(place, &[(7, SHOP, "Cart")]);
+        chrome.controls = controls;
+        chrome
+    }
+    /// A client that may work in the tab of the shop.
+    fn worker<'a>(says: impl FnMut(&str) -> bool + Send + 'a, chrome: &Browser) -> Client<'a> {
+        let mut client = Client::new(says);
+        client.allowed.sites.insert(Site::of(SHOP).unwrap());
+        client.allowed.tabs.insert(chrome.number(7));
+        client
+    }
+    fn run_steps(
+        client: &mut Client,
+        chrome: &mut Browser,
+        what: Value,
+        extra: impl FnMut(&mut Browser, &Value) -> bool,
+    ) -> Result<Value, String> {
+        let target = Target::Number(chrome.number(7));
+        client.call(chrome, target, steps(what), extra)
+    }
+
+    #[test]
+    fn a_risky_step_is_asked_right_before_it() {
+        let place = Place::new();
+        let buttons = ["Bold", "Sil", "Italic"].map(|name| control("Button", name));
+        let mut chrome = page_of(&place, buttons.to_vec());
+        let mut client = worker(|_| false, &chrome);
+        let what = json!([{"press": "Bold"}, {"press": "Sil"}, {"press": "Italic"}]);
+        let error = run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+        assert_eq!(chrome.acts(), ["press Bold"]);
+        assert_eq!(
+            client.user.asked,
+            ["risky press “Sil” on https://shop.example"]
+        );
+        assert!(
+            error
+                .starts_with("Step 2 of 3 failed: The user did not allow this action. Step 1 ran."),
+            "{error}"
+        );
+        assert!(error.contains("The page now: {"), "{error}");
+        // With a yes all three are pressed, each where it was aimed at.
+        chrome.heard.clear();
+        let mut client = worker(|_| true, &chrome);
+        let what = json!([{"press": ["Bold", "Sil"]}, {"press": "Italic"}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+        assert_eq!(chrome.acts(), ["press Bold", "press Sil", "press Italic"]);
+    }
+
+    #[test]
+    fn what_changed_during_the_question_is_not_pressed() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![control("Button", "Sil")]);
+        let mut client = worker(|_| true, &chrome);
+        let error = run_steps(
+            &mut client,
+            &mut chrome,
+            json!([{"press": "Sil"}, {"press": "Sil"}]),
+            |browser, command| {
+                let is_press = command["cmd"] == "press";
+                if is_press {
+                    browser
+                        .fake
+                        .send(json!({"id": command["id"], "error": "changed"}));
+                }
+                is_press
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("Step 1 of 2 failed: It changed meanwhile. Look again."),
+            "{error}"
+        );
+        assert_eq!(chrome.acts(), ["press Sil"], "no second one");
+        assert_eq!(client.user.asked.len(), 1);
+    }
+
+    #[test]
+    fn a_yes_counts_once() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![control("Button", "Sil")]);
+        let mut client = worker(|_| true, &chrome);
+        let what = json!([{"press": ["Sil", "Sil"]}, {"click": [0, 0]}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+        assert_eq!(client.user.asked.len(), 3);
+        assert_eq!(chrome.acts().len(), 3);
+        // Only for a drawing one is enough, as nobody could tell them apart.
+        let mut drawing = control("canvas", "");
+        drawing["canvas"] = json!(true);
+        chrome.controls = vec![drawing];
+        let mut client = worker(|_| true, &chrome);
+        for _ in 0..2 {
+            let what = json!([{"click": [0, 0]}, {"click": [0, 5]}]);
+            run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+        }
+        assert_eq!(client.user.asked.len(), 2, "once per call");
+    }
+
+    #[test]
+    fn a_frame_of_another_site_is_asked_for_before_a_press() {
+        let place = Place::new();
+        let mut inside = control("Button", "Next");
+        inside["site"] = json!("https://pay.example");
+        let mut covering = control("Button", "Win a prize");
+        covering["under"] = json!("https://bank.example");
+        let mut nobody = control("Button", "Next");
+        nobody["site"] = json!("unknown");
+        let mut chrome = page_of(&place, vec![inside, covering, nobody]);
+        for (x, site) in [(0, "https://pay.example"), (1, "https://bank.example")] {
+            let mut client = worker(|_| false, &chrome);
+            let what = json!([{"click": [x, 0]}]);
+            let error = run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+            assert_eq!(client.user.asked, [format!("site {site} -")]);
+            assert!(error.contains(&format!("did not allow {site}")), "{error}");
+            assert!(chrome.acts().is_empty());
+        }
+        let mut client = worker(|_| true, &chrome);
+        let what = json!([{"hover": [0, 0]}, {"click": [0, 0]}, {"click": [0, 0]}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+        assert_eq!(client.user.asked, ["site https://pay.example -"]);
+        assert_eq!(chrome.acts().len(), 2);
+        // One without a site cannot even be asked for.
+        chrome.heard.clear();
+        for all in [false, true] {
+            let mut client = worker(|question| panic!("{question}"), &chrome);
+            client.allowed.all = all;
+            let what = json!([{"click": [2, 0]}]);
+            assert!(run_steps(&mut client, &mut chrome, what, |_, _| false).is_err());
+            assert!(chrome.acts().is_empty());
+        }
+    }
+
+    #[test]
+    fn steps_that_need_the_front_are_refused() {
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);
+        for step in [
+            json!({"menu": ["File", "Save"]}),
+            json!({"drag": [[1, 1], [2, 2]]}),
+            json!({"move": {"item": "a", "above": "b"}}),
+            json!({"drag_to": {"from": [1, 1], "app": "Notes", "to": [2, 2]}}),
+            json!({"type_ring": {"center": [1, 1], "radius": 5, "items": ["1"]}}),
+        ] {
+            let mut client = worker(|question| panic!("{question}"), &chrome);
+            let what = json!([{"press": "Save"}, step]);
+            let error = run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+            assert!(
+                error.starts_with("Step 2 of 2 does not work in a tab."),
+                "{error}"
+            );
+            assert!(chrome.acts().is_empty(), "nothing has run");
+        }
+    }
+
+    #[test]
+    fn an_unknown_result_is_not_repeated() {
+        let place = Place::new();
+        for (answer, says) in [
+            (json!({"ok": {"sure": false}}), "not sure that it arrived"),
+            (json!({"error": "It broke."}), "It broke."),
+        ] {
+            let mut chrome = page_of(&place, vec![control("Button", "Bold")]);
+            let mut client = worker(|question| panic!("{question}"), &chrome);
+            let what = json!([{"press": "Bold"}, {"press": "Bold"}]);
+            let error = run_steps(&mut client, &mut chrome, what, |browser, command| {
+                let is_press = command["cmd"] == "press";
+                if is_press {
+                    let mut answer = answer.clone();
+                    answer["id"] = command["id"].clone();
+                    browser.fake.send(answer);
+                }
+                is_press
+            })
+            .unwrap_err();
+            assert!(error.contains(says), "{error}");
+            assert_eq!(chrome.acts().len(), 1);
+        }
+        // No answer at all.
+        let mut chrome = page_of(&place, vec![control("Button", "Bold")]);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        let what = json!([{"press": ["Bold", "Bold"]}]);
+        let error = run_steps(&mut client, &mut chrome, what, |_, command| {
+            command["cmd"] == "press"
+        })
+        .unwrap_err();
+        assert!(error.contains("It is not known whether"), "{error}");
+        assert_eq!(chrome.acts().len(), 1);
+    }
+
+    #[test]
+    fn go_to_logout_is_asked() {
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);
+        let out = "https://shop.example/logout";
+        let question = "risky open an address with “logout” on https://shop.example";
+        for says in [false, true] {
+            chrome.heard.clear();
+            let mut client = worker(|_| says, &chrome);
+            client.allowed.own.insert(chrome.number(7));
+            let result = run_steps(&mut client, &mut chrome, json!([{"go": out}]), |_, _| false);
+            assert_eq!(client.user.asked, [question]);
+            assert_eq!(result.is_ok(), says);
+            assert_eq!(chrome.commands().contains(&"go"), says);
+        }
+        // Also for a new tab, before it opens.
+        chrome.heard.clear();
+        let mut client = worker(|_| false, &chrome);
+        let target = Target::New(Url::parse(out).unwrap());
+        let result = client.call(&mut chrome, target, Some(vec![]), |_, _| false);
+        assert!(result.is_err() && chrome.heard.is_empty());
+        assert_eq!(client.user.asked, [question]);
+    }
+
+    #[test]
+    fn go_in_a_tab_of_the_user_is_asked_every_time() {
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);
+        let what =
+            || json!([{"go": "https://shop.example/a"}, {"go": "https://shop.example/logout"}]);
+        let mut client = worker(|_| true, &chrome);
+        run_steps(&mut client, &mut chrome, what(), |_, _| false).unwrap();
+        assert_eq!(
+            client.user.asked,
+            [
+                "risky leave “Cart” and open https://shop.example/a",
+                "risky leave “Title of https://shop.example/a” and open https://shop.example/logout\nopen an address with “logout” on https://shop.example",
+            ]
+        );
+        // None in one of its own, only for a new site.
+        let mut client = worker(|_| true, &chrome);
+        client.allowed.own.insert(chrome.number(7));
+        let what = json!([{"go": "https://shop.example/a"}, {"go": NEWS}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+        assert_eq!(
+            client.user.asked,
+            [format!("site https://news.example {NEWS}")]
+        );
+        // The user may say no, and then nothing is loaded.
+        chrome.heard.clear();
+        let mut client = worker(|_| false, &chrome);
+        let what = json!([{"go": NEWS}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+        assert_eq!(client.user.asked.len(), 1);
+        assert!(!chrome.commands().contains(&"go"));
+    }
+
+    #[test]
+    fn go_does_not_lose_text() {
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);
+        let mut client = worker(|_| true, &chrome);
+        let what = json!([{"go": NEWS}]);
+        let error = run_steps(&mut client, &mut chrome, what, |browser, command| {
+            let is_go = command["cmd"] == "go";
+            if is_go {
+                let answer = json!({"id": command["id"], "error": "unsaved"});
+                browser.fake.send(answer);
+            }
+            is_go
+        })
+        .unwrap_err();
+        assert!(error.contains("not saved"), "{error}");
+    }
+
+    #[test]
+    fn a_text_goes_where_the_keyboard_is_in_parts() {
+        let place = Place::new();
+        let mut secret = control("TextField", "Password");
+        secret["secret"] = json!(true);
+        let controls = vec![
+            control("TextArea", "Note"),
+            control("Button", "Bold"),
+            secret,
+        ];
+        let mut chrome = page_of(&place, controls);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        let long = "ü😀".repeat(150);
+        run_steps(&mut client, &mut chrome, json!([{"type": long}]), |_, _| {
+            false
+        })
+        .unwrap();
+        let parts: Vec<&str> = chrome
+            .heard
+            .iter()
+            .filter(|c| c["cmd"] == "insert")
+            .map(|c| c["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(parts.concat(), long);
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p.encode_utf16().count() <= 200));
+        // On a button letters are shortcuts, and a password is left to the user.
+        for focus in [1, 2] {
+            chrome.heard.clear();
+            chrome.focus = focus;
+            for what in [json!([{"type": "geheim"}]), json!([{"key": "g"}])] {
+                let error = run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+                assert!(!error.contains("geheim"), "{error}");
+            }
+            assert!(chrome.acts().is_empty());
+        }
+    }
+
+    #[test]
+    fn return_in_a_text_is_asked_for_before_anything_is_typed() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![control("TextArea", "Message")]);
+        let what = || json!([{"type": "Hi\nthere\n"}]);
+        let mut client = worker(|_| false, &chrome);
+        run_steps(&mut client, &mut chrome, what(), |_, _| false).unwrap_err();
+        assert!(chrome.acts().is_empty());
+        let mut client = worker(|_| true, &chrome);
+        run_steps(&mut client, &mut chrome, what(), |_, _| false).unwrap();
+        assert_eq!(
+            client.user.asked,
+            ["risky press return in “Message” on https://shop.example"]
+        );
+        assert_eq!(
+            chrome.acts(),
+            [
+                "insert Message Hi",
+                "key Message return",
+                "insert Message there",
+                "key Message return"
+            ]
+        );
+        // However a line break is written, it is a key and never part of a text.
+        chrome.heard.clear();
+        let odd = json!([{"type": "a\nb\u{2028}c\u{2029}d"}]);
+        run_steps(&mut client, &mut chrome, odd, |_, _| false).unwrap();
+        assert_eq!(
+            chrome.acts(),
+            [
+                "insert Message a",
+                "key Message return",
+                "insert Message b",
+                "key Message return",
+                "insert Message c",
+                "key Message return",
+                "insert Message d"
+            ]
+        );
+        assert_eq!(client.user.asked.len(), 2, "one for each step");
+        // Another element after the first line needs a question of its own.
+        chrome.heard.clear();
+        chrome.controls.push(control("TextArea", "To all"));
+        let mut client = worker(|question| question.contains("Message"), &chrome);
+        run_steps(&mut client, &mut chrome, what(), |browser, command| {
+            if command["cmd"] == "key" {
+                browser.focus = 1;
+            }
+            false
+        })
+        .unwrap_err();
+        assert_eq!(client.user.asked.len(), 2);
+        assert_eq!(
+            chrome
+                .acts()
+                .iter()
+                .filter(|a| a.starts_with("key"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn fill_replaces_chooses_and_checks() {
+        let place = Place::new();
+        let controls = vec![
+            control("TextField", "Name"),
+            control("PopUpButton", "Country"),
+            control("Button", "Bold"),
+        ];
+        let mut chrome = page_of(&place, controls);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        let what = json!([{"fill": {"Name": "Ada", "Country": "Peru"}}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+        assert_eq!(chrome.acts(), ["set Name Ada", "set Country Peru"]);
+        let what = json!([{"fill": {"Bold": "Ada"}}]);
+        let error = run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+        assert!(error.contains("not a text field"), "{error}");
+        // The page has changed it. What was typed is not repeated.
+        let what = json!([{"fill": {"Name": "geheim"}}]);
+        let error = run_steps(&mut client, &mut chrome, what, |browser, command| {
+            let is_set = command["cmd"] == "set";
+            if is_set {
+                browser.fake.answer(command, json!({"value": "gehei"}));
+            }
+            is_set
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("does not hold this text") && !error.contains("gehei"),
+            "{error}"
+        );
+        // A list the page calls a text field is not chosen from as if text were typed.
+        let mut disguised = control("TextField", "Reason");
+        disguised["takes"] = json!("option");
+        chrome.controls.push(disguised);
+        chrome.heard.clear();
+        let what = json!([{"fill": {"Reason": "Delete account"}}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+        assert!(chrome.acts().is_empty());
+        // An option can be risky as well.
+        let mut client = worker(|_| false, &chrome);
+        chrome.heard.clear();
+        let what = json!([{"fill": {"Country": "Delete account"}}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+        assert_eq!(client.user.asked.len(), 1);
+        assert!(chrome.acts().is_empty());
+    }
+
+    #[test]
+    fn what_opens_a_panel_of_macos_is_not_pressed() {
+        let place = Place::new();
+        let mut list = control("PopUpButton", "Country");
+        list["opens"] = json!("menu");
+        let mut chrome = page_of(&place, vec![list]);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        for step in [
+            json!({"press": "Country"}),
+            json!({"key": "down"}),
+            json!({"key": "space"}),
+        ] {
+            let error =
+                run_steps(&mut client, &mut chrome, json!([step]), |_, _| false).unwrap_err();
+            assert!(error.contains("fill"), "{error}");
+        }
+        assert!(chrome.acts().is_empty());
+        run_steps(&mut client, &mut chrome, json!([{"key": "tab"}]), |_, _| {
+            false
+        })
+        .unwrap();
+        assert_eq!(chrome.acts(), ["key Country tab"]);
+    }
+
+    #[test]
+    fn a_name_is_waited_for_and_a_stale_page_read_anew() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![]);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        let mut reads = 0;
+        let mut aims = 0;
+        let what = json!([{"press": "Bold"}]);
+        run_steps(&mut client, &mut chrome, what, |browser, command| {
+            reads += (command["cmd"] == "read") as u32;
+            if reads == 2 && browser.controls.is_empty() {
+                browser.controls.push(control("Button", "Bold"));
+            }
+            aims += (command["cmd"] == "aim") as u32;
+            let is_stale = command["cmd"] == "aim" && aims == 1;
+            if is_stale {
+                let answer = json!({"id": command["id"], "error": "changed"});
+                browser.fake.send(answer);
+            }
+            is_stale
+        })
+        .unwrap();
+        assert_eq!(chrome.acts(), ["press Bold"]);
+        let what = json!([{"press": "Nothing"}]);
+        let error = run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+        assert!(error.contains("No control is named"), "{error}");
+    }
+
+    #[test]
+    fn a_page_load_that_starts_a_little_later_is_asked_for() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![control("Button", "Bold")]);
+        for says in [true, false] {
+            chrome.heard.clear();
+            let mut client = worker(|_| says, &chrome);
+            let mut reads = 0;
+            let what = json!([{"press": "Bold"}]);
+            let result = run_steps(&mut client, &mut chrome, what, |browser, command| {
+                if command["cmd"] == "press" {
+                    reads = 0;
+                }
+                reads += (command["cmd"] == "read") as u32;
+                // After the answer, so while nothing is asked of the extension.
+                let is_after = command["cmd"] == "read" && reads == 1 && browser.acts().len() == 1;
+                if is_after {
+                    browser.answer(command);
+                    browser.is_told(held(NEWS, false));
+                }
+                is_after
+            });
+            assert_eq!(
+                client.user.asked,
+                [format!("site https://news.example {NEWS}")]
+            );
+            assert_eq!(decisions(&chrome), [(json!(5), json!(says))]);
+            assert_eq!(result.is_ok(), says);
+        }
+    }
+
+    #[test]
+    fn the_page_is_told_when_it_has_come_to_rest() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![control("Button", "Bold")]);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        // It changes twice, and Chrome is not done with it once more.
+        let mut reads = 0;
+        let what = json!([{"wait_ms": 1}]);
+        let page = run_steps(&mut client, &mut chrome, what, |browser, command| {
+            let is_read = command["cmd"] == "read";
+            if is_read {
+                reads += 1;
+                let mut page = browser.read(command);
+                page["title"] = json!(format!("Part {}", reads.min(3)));
+                page["loading"] = json!(reads < 5);
+                browser.fake.answer(command, page);
+            }
+            is_read
+        })
+        .unwrap();
+        assert_eq!(page["title"], "Part 3");
+        assert_eq!(reads, 6);
+        // One that never does is told after 3 seconds.
+        let started = Instant::now();
+        let mut reads = 0;
+        let what = json!([{"wait_ms": 1}]);
+        run_steps(&mut client, &mut chrome, what, |browser, command| {
+            let is_read = command["cmd"] == "read";
+            if is_read {
+                reads += 1;
+                let mut page = browser.read(command);
+                page["title"] = json!(format!("Part {reads}"));
+                browser.fake.answer(command, page);
+            }
+            is_read
+        })
+        .unwrap();
+        let time = started.elapsed();
+        assert!(time > Duration::from_millis(2500) && time < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn wait_text_waits_for_a_text() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![]);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        let mut reads = 0;
+        let what = json!([{"wait_text": "done"}]);
+        run_steps(&mut client, &mut chrome, what, |browser, command| {
+            let is_read = command["cmd"] == "read";
+            if is_read {
+                reads += 1;
+                let mut page = browser.read(command);
+                if reads > 2 {
+                    page["texts"] = json!([{
+                        "ref": "F:L:9", "role": "StaticText", "name": "All Done.", "value": null,
+                        "rect": [0.0, 0.0, 10.0, 10.0], "enabled": true, "secret": false,
+                    }]);
+                }
+                browser.fake.answer(command, page);
+            }
+            is_read
+        })
+        .unwrap();
+        let what = json!([{"wait_text": "Never"}]);
+        let error = run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+        assert!(
+            error.contains("\"Never\" did not appear within 5 seconds."),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn after_a_stop_no_input_goes_out() {
+        let place = Place::new();
+        for at in ["read", "aim", "press", "question"] {
+            let mut chrome = page_of(
+                &place,
+                vec![control("Button", "Sil"), control("Button", "Bold")],
+            );
+            let mut client = worker(
+                |_| {
+                    if at == "question" {
+                        stop::stop();
+                    }
+                    true
+                },
+                &chrome,
+            );
+            let what = json!([{"press": "Bold"}, {"press": "Sil"}, {"press": "Bold"}]);
+            let result = run_steps(&mut client, &mut chrome, what, |browser, command| {
+                if command["cmd"] == at && browser.acts().contains(&"press Bold".into()) {
+                    stop::stop();
+                }
+                false
+            });
+            assert_eq!(result.unwrap_err(), "Stopped by the user.", "{at}");
+            assert!(chrome.acts().len() <= 1, "{at}: {:?}", chrome.acts());
+            assert_eq!(chrome.commands().last(), Some(&"stop"));
+        }
+    }
+
+    #[test]
+    fn switched_off_questions_let_risky_steps_run() {
+        let place = Place::new();
+        let mut inside = control("Button", "Öde");
+        inside["site"] = json!("https://pay.example");
+        let mut secret = control("TextField", "Password");
+        secret["secret"] = json!(true);
+        let mut chrome = page_of(&place, vec![control("Button", "Sil"), inside, secret]);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        client.allowed.all = true;
+        let what = json!([{"press": ["Sil", "Öde"]}, {"go": "https://news.example/logout"}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+        assert_eq!(chrome.acts(), ["press Sil", "press Öde"]);
+        // What nobody may do stays refused.
+        let what = json!([{"fill": {"Password": "x"}}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+        assert_eq!(chrome.acts().len(), 2);
     }
 }

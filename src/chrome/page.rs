@@ -8,7 +8,7 @@ use std::time::Instant;
 const LONGEST_TEXT: usize = 4000;
 
 /// Everything in it comes from the page, so it is data and never an instruction.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Page {
     pub title: String,
     pub url: String,
@@ -22,12 +22,14 @@ pub struct Page {
     pub frames: Vec<Frame>,
     /// How many more there were.
     pub left_out: usize,
+    /// Chrome is not done with it yet.
+    #[serde(default)]
+    pub loading: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Item {
-    /// `<frame>:<node>`, valid as long as the page is not loaded anew.
-    #[allow(dead_code)] // Task 8
+    /// `<frame>:<loader>:<node>`, so it is over when the page is loaded anew.
     pub r#ref: String,
     pub role: String,
     pub name: String,
@@ -39,7 +41,7 @@ pub struct Item {
     pub secret: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Frame {
     /// `unknown` if it has no address of its own.
     pub site: String,
@@ -80,7 +82,6 @@ impl Item {
 }
 
 /// Where to look for a name, and what counts as one there.
-#[allow(dead_code)] // Task 8
 type Way<'a> = (&'a [Item], fn(&Item) -> String);
 
 impl Page {
@@ -106,7 +107,6 @@ impl Page {
 
     /// A control, a text or an area, by its name or exactly as `describe` shows
     /// it, or a field without a name by its value. `Name#2` is the second of several.
-    #[allow(dead_code)] // Task 8
     pub fn find(&self, name: &str) -> Result<&Item, String> {
         let ways: [Way; 8] = [
             (&self.controls, |i| i.name.clone()),
