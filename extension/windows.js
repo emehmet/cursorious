@@ -55,6 +55,8 @@ export const activate = async tab => {
   await chrome.tabs.update(tab, { active: true });
 };
 
+/** Tabs opened here that still have the empty page they began with. */
+export const begun = new Set();
 /** Our groups, by window and name. The user may have one with the same name. */
 const groups = new Map();
 
@@ -67,6 +69,7 @@ export async function open(name, stop) {
     check(stop);
     await group(tab, windowId, name);
     check(stop);
+    begun.add(tab);
   } catch (error) {
     // Nobody will hear of it, so it must not stay behind.
     await chrome.tabs.remove(tab).catch(() => {});

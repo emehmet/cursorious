@@ -178,6 +178,54 @@ test('a page load that crosses the end is not let through', async () => {
   }
 });
 
+test('a page that has been left without a request yet is waited for', async () => {
+  for (const end of ['idle', 'release', 'stop']) {
+    for (const frame of ['main 7', 'draft']) {
+      const order = `${end}, ${frame}`;
+      await start();
+      await ask('attach', { tab: 7 });
+      hasFrame('draft', 2);
+      calls.length = 0;
+      says({ what: 'unload', asks: true }, undefined, undefined, frame === 'draft' ? 2 : 1);
+      const done = ask(end, { tab: 7, stop: 1 });
+      await waits(50);
+      assert.equal(count(7, 'Fetch.disable'), 0, order);
+      pauses('late', frame);
+      await done;
+      assert.deepEqual([failed(), passed()], [['late'], []], order);
+      assert.ok(methods(7).indexOf('Fetch.failRequest') < methods(7).indexOf('Fetch.disable'), order);
+    }
+  }
+});
+
+test('but not for ever, whatever the page says', async () => {
+  for (const end of ['idle', 'release', 'stop']) {
+    await start();
+    await ask('attach', { tab: 7 });
+    const speak = () => says({ what: 'unload', asks: true });
+    speak();
+    const again = setInterval(speak, 20);
+    const started = Date.now();
+    await ask(end, { tab: 7, stop: 1 });
+    clearInterval(again);
+    assert.ok(Date.now() - started < 450, end);
+  }
+});
+
+test('a request Chrome has let go with idle is not told by the next call', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  const go = hold('Fetch.disable');
+  const idle = ask('idle', { tab: 7 });
+  await until('it is let through', () => count(7, 'Fetch.disable'));
+  pauses('late');
+  go();
+  await idle;
+  await ask('attach', { tab: 7 });
+  await waits(350);
+  assert.deepEqual(eventsSent('held'), []);
+});
+
 test('one without unsaved text goes on when the tab becomes idle, but not after a stop', async () => {
   for (const [end, wanted] of [['idle', []], ['stop', ['page']]]) {
     await start();
@@ -306,20 +354,50 @@ test('a page that does not answer is no unsaved text', async () => {
   assert.equal(count(7, 'Page.navigate'), 0);
 });
 
-test('the empty page a tab begins with is nothing to go back to', async () => {
+/** A history as Chrome keeps it. The new page is noted only after `go` has ended. */
+function remembers(...urls) {
+  const now = [...urls];
+  answers['Page.getNavigationHistory'] = () => ({ currentIndex: now.length - 1, entries: now.map(url => ({ url })) });
+  answers['Page.navigate'] = ({ url }) => void setTimeout(() => now.push(url), 30);
+  answers['Page.resetNavigationHistory'] = () => void now.splice(0, now.length - 1);
+  return now;
+}
+
+test('the empty page a new tab begins with is nothing to go back to', async () => {
   await start();
-  await ask('attach', { tab: 7 });
-  let urls = ['https://a.example/'];
-  answers['Page.getNavigationHistory'] = () => ({ currentIndex: urls.length - 1, entries: urls.map(url => ({ url })) });
-  await ask('go', { tab: 7, url: 'https://b.example/' });
-  assert.equal(count(7, 'Page.resetNavigationHistory'), 0);
-  urls = ['about:blank'];
-  // Chrome notes the new page only after `go` has ended.
-  answers['Page.navigate'] = () => void setTimeout(() => urls.push('https://b.example/'), 30);
-  answers['Page.resetNavigationHistory'] = () => void urls.splice(0, urls.length - 1);
-  await ask('go', { tab: 7, url: 'https://b.example/' });
+  const { ok: { tab } } = await ask('open', { group: 'History' });
+  await ask('attach', { tab });
+  const urls = remembers('about:blank');
+  await ask('go', { tab, url: 'https://b.example/' });
   assert.deepEqual(urls, ['https://b.example/']);
-  assert.equal(count(7, 'Page.resetNavigationHistory'), 1);
+  await ask('go', { tab, url: 'https://c.example/' });
+  await waits(50);
+  assert.deepEqual(urls, ['https://b.example/', 'https://c.example/']);
+});
+
+test('nor is it after a first page that could not be loaded', async () => {
+  await start();
+  const { ok: { tab } } = await ask('open', { group: 'History' });
+  await ask('attach', { tab });
+  const urls = remembers('about:blank');
+  answers['Page.navigate'] = ({ url }) => (urls.push(url), { errorText: 'net::ERR_CONNECTION_REFUSED' });
+  assert.deepEqual(await ask('go', { tab, url: 'https://b.example/' }), { error: 'net::ERR_CONNECTION_REFUSED' });
+  assert.deepEqual(urls, ['https://b.example/']);
+});
+
+test('go keeps the history of a tab', async () => {
+  const pages = ['https://x.example/', 'https://y.example/', 'https://z.example/'];
+  for (const isOurs of [false, true]) {
+    for (const before of [['about:blank', ...pages], ['about:blank', pages[0]], pages, ...(isOurs ? [] : [['about:blank']])]) {
+      await start();
+      const tab = isOurs ? (await ask('open', { group: 'History' })).ok.tab : 7;
+      await ask('attach', { tab });
+      const urls = remembers(...before);
+      assert.deepEqual(await ask('go', { tab, url: 'https://b.example/' }), { ok: {} });
+      await waits(50);
+      assert.deepEqual(urls, [...before, 'https://b.example/'], `${isOurs}`);
+    }
+  }
 });
 
 test('when Chrome has detached nothing is held any more', async () => {

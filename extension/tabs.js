@@ -1,7 +1,7 @@
 // The tabs the debugger is attached to.
 import { AHEAD, BINDING, GUARD, OFF, ON, WOULD_ASK } from './guard.js';
 import { check, send } from './link.js';
-import { isShown } from './windows.js';
+import { begun, isShown } from './windows.js';
 
 const DEBUGGER = '1.3';
 /** This long after a press a new tab counts as its result. */
@@ -155,7 +155,15 @@ function guardOff(state) {
   });
   return Promise.all([everywhere(state, OFF), ...scripts]);
 }
+/** A guard has spoken of unsaved text, and the request that belongs to it is on its way. */
+async function awaitRequests(state) {
+  const end = Date.now() + PATIENCE;
+  const isComing = () => [...state.reports.values()].some(r => r.asks && Date.now() - r.at < PATIENCE);
+  // The page can speak again and again.
+  while (isComing() && Date.now() < end) await wait(5);
+}
 async function unwatch(state) {
+  await awaitRequests(state);
   // Some are still being checked. A little more than that can take.
   if (!state.isGone) await briefly([...state.held.values()].map(one => one.check), PATIENCE + 100);
   if (state.held.size) await briefly(failHeld(state));
@@ -313,7 +321,10 @@ async function rest(state) {
   if (state.dialog) settleAlone(state, state.dialog);
   await briefly([...failHeld(state, one => one.isTold), guardOff(state)]);
   await unwatch(state);
-  if (!state.isGone) state.isEnding = false;
+  if (state.isGone) return;
+  // What came too late for an answer Chrome has let go itself.
+  state.held.clear();
+  state.isEnding = false;
 }
 
 /**
@@ -400,7 +411,10 @@ async function holdRequest(state, session, { requestId, redirectedRequestId, fra
   // A frame without a document has nothing to lose yet.
   const isLeft = isPage || [...state.contexts.values()].some(c => c.frame === frameId);
   if (!isLeft || !(state.isOn || state.isEnding)) return pass(state, one);
-  if (isPage && state.isGone) return fail(state, one);
+  if (isPage && state.isGone) {
+    state.reports.clear();
+    return fail(state, one);
+  }
   const { isOn } = state;
   const hold = ++numbers;
   state.held.set(hold, one);
@@ -462,17 +476,21 @@ export async function go(tab, address, stop) {
   if (asks.includes(true)) throw new Error('unsaved');
   // It may have something to lose as well.
   if (asks.includes(undefined)) throw new Error('The page does not answer.');
-  const isNew = (await history(tab))?.beginsEmpty;
+  // What the user can go back to stays, also in a tab opened here.
+  const isNew = begun.has(tab) && (await history(tab))?.isEmpty;
   check(stop);
   const { errorText } = await command(tab, null, 'Page.navigate', { url });
-  if (errorText) throw new Error(errorText);
+  // A page that could not be loaded is in the history as well.
   if (isNew) await forgetEmpty(tab);
+  if (errorText) throw new Error(errorText);
 }
 
 /** Null while Chrome changes from one page to the next. */
 async function history(tab) {
   const answer = await command(tab, null, 'Page.getNavigationHistory').catch(() => null);
-  return answer && { beginsEmpty: answer.entries?.[0]?.url === EMPTY, at: answer.currentIndex };
+  if (!answer) return null;
+  const beginsEmpty = answer.entries?.[0]?.url === EMPTY;
+  return { beginsEmpty, isEmpty: beginsEmpty && answer.entries.length === 1, at: answer.currentIndex };
 }
 /**
  * Measured: going back to the empty page a tab begins with needs no request, so
@@ -482,7 +500,7 @@ async function history(tab) {
 async function forgetEmpty(tab) {
   for (let tries = 0; tries < 10; tries++) {
     const now = await history(tab);
-    if (now && !now.beginsEmpty) return;
+    if (now && !now.beginsEmpty) return begun.delete(tab);
     if (now?.at) await command(tab, null, 'Page.resetNavigationHistory').catch(() => {});
     else await wait(20);
   }
