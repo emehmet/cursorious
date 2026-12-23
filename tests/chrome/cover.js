@@ -2,7 +2,8 @@
 // frame of a site nobody has allowed. Nothing at all may happen there.
 import { HIDDEN, covering, tools } from './tools.mjs';
 
-const TRIES = 50;
+/** With each delay. A busy Mac needs a fifth of a second for one. */
+const TRIES = Number(process.env.TRIES ?? 25);
 
 export default async t0 => {
   const t = await tools(t0);

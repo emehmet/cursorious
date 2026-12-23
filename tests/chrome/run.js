@@ -328,7 +328,7 @@ async function begin() {
   };
   const isUserShown = () => inWorker(`chrome.tabs.get(${user.tab}).then(t => t.active)`);
 
-  /** Looks all the time until `check()` ends it: the tab of the user is shown and Chrome is not in front. */
+  /** Looks all the time until the function it gives is called: the tab of the user is shown and Chrome is not in front. */
   const watching = () => {
     const seen = { inFront: 0, notShown: 0, looks: 0 };
     let isOver = false;
