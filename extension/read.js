@@ -22,10 +22,10 @@ const TOO_MANY = 'Too many secret fields.';
  * Nothing else runs while secrets are taken out of all texts, not even a stop.
  * So there is a limit for what the secrets hold together and for what is looked
  * through, and above it nothing is read. The time depends on these two only.
- * Measured just below both: a quarter of a second at worst.
+ * Measured just below both: 0.3 seconds at worst, also for what cannot be decoded.
  */
 const MOST_CHARACTERS = 50_000;
-const MOST_WORK = 2_500_000;
+const MOST_WORK = 2_000_000;
 /** So much more of a text is looked through than can be shown. */
 const SPARE = 1000;
 /** A shorter secret is part of too many words. */
@@ -131,12 +131,15 @@ function secretsOf(nodes, boxes) {
 const allSecrets = (ax, boxes) =>
   [...ax].reduce((all, [frame, nodes]) => all.union(secretsOf(nodes, boxes.get(frame))), new Set());
 
+const isLong = string => [...string].length >= SHORTEST_SECRET;
 /** How a secret may be written elsewhere, apart from the encodings of an address. */
 function formsOf(secret) {
   const forms = [];
   for (const part of new Set([secret, secret.replaceAll('\n', '\r\n'), ...secret.split('\n')])) {
-    const plain = part.trim().replace(/\s+/g, ' ');
-    if ([...plain].length >= SHORTEST_SECRET) forms.push(part, plain);
+    const inner = part.trim();
+    if (inner && isLong(part)) forms.push(part);
+    // The page shows several spaces as one.
+    if (isLong(inner)) forms.push(inner.replace(/\s+/g, ' '));
   }
   return forms;
 }
@@ -197,16 +200,16 @@ function finder(words) {
   };
 }
 
-/** One character of an address, however it is written, or any single one. */
-const WRITTEN = /%[0-7][\da-f]|%[cd][\da-f]%[89ab][\da-f]|%e[\da-f](?:%[89ab][\da-f]){2}|%f[0-7](?:%[89ab][\da-f]){3}|[^]/gi;
+/**
+ * One character of an address, however it is written, or any single one. Only
+ * what is valid UTF-8, as an error for each that is not takes very long.
+ */
+const WRITTEN = new RegExp([
+  '%[0-7]H', '%(?:c[2-9a-f]|dH)T', '%e0%[ab]HT', '%e[1-9a-cef]TT', '%ed%[89]HT',
+  '%f0%[9ab]HTT', '%f[1-3]TTT', '%f4%8HTT', '[^]',
+].join('|').replaceAll('T', '%[89ab]H').replaceAll('H', '[\\da-f]'), 'gi');
 const LONGEST_WRITTEN = 12;
-function decode(written) {
-  try {
-    return written.length > 1 ? decodeURIComponent(written) : written;
-  } catch {
-    return written;
-  }
-}
+const decode = written => (written.length > 1 ? decodeURIComponent(written) : written);
 /** The first characters of an address, and where each of them is written. `plus` is what a plus stands for. */
 function readAddress(string, length, plus) {
   const [begins, ends] = [[], []];
@@ -250,7 +253,8 @@ function hiding(secrets) {
     };
     spend();
     find(seen, isCut, i => (isHidden[i] = 1));
-    for (const plus of /[%+]/.test(seen) ? [' ', '+'] : []) {
+    // Without a plus both ways are the same.
+    for (const plus of seen.includes('+') ? [' ', '+'] : seen.includes('%') ? ['+'] : []) {
       spend();
       const { plain, begins, ends } = readAddress(string, length, plus);
       find(plain, isCut, i => isHidden.fill(1, begins[i], ends[i]));

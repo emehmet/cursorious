@@ -64,7 +64,11 @@ export default async t => {
   await zoom(1.5);
   await until('it is larger', () => page(tab, 'devicePixelRatio === 3'));
   await page(tab, 'scrollTo(0, 1500)');
-  await press(pays(await loaded([site, otherSite], 1))[0]);
+  // Measured: right after zoom and scroll Chrome loses one press in ten, and the next at the same place hits.
+  await until('the press in the frame hits', async () => {
+    await press(pays(await loaded([site, otherSite], 1))[0]);
+    return has((await read(site, otherSite)).texts, 'paid localhost true');
+  });
   await page(tab, 'document.getElementById("low").scrollIntoView({ block: "center" })');
   await press((await read(site)).controls.find(c => c.name === 'Low'));
   const zoomed = await read(site, otherSite);

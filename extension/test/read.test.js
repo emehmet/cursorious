@@ -244,6 +244,29 @@ test('no part of a secret that contains another one is left', () => {
   assert.deepEqual(left(['abcdef', 'defghi', 'jklm'], 'xabcdefghijklmx', 'abcd'), ['x[hidden]x', 'abcd']);
 });
 
+test('spaces count for the length of a secret', () => {
+  const left = (secret, ...texts) => names(beside([secret], texts).controls);
+  // The page shows several spaces as one.
+  assert.deepEqual(left('a    b', 'x a    b', 'x a b', 'a%20%20%20%20b', 'ab'), ['x [hidden]', 'x [hidden]', '[hidden]', 'ab']);
+  // But not a single letter for the spaces around it.
+  assert.deepEqual(left('a    ', 'a cat', 'q=a++++&r'), ['a cat', 'q=[hidden]&r']);
+  assert.deepEqual(left('a b', 'x a b'), ['x a b']);
+  assert.deepEqual(left('     ', 'a      b'), ['a      b']);
+});
+
+test('only what is valid is decoded, and all of it', () => {
+  const left = (secret, ...texts) => names(beside([secret], texts).controls);
+  const edges = '\u007f\u0080\u07ff\u0800\u0fff\u1000\ucfff\ud000\ud7ff\ue000\uffff\u{10000}\u{3ffff}\u{40000}\u{fffff}\u{100000}\u{10ffff}';
+  for (const one of edges) {
+    const secret = `ab${one}cd`;
+    const written = encodeURIComponent(secret);
+    assert.deepEqual(left(secret, `x${written}x`, `x${written.toLowerCase()}x`), ['x[hidden]x', 'x[hidden]x'], written);
+  }
+  for (const one of ['%C0%80', '%C1%BF', '%E0%9F%BF', '%ED%A0%80', '%F0%8F%BF%BF', '%F4%90%80%80', '%F5%80%80%80', '%80', '%E2%82', '%C3', '%']) {
+    assert.deepEqual(left('hunter', `${one}%68unter${one}`), [`${one}[hidden]${one}`]);
+  }
+});
+
 test('no secret is left in any encoding', () => {
   let seed = 7;
   const random = n => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
@@ -267,7 +290,7 @@ test('no secret is left in any encoding', () => {
     const from = random(4);
     // A part of it, one that overlaps its end, or another one.
     const other = [long.slice(from, from + 5), long.slice(-3) + word(3), word(5)][round % 3].toWellFormed();
-    const secrets = [long, other].filter(s => [...s.trim().replace(/\s+/g, ' ')].length >= 4);
+    const secrets = [long, other].filter(s => s.trim() && [...s].length >= 4);
     const whole = long + (round % 3 === 1 ? other.slice(3) : '');
     for (const way of encode) {
       for (const text of [`x=${way(long)}#y`, way(whole), `${way(other)}${way(long)}`]) {
@@ -323,6 +346,17 @@ test('taking out secrets does not take long', () => {
     }
   }
   assert.equal(within(1000, ['aaaa'], Array(2000).fill(a(1e6)), 'StaticText'), null);
+  // Many different beginnings of secrets, in a text that has to be decoded as well.
+  let seed = 7;
+  const letters = count => Array.from({ length: count }, () =>
+    String.fromCharCode(97 + ((seed = (seed * 1103515245 + 12345) % 2147483648) % 26))).join('');
+  const many = Array.from({ length: 8300 }, () => letters(5)).join('\n');
+  assert.ok(within(1000, [many], Array.from({ length: 500 }, () => `${letters(1298)}+%`)));
+  // What cannot be decoded is no more work than the rest.
+  for (const one of ['%C0%80', '%ED%A0%80', '%F5%80%80%80', '%F4%90%80%80', '%E2%82', '%80', '%']) {
+    assert.ok(within(700, ['aaaa'], Array(600).fill(one.repeat(1296 / one.length))), one);
+    assert.ok(within(700, ['aaaa'], Array(150).fill(one.repeat(5000 / one.length)), 'StaticText'), one);
+  }
 });
 
 // --- The command, with a Chrome that answers for three frames
