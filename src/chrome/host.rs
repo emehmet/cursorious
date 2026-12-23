@@ -22,8 +22,10 @@ fn file(folder: &Path) -> PathBuf {
 /// Lets our extension, and no other, start `binary`.
 #[allow(dead_code)] // Task 11
 pub fn connect(folder: &Path, binary: &Path) -> Result<(), String> {
-    // The path would be gone as soon as the disk image is ejected.
-    if binary.starts_with("/Volumes") {
+    // The path would be gone as soon as the disk image is ejected. macOS may
+    // also run a copy opened from there under a random path.
+    let translocated = binary.iter().any(|part| part == "AppTranslocation");
+    if binary.starts_with("/Volumes") || translocated {
         return Err(if turkish() {
             "Önce Cursorious’u Uygulamalar klasörüne taşı."
         } else {
@@ -79,9 +81,13 @@ mod tests {
         let binary = Path::new("/Applications/Cursorious.app/Contents/MacOS/cursorious");
 
         assert!(!is_connected(&dir));
-        let image = Path::new("/Volumes/Cursorious/Cursorious.app/Contents/MacOS/cursorious");
-        assert!(connect(&dir, image).is_err());
-        assert_eq!(count(), 1);
+        for image in [
+            "/Volumes/Cursorious/Cursorious.app/Contents/MacOS/cursorious",
+            "/private/var/folders/ab/xyz/T/AppTranslocation/1234/d/Cursorious.app/Contents/MacOS/cursorious",
+        ] {
+            assert!(connect(&dir, Path::new(image)).is_err(), "{image}");
+            assert_eq!(count(), 1);
+        }
 
         connect(&dir, binary).unwrap();
         assert!(is_connected(&dir));
