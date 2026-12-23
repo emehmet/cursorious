@@ -19,6 +19,7 @@ const commands = {
   dialog: ({ tab, dialog, accept }) => tabs.answer(tab, dialog, accept === true),
   stop: () => tabs.releaseAll(),
   aim: act.aim,
+  named: act.named,
   press: act.press,
   insert: act.insert,
   key: act.key,

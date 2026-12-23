@@ -10,7 +10,7 @@ use crate::{
     guard::Guard,
     hands::{clean, is_missing, quoted, shorten, Fields, Names, Place, Step},
     keys::{self, Named},
-    policy::{is_break, judge, judge_address, Act, Element, Verdict},
+    policy::{is_break, judge, judge_address, unnamed, Act, Element, Verdict},
     server, stop, turkish,
 };
 use serde::Deserialize;
@@ -59,6 +59,8 @@ const NOT_SURE: &str = "It is not sure that it arrived. Look again before you re
 const NO_SITE: &str =
     "What is there belongs to a frame without a site, so nobody can be asked about it. Leave it to the user.";
 const UNSAVED: &str = "The page holds text that is not saved, so it stays. Leave it to the user, or open the address in a new tab.";
+/// Its name could be what must not be told.
+const UNTOLD: &str = "A field has changed what was typed, and what it holds now cannot be told.";
 const NO_PAGE: &str = "This tab shows no page of the web, and only those can be used.";
 
 pub enum Target {
@@ -464,16 +466,6 @@ struct Aimed {
     is_list: bool,
 }
 impl Aimed {
-    /// A press on it does nothing, and nobody should be asked about that.
-    fn is_usable(&self) -> Result<(), String> {
-        match self.is_disabled {
-            true => match shorten(&self.element.name) {
-                name if name.is_empty() => Err("What is there is disabled.".into()),
-                name => Err(disabled(&name)),
-            },
-            false => Ok(()),
-        }
-    }
     fn stays_closed(&self) -> Result<(), String> {
         match self.opens.as_deref() {
             None => Ok(()),
@@ -482,12 +474,29 @@ impl Aimed {
         }
     }
 }
+/// What the page says of an element, once nothing in it is secret.
+#[derive(Deserialize)]
+struct Shown {
+    name: Option<String>,
+    text: Option<String>,
+    around: Option<Vec<(String, String)>>,
+    href: Option<String>,
+    action: Option<String>,
+}
 /// The answer to an input.
 fn has_arrived(answer: &Value) -> Result<(), String> {
     match answer["sure"] == true {
         true => Ok(()),
         false => Err(NOT_SURE.into()),
     }
+}
+
+/// What a field has made of a text.
+enum Now {
+    /// Or nothing is known of it.
+    AsTyped,
+    Holds(String),
+    Untold,
 }
 
 /// Every one as long as the extension takes it, and no character is cut in two.
@@ -862,19 +871,58 @@ impl<'a> Run<'a> {
         self.away += started.elapsed();
         result
     }
-    fn may(&mut self, element: &Element, act: &Act) -> Result<(), String> {
-        match judge(Some(element), act) {
+    fn may(&mut self, aimed: &Aimed, act: &Act) -> Result<(), String> {
+        match judge(Some(&aimed.element), act) {
             Verdict::Go => Ok(()),
             Verdict::Refuse(why) => Err(why),
-            Verdict::Ask(what) => self.ask_risky(&what),
+            Verdict::Ask(_) => self.ask_named(aimed, act),
             Verdict::AskOncePerCall(what) => {
                 if !self.agreed.contains(&what) {
-                    self.ask_risky(&what)?;
+                    self.ask_named(aimed, act)?;
                     self.agreed.insert(what);
                 }
                 Ok(())
             }
         }
+    }
+    /// It is judged by all that is known of it, but the question tells no secret.
+    fn ask_named(&mut self, aimed: &Aimed, act: &Act) -> Result<(), String> {
+        if self.tab.allowed.all {
+            return Ok(());
+        }
+        let named = self.named(aimed)?;
+        let what = match named.as_ref().map(|element| judge(Some(element), act)) {
+            Some(Verdict::Ask(what) | Verdict::AskOncePerCall(what)) => what,
+            // What makes it risky is hidden.
+            _ => unnamed(&aimed.element, act),
+        };
+        self.ask_risky(&what)
+    }
+    /// The element with nothing in it that `read` would hide. `None` if nobody can
+    /// tell what is secret.
+    fn named(&mut self, aimed: &Aimed) -> Result<Option<Element>, String> {
+        let answer = shown_as_changed(self.request("named", json!({"aim": aimed.token}), ACT))?;
+        Ok(Shown::deserialize(answer).ok().and_then(|named| {
+            Some(Element {
+                name: named.name?,
+                text: named.text?,
+                around: named.around?,
+                href: named.href,
+                action: named.action,
+                ..aimed.element.clone()
+            })
+        }))
+    }
+    /// A press on it does nothing, and nobody should be asked about that.
+    fn is_usable(&mut self, aimed: &Aimed) -> Result<(), String> {
+        if !aimed.is_disabled {
+            return Ok(());
+        }
+        let name = self.named(aimed)?.map(|element| shorten(&element.name));
+        Err(match name.filter(|name| !name.is_empty()) {
+            Some(name) => disabled(&name),
+            None => "What is there is disabled.".into(),
+        })
     }
 
     /// What is there, once all its sites are allowed. Nothing is judged yet.
@@ -968,13 +1016,13 @@ impl<'a> Run<'a> {
         }
     }
     fn press(&mut self, aimed: &Aimed, count: u8) -> Result<(), String> {
-        aimed.is_usable()?;
+        self.is_usable(aimed)?;
         aimed.stays_closed()?;
         let act = match count {
             2 => Act::PressTwice,
             _ => Act::Press,
         };
-        self.may(&aimed.element, &act)?;
+        self.may(aimed, &act)?;
         let answer = self.act("press", json!({"aim": aimed.token, "count": count}))?;
         has_arrived(&answer)
     }
@@ -995,8 +1043,8 @@ impl<'a> Run<'a> {
             "TextField" | "TextArea" | "ComboBox" => Act::Type(text),
             _ => return Err(format!("\"{name}\" is a {role}, not a text field.")),
         };
-        aimed.is_usable()?;
-        self.may(&aimed.element, &act)?;
+        self.is_usable(&aimed)?;
+        self.may(&aimed, &act)?;
         let answer = self.act("set", json!({"aim": aimed.token, "text": text}))?;
         if answer["sure"] == false {
             return Err(NOT_SURE.into());
@@ -1015,7 +1063,7 @@ impl<'a> Run<'a> {
         if !matches!(keys::parse(combo)?.last(), Some(Named::Tab | Named::Escape)) {
             aimed.stays_closed()?;
         }
-        self.may(&aimed.element, &Act::Key(combo))?;
+        self.may(&aimed, &Act::Key(combo))?;
         self.stroke(&aimed, combo)
     }
     fn stroke(&mut self, aimed: &Aimed, combo: &str) -> Result<(), String> {
@@ -1027,12 +1075,16 @@ impl<'a> Run<'a> {
     /// the text. So the user is asked once for all of it, before anything is typed.
     fn write(&mut self, text: &str) -> Result<(), String> {
         let first = self.aim_focus()?;
-        self.may(&first.element, &Act::Type(text))?;
+        self.may(&first, &Act::Type(text))?;
         let mut typed = 0;
         let result = self.write_into(&first, text, &mut typed).and_then(|now| {
             // Many fields change what is typed, so that is no failure.
             let name = quoted(&first.element.name, 80);
-            now.map_or(Ok(()), |now| self.note(&format!("“{name}” {now} now.")))
+            match now {
+                Now::AsTyped => Ok(()),
+                Now::Holds(value) => self.note(&format!("“{name}” {} now.", held(&value))),
+                Now::Untold => self.note(UNTOLD),
+            }
         });
         // Never what was typed, as the page may have moved it elsewhere.
         result.map_err(|e| match typed {
@@ -1043,15 +1095,9 @@ impl<'a> Run<'a> {
             ),
         })
     }
-    /// Gives what the field holds at the end if that is not what was typed.
-    fn write_into(
-        &mut self,
-        first: &Aimed,
-        text: &str,
-        typed: &mut usize,
-    ) -> Result<Option<String>, String> {
+    fn write_into(&mut self, first: &Aimed, text: &str, typed: &mut usize) -> Result<Now, String> {
         let plain = |text: &str| text.split_whitespace().collect::<String>();
-        let mut now = None;
+        let mut now = Now::AsTyped;
         let agreed = judge(Some(&first.element), &Act::Type(text));
         for (i, line) in text.split(is_break).enumerate() {
             if i > 0 {
@@ -1067,8 +1113,12 @@ impl<'a> Run<'a> {
                 let answer = self.act("insert", json!({"aim": aimed.token, "text": part}))?;
                 has_arrived(&answer)?;
                 *typed += part.chars().count();
-                let value = answer["value"].as_str();
-                now = value.filter(|v| !plain(v).contains(&plain(part))).map(held);
+                now = match answer["value"].as_str() {
+                    Some(value) if plain(value).contains(&plain(part)) => Now::AsTyped,
+                    Some(value) => Now::Holds(value.into()),
+                    None if answer["changed"] == true => Now::Untold,
+                    None => Now::AsTyped,
+                };
             }
         }
         Ok(now)
@@ -1346,6 +1396,7 @@ pub mod tests {
                 }
                 "read" => self.read(command),
                 "aim" => self.aim(command),
+                "named" => self.controls[command["aim"].as_u64().unwrap() as usize - 100].clone(),
                 "press" | "key" | "insert" => json!({"sure": true}),
                 "set" => json!({"value": command["text"]}),
                 _ => json!({}),
@@ -2903,13 +2954,83 @@ pub mod tests {
     }
 
     #[test]
+    fn nobody_is_told_a_secret_by_a_name() {
+        let place = Place::new();
+        const SECRET: &str = "hunter22secret";
+        // What the extension gives is taken as it is, and nothing without it.
+        let hidden = |c: &Value| {
+            Some(serde_json::from_str(&c.to_string().replace(SECRET, "[hidden]")).unwrap())
+        };
+        let none = |_: &Value| None;
+        type Hide<'a> = &'a dyn Fn(&Value) -> Option<Value>;
+        for (hide, disabled, asked) in [
+            (
+                &hidden as Hide,
+                "\"Copy [hidden]\" is disabled.",
+                "press “Delete [hidden]” on",
+            ),
+            (
+                &none,
+                "What is there is disabled.",
+                "press something with a name that cannot be shown on",
+            ),
+        ] {
+            let mut copy = control("Button", &format!("Copy {SECRET}"));
+            copy["disabled"] = json!(true);
+            let mut delete = control("Button", &format!("Delete {SECRET}"));
+            delete["text"] = json!(format!("Remove {SECRET}"));
+            delete["around"] = json!([["Label", SECRET]]);
+            // The word that makes it risky is a secret itself.
+            let mut odd = control("Button", "Next");
+            odd["text"] = json!("Delete");
+            let mut chrome = page_of(&place, vec![copy, delete, odd]);
+            for (i, wanted) in [(0, disabled), (1, "did not allow"), (2, "did not allow")] {
+                let mut client = worker(|_| false, &chrome);
+                let what = json!([{"click": [i, 1]}]);
+                let error = run_steps(&mut client, &mut chrome, what, |browser, command| {
+                    if command["cmd"] != "named" {
+                        return false;
+                    }
+                    let at = command["aim"].as_u64().unwrap() as usize - 100;
+                    let mut found = hide(&browser.controls[at]);
+                    if let (2, Some(found)) = (i, &mut found) {
+                        found["text"] = json!("[hidden]");
+                    }
+                    browser.fake.answer(command, json!(found));
+                    true
+                })
+                .unwrap_err();
+                assert!(error.contains(wanted), "{error}");
+                let step = error.split("\nThe page now").next().unwrap();
+                assert!(!step.contains(SECRET), "{error}");
+                let questions = client.user.asked.join("\n");
+                assert!(!questions.contains(SECRET), "{questions}");
+                match i {
+                    0 => assert_eq!(questions, ""),
+                    1 => assert!(questions.contains(asked), "{questions}"),
+                    _ => assert!(
+                        questions.contains("a name that cannot be shown"),
+                        "{questions}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_field_that_changes_what_is_typed_is_told() {
         let place = Place::new();
-        for (value, says) in [
-            (json!("1,234,567"), Some("“Amount” holds “1,234,567” now.")),
+        let untold = "A field has changed what was typed, and what it holds now cannot be told.";
+        for (value, is_changed, says) in [
+            (
+                json!("1,234,567"),
+                true,
+                Some("“Amount” holds “1,234,567” now."),
+            ),
             // The same, and one that is secret by now or keeps nothing.
-            (json!("1234567"), None),
-            (json!(null), None),
+            (json!("1234567"), false, None),
+            (json!(null), false, None),
+            (json!(null), true, Some(untold)),
         ] {
             let mut chrome = page_of(&place, vec![control("TextField", "Amount")]);
             let mut client = worker(|question| panic!("{question}"), &chrome);
@@ -2917,7 +3038,7 @@ pub mod tests {
             let page = run_steps(&mut client, &mut chrome, what, |browser, command| {
                 let is_insert = command["cmd"] == "insert";
                 if is_insert {
-                    let answer = json!({"sure": true, "value": value});
+                    let answer = json!({"sure": true, "value": value, "changed": is_changed});
                     browser.fake.answer(command, answer);
                 }
                 is_insert

@@ -5,7 +5,7 @@ import { CHANGED, again, look, redrawn } from './aim.js';
 import { choose, hasKeyboard, setValue, takeKeyboard, valueOf } from './inspect.js';
 import { keyOf } from './keys.js';
 import { Told, check } from './link.js';
-import { telling } from './read.js';
+import { hiding, telling } from './read.js';
 import { command, pressing } from './tabs.js';
 
 /** What Chrome scrolls for one line of a wheel. */
@@ -18,6 +18,8 @@ const ARRIVES = 300;
 const PART = 200;
 /** What `valueOf` gives of one. */
 const LONGEST_VALUE = 5000;
+/** For the names in a question, as somebody has to decide by them. */
+const PATIENT = 6000;
 const TWICE = 'It changed after the first click, so there was no second one. Look again.';
 const NO_FIELD = 'This is neither a text field nor a list with options. Press it instead.';
 const NO_OPTION = 'There is not exactly one option with this text. Look again.';
@@ -50,6 +52,26 @@ export async function aim({ tab, sites, stop, id, cmd, ...query }) {
   aims.set(tab, { number, query, sites, token: found.token });
   const { element, opens, takes, place, point } = found;
   return { ...found.sites, ...element, opens, takes, place, point, token: number };
+}
+
+/**
+ * What was aimed at in words that may be told, with everything in them hidden that
+ * `read` would hide. Empty if it cannot be found out what is secret.
+ */
+export async function named({ tab, aim: number }) {
+  const { token, sites } = aimedAt(tab, number);
+  const known = await hiding(tab, sites, PATIENT);
+  if (!known) return {};
+  const hide = text => (typeof text === 'string' ? known.hide(text, text.length) : text);
+  try {
+    const { name, text, around, href, action } = token;
+    return {
+      name: hide(name), text: hide(text), around: around?.map(([role, what]) => [role, hide(what)]), href: hide(href), action: hide(action),
+    };
+  } catch {
+    // Too much to look through.
+    return {};
+  }
 }
 
 /** Every part, so that nobody can say yes to one thing and get another. */
@@ -125,14 +147,15 @@ async function stroke(tab, frame, params, stop) {
 const plain = text => text.replace(/\s+/g, '');
 /**
  * Types where the keyboard is, without line breaks. Many fields change what is
- * typed. Then the answer brings what the field holds, if that is no secret.
+ * typed. Then `changed` is true, and the answer brings what the field holds if that
+ * may be told.
  */
 export async function insert({ tab, aim: number, text, stop }) {
   if (typeof text !== 'string' || text.length > PART) throw new Error(`Text comes in parts of ${PART} characters.`);
   const { token, sites } = aimedAt(tab, number);
   const { sure, held } = await put(tab, stop, token, text);
   const isChanged = held && held.value.length < LONGEST_VALUE && !plain(held.value).includes(plain(text));
-  return { sure, value: isChanged ? await telling(tab, sites, held) : null };
+  return { sure, value: isChanged ? await telling(tab, sites, held) : null, changed: !!isChanged };
 }
 /** What this field holds, for `telling`. Null if it is a secret one. */
 async function heldBy({ frame, node, hit, element, call }) {

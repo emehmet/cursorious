@@ -195,7 +195,7 @@ pub fn risky_steps(steps: &[Step], text_focused: bool) -> Vec<String> {
 /// What a step in a tab of Chrome reaches, as the extension reports it. All but
 /// `site` comes from the page, which may want to hide what a step does.
 /// A field that is missing gets the value of `default`.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Element {
     pub role: String,
@@ -291,6 +291,19 @@ const UNSAVED: &str = "This may leave the page, which has text that is not saved
 /// Whether a step may reach this element of a page.
 pub fn judge(element: Option<&Element>, act: &Act) -> Verdict {
     weigh(element, act).unwrap_or_else(Verdict::Refuse)
+}
+
+/// The question for something whose name could tell a secret.
+pub fn unnamed(element: &Element, act: &Act) -> String {
+    let what = match act {
+        Act::Press => "press".into(),
+        Act::PressTwice => "press twice".into(),
+        Act::Key(combo) => format!("press {combo} on"),
+        Act::Type(_) => "type into".into(),
+        Act::Choose(option) => format!("choose “{}” in", shown(option)),
+    };
+    let site = Site::of(&element.site).map_or("this page".into(), |site| site_shown(&site));
+    format!("{what} something with a name that cannot be shown on {site} (it may hold a secret)")
 }
 
 /// For `go` and `new`, and for pop-ups, on allowed sites too.

@@ -234,7 +234,7 @@ function readAddress(string, length, plus) {
  * places are found in the text as it is before any is replaced, or the rest of a
  * secret that contains another one would stay.
  */
-function hiding(secrets) {
+function hidingAll(secrets) {
   let sum = 0;
   for (const secret of secrets) sum += secret.length;
   if (sum > MOST_CHARACTERS) throw new Error(TOO_MANY);
@@ -277,7 +277,7 @@ const isIn = ([x, y, width, height], [left, top, w, h]) =>
  * `boxesOf` and `view` what can be seen in the page's view, each by frame.
  * What is in view comes first.
  */
-export function compact(ax, boxes, view, limits, hide = hiding(allSecrets(ax, boxes))) {
+export function compact(ax, boxes, view, limits, hide = hidingAll(allSecrets(ax, boxes))) {
   const found = { controls: [], texts: [], areas: [] };
   for (const [frame, nodes] of ax) {
     const known = boxes.get(frame);
@@ -463,20 +463,32 @@ function reading(tab, all, view) {
 const secretsIn = parts => parts.reduce((all, part) => all.union(part.secrets), new Set());
 
 /**
+ * What `read` would hide in these frames, for a text that is told without it. Gives
+ * `hide(text, longest)` and the frames, or null if it cannot be found out in `ms`.
+ */
+export async function hiding(tab, sites, ms) {
+  const work = async () => {
+    const all = await frames(tab);
+    const parts = await Promise.all(all.filter(allowing(sites)).map(reading(tab, all, measure(tab, all[0]))));
+    return { parts, hide: hidingAll(secretsIn(parts)) };
+  };
+  return Promise.race([work().catch(() => null), wait(ms).then(() => null)]);
+}
+/**
  * What a field holds, told as `read` would do it. Null if it is secret, if its
  * name repeats a secret, as both are told together, and if that cannot be found
  * out in time. `node` is its number in this frame.
  */
 export async function telling(tab, sites, { frame, node, name, value }) {
-  const work = async () => {
-    const all = await frames(tab);
-    const parts = await Promise.all(all.filter(allowing(sites)).map(reading(tab, all, measure(tab, all[0]))));
-    const mine = parts.find(part => part.frame.frame === frame.frame && part.frame.loader === frame.loader);
-    if (mine?.boxes.get(node)?.secret !== false) return null;
-    const hide = hiding(secretsIn(parts));
+  const { parts, hide } = (await hiding(tab, sites, ALIVE)) ?? {};
+  const mine = parts?.find(part => part.frame.frame === frame.frame && part.frame.loader === frame.loader);
+  if (mine?.boxes.get(node)?.secret !== false) return null;
+  try {
     return hide(name, name.length) === name ? hide(value, LONGEST_NAME) : null;
-  };
-  return Promise.race([work().catch(() => null), wait(ALIVE).then(() => null)]);
+  } catch {
+    // Too much to look through.
+    return null;
+  }
 }
 
 /**
@@ -532,7 +544,7 @@ export async function read({ tab, sites, stop }) {
     after.some(now => now.frame === frame && now.loader === loader && now.origin === origin);
   if (!isSame(main)) throw new Error(PAGE_CHANGED);
   const known = [page, ...rest.filter(Boolean)];
-  const hide = hiding(secretsIn(known));
+  const hide = hidingAll(secretsIn(known));
   const parts = known.filter(part => isSame(part.frame));
 
   // The numbers of nodes begin anew in every document.
