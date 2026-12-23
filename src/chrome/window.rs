@@ -1168,11 +1168,15 @@ pub struct Web<'a> {
     pub behind: bool,
     /// Something was typed, or a text had the focus from the beginning.
     pub typed: Cell<bool>,
-    /// The question before the steps has left out the one that is running.
+    /// The steps that the question before them has left out, see `opens`.
+    pub opens: &'a [usize],
+    /// The one that is running is among them.
     pub unasked: Cell<bool>,
     pub filled: Filled,
     /// The focus may still be moving.
     pub moves: Cell<bool>,
+    /// What had the keyboard when it was last decided about a key or a text.
+    pub begun: RefCell<Option<Element>>,
 }
 impl Web<'_> {
     /// Whether the window shows what the user has allowed. `true`: a question is open
@@ -1416,6 +1420,11 @@ impl Web<'_> {
     /// Decides about a key for what has the keyboard. The answer is what that is, and
     /// what the user has to be asked before.
     pub fn judge(&self, key: Pressed) -> Result<(Element, Option<Wish>), String> {
+        let (element, wish) = self.decide(key)?;
+        self.begun.replace(Some(element.clone()));
+        Ok((element, wish))
+    }
+    fn decide(&self, key: Pressed) -> Result<(Element, Option<Wish>), String> {
         self.filled.text.take();
         let mut element = self.focused()?;
         self.may_take(&element, key)?;
@@ -1481,19 +1490,23 @@ impl Web<'_> {
         if element.text.is_none() {
             return Err(MOVED_FOCUS.into());
         }
-        self.may_take(&element, Pressed::of_text(text))
+        self.may_take(&element, Pressed::of_text(text))?;
+        self.begun.replace(Some(element));
+        Ok(())
     }
     /// Between two letters of a text, as a page may move the focus after any of them,
-    /// also into a frame of another site. `begun`: what had it at the first one. The
-    /// window was looked at before that part of the text.
-    pub fn goes_on(&self, begun: Option<&Element>) -> Result<(), String> {
+    /// also into a frame of another site. The window was looked at when it was decided
+    /// about that part of the text.
+    pub fn goes_on(&self) -> Result<(), String> {
+        let begun = self.begun.borrow();
         let now = (self.focus)().filter(|now| self.may_use(now).is_ok());
-        let is_fine = now.is_some_and(|now| {
-            let was_bar = begun.is_some_and(Element::is_address_bar);
-            // A code often has a field for every digit.
-            let may_write = now.text.is_some() || begun.is_some_and(|b| now.is(b));
-            now.is_address_bar() == was_bar && may_write
-        });
+        let is_fine = begun.is_some()
+            && now.is_some_and(|now| {
+                let was_bar = begun.as_ref().is_some_and(Element::is_address_bar);
+                // A code often has a field for every digit.
+                let may_write = now.text.is_some() || begun.as_ref().is_some_and(|b| now.is(b));
+                now.is_address_bar() == was_bar && may_write
+            });
         is_fine.then_some(()).ok_or_else(|| LEFT_TEXT.into())
     }
     /// Right before the key is sent. The answer of the user was for `expected`.
@@ -1591,9 +1604,11 @@ mod tests {
                 areas: &|| Ok(areas.clone()),
                 behind: false,
                 typed: Cell::new(false),
+                opens: &[],
                 unasked: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
+                begun: RefCell::default(),
             })
         }
     }
@@ -1936,9 +1951,11 @@ mod tests {
             areas: &|| Ok(all()),
             behind: false,
             typed: Cell::new(false),
+            opens: &[],
             unasked: Cell::new(false),
             filled: Filled::default(),
             moves: Cell::new(true),
+            begun: RefCell::default(),
         };
         let step: Step = serde_json::from_value(json!({"press": "Save"})).unwrap();
         web.before(&step).unwrap();
@@ -2795,9 +2812,11 @@ mod tests {
                 areas: &|| Ok(areas.clone()),
                 behind: false,
                 typed: Cell::new(false),
+                opens: &[],
                 unasked: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
+                begun: RefCell::default(),
             };
             web.path(path, stays).map(|spots| spots.len())
         };
@@ -2854,8 +2873,10 @@ mod tests {
                 areas: &areas,
                 filled: Filled::default(),
                 typed: Cell::new(false),
+                opens: &[],
                 unasked: Cell::new(false),
                 moves: Cell::new(true),
+                begun: RefCell::default(),
                 ..*web
             };
             web.point((5.0, 5.0)).unwrap();
@@ -2987,7 +3008,10 @@ mod tests {
             ..control("AXTextField", name, around)
         };
         let goes_on = |begun: &Element, now: &Element| {
-            user.with(&showing(SHOP), now, |web| web.goes_on(Some(begun)))
+            user.with(&showing(SHOP), now, |web| {
+                web.begun.replace(Some(begun.clone()));
+                web.goes_on()
+            })
         };
         let code = field("Code 1", &[SHOP]);
         let filled = Element {
@@ -3049,9 +3073,11 @@ mod tests {
                 areas: &|| Ok(all()),
                 behind,
                 typed: Cell::new(false),
+                opens: &[],
                 unasked: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
+                begun: RefCell::default(),
             };
             fill(&web, text);
             let result = send(&web, key("return"));

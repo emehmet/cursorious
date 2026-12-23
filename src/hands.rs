@@ -17,7 +17,7 @@ use objc2_app_kit::NSRunningApplication;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
     sync::Mutex,
@@ -1272,17 +1272,15 @@ impl<'a> Hands<'a> {
     fn page_writes(&self, text: &str) -> Result<(), String> {
         self.web.as_ref().map_or(Ok(()), |web| web.writes(text))
     }
-    /// Whether the next letter may go on. It was decided about the first one.
+    /// Whether the next letter may go on. It was decided about the text before.
     fn page_letters(&self) -> impl Fn() -> Result<(), String> + 'a {
         let web = self.web.clone();
-        let begun = web.as_ref().and_then(|web| (web.focus)());
-        let is_first = Cell::new(true);
         move || match &web {
-            Some(web) if !is_first.replace(false) => {
+            Some(web) => {
                 sleep(window::LETTER);
-                web.goes_on(begun.as_ref())
+                web.goes_on()
             }
-            _ => Ok(()),
+            None => Ok(()),
         }
     }
     /// How much of a text is sent at once.
@@ -2723,10 +2721,12 @@ impl<'a> Hands<'a> {
         }
     }
 
-    /// Comes before every step.
-    fn begin(&self, step: &Step) -> Result<Begun, String> {
-        let web = self.web.as_ref();
-        web.map_or(Ok(()), |web| web.before(step))?;
+    /// Comes before every step. `i`: its place among them.
+    fn begin(&self, i: usize, step: &Step) -> Result<Begun, String> {
+        if let Some(web) = &self.web {
+            web.unasked.set(web.opens.contains(&i));
+            web.before(step)?;
+        }
         Ok(Begun(()))
     }
 
@@ -2809,7 +2809,6 @@ pub fn run(
         ax::element_at(pid, Some(number), x, y)
     };
     let areas = || ax::page_areas(pid, pages.ok_or("Not in Chrome.")?, false);
-    let opens = web.map_or(&[][..], |(_, _, asked)| &asked.opens);
     let web = web.map(|(pages, asks, asked)| {
         Rc::new(Web {
             pages,
@@ -2820,9 +2819,11 @@ pub fn run(
             areas: &areas,
             behind: !real,
             typed: Cell::new(asked.text_focused),
+            opens: &asked.opens,
             unasked: Cell::new(false),
             filled: Filled::default(),
             moves: Cell::new(true),
+            begun: RefCell::default(),
         })
     });
     let report = |window: &Window| report(pid, window, positions, started, pages.is_some());
@@ -2880,10 +2881,7 @@ pub fn run(
         if !real {
             ax::remember_windows(pid);
         }
-        if let Some(web) = &hands.web {
-            web.unasked.set(opens.contains(&i));
-        }
-        let begun = hands.begin(step);
+        let begun = hands.begin(i, step);
         let may_go = begun.is_ok();
         let begun = begun.and_then(|b| hands.place_window(&mut window).map(|()| b));
         if let (true, Some((rect, texts)), Some(p)) = (acted, &pictured, point_of(step)) {
@@ -3140,8 +3138,35 @@ mod tests {
         }
     }
 
+    fn shop() -> View {
+        View {
+            pages: vec![Some("https://shop.example/".into())],
+            asks: false,
+        }
+    }
     /// Hands in Chrome that reach nothing, as this process is never read.
     fn with_hands(view: View, asks: Asks, run: impl FnOnce(&mut Hands)) {
+        let delete = control("AXButton", "Delete", None);
+        with_focus(view, asks, &|| Some(delete.clone()), run);
+    }
+    fn control(role: &str, name: &str, text: Option<&str>) -> window::Element {
+        window::Element {
+            role: role.into(),
+            name: name.into(),
+            text: text.map(String::from),
+            around: vec![Some("https://shop.example/".into())],
+            is_whole: true,
+            ..Default::default()
+        }
+    }
+    /// The same with this in the focus and at every point. The question before the steps
+    /// has left out the second one.
+    fn with_focus(
+        view: View,
+        asks: Asks,
+        focus: &dyn Fn() -> Option<window::Element>,
+        run: impl FnOnce(&mut Hands),
+    ) {
         let shop = "https://shop.example/";
         let areas = window::Areas {
             frames: vec![Rect {
@@ -3153,25 +3178,20 @@ mod tests {
             is_all: true,
             ..Default::default()
         };
-        let element = window::Element {
-            role: "AXButton".into(),
-            name: "Delete".into(),
-            around: vec![Some(shop.into())],
-            is_whole: true,
-            ..Default::default()
-        };
         let web = Web {
             pages: &|address| address == Some(shop),
             asks,
             view: &|| view.clone(),
-            focus: &|| Some(element.clone()),
-            at: &|_| Some(element.clone()),
+            focus,
+            at: &|_| focus(),
             areas: &|| Ok(areas.clone()),
             behind: false,
             typed: Cell::new(false),
+            opens: &[1],
             unasked: Cell::new(false),
             filled: Filled::default(),
             moves: Cell::new(true),
+            begun: RefCell::default(),
         };
         run(&mut Hands {
             pid: std::process::id() as i32,
@@ -3195,10 +3215,7 @@ mod tests {
     }
     #[test]
     fn no_step_and_no_point_in_chrome_goes_without_the_check() {
-        let shop = View {
-            pages: vec![Some("https://shop.example/".into())],
-            asks: false,
-        };
+        let shop = shop();
         let asking = View {
             asks: true,
             ..shop.clone()
@@ -3206,11 +3223,14 @@ mod tests {
         let press: Step = serde_json::from_value(json!({"press": "OK"})).unwrap();
         // Steps take a `Begun` and points a `Spot`, which only the checks give.
         with_hands(asking, &|_| panic!("asked"), |hands| {
-            assert_eq!(hands.begin(&press).err().as_deref(), Some(window::QUESTION));
+            assert_eq!(
+                hands.begin(0, &press).err().as_deref(),
+                Some(window::QUESTION)
+            );
             assert!(hands.page_point((50.0, 50.0)).is_err());
         });
         with_hands(shop, &|_| panic!("asked"), |hands| {
-            assert!(hands.begin(&press).is_ok());
+            assert!(hands.begin(0, &press).is_ok());
             assert_eq!(hands.page_point((50.0, 50.0)).unwrap().at(), (50.0, 50.0));
             assert_eq!(hands.page_point((5.0, 5.0)).unwrap_err(), window::FRAME);
             let own = hands.pid;
@@ -3238,10 +3258,7 @@ mod tests {
 
     #[test]
     fn a_question_opens_only_when_the_keyboard_is_free() {
-        let shop = View {
-            pages: vec![Some("https://shop.example/".into())],
-            asks: false,
-        };
+        let shop = shop();
         let is_free = Cell::new(false);
         let asks = |_: &window::Wish| match is_free.get() {
             true => Ok(()),
@@ -3256,6 +3273,65 @@ mod tests {
             let key = Pressed::of_keys(&keys::parse("a").unwrap());
             let element = hands.page_key(key, || is_free.set(true)).unwrap();
             assert!(element.is_none() && !is_free.get());
+        });
+    }
+
+    #[test]
+    fn a_return_the_user_was_not_asked_about_is_asked_for_when_it_comes() {
+        let asked = RefCell::new(Vec::new());
+        let asks = |wish: &window::Wish| {
+            asked.borrow_mut().push(wish.clone());
+            Ok(())
+        };
+        // It was taken for one in the address bar, but the page has the keyboard.
+        let field = control("AXTextField", "Message", Some("I quit"));
+        let enter: Step = serde_json::from_value(json!({"key": "return"})).unwrap();
+        with_focus(shop(), &asks, &|| Some(field.clone()), |hands| {
+            hands.web.as_ref().unwrap().typed.set(true);
+            for (i, questions) in [(0, 0), (1, 1), (2, 1)] {
+                hands.begin(i, &enter).unwrap();
+                let key = Pressed::of_keys(&keys::parse("return").unwrap());
+                hands.page_key(key, || {}).unwrap();
+                assert_eq!(asked.borrow().len(), questions, "step {i}");
+            }
+        });
+        assert_eq!(asked.into_inner(), [window::Wish::Return("Message".into())]);
+    }
+
+    #[test]
+    fn every_letter_looks_where_the_keyboard_is() {
+        let field = || control("AXTextField", "Name", Some("Ada"));
+        let foreign = || window::Element {
+            around: ["https://bank.example/", "https://shop.example/"]
+                .map(|a| Some(a.into()))
+                .into(),
+            ..field()
+        };
+        let now = RefCell::new(field());
+        let focus = || Some(now.borrow().clone());
+        with_focus(shop(), &|_| panic!("asked"), &focus, |hands| {
+            let goes_on = hands.page_letters();
+            assert!(goes_on().is_err(), "nothing was decided");
+            hands.page_writes("ab").unwrap();
+            goes_on().unwrap();
+            goes_on().unwrap();
+            now.replace(foreign());
+            assert!(goes_on().is_err());
+            // Also the first letter of a later part of the text.
+            now.replace(field());
+            hands.page_writes("cd").unwrap();
+            let goes_on = hands.page_letters();
+            now.replace(foreign());
+            assert!(goes_on().is_err());
+            // Space would press the button that has the keyboard since the decision.
+            now.replace(field());
+            let text = Pressed::of_text("e f");
+            assert!(hands.page_key(text, || {}).unwrap().is_none());
+            let goes_on = hands.page_letters();
+            now.replace(control("AXButton", "Delete", None));
+            assert!(goes_on().is_err());
+            hands.web = None;
+            hands.page_letters()().unwrap();
         });
     }
 
