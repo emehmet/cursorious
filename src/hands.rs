@@ -3329,8 +3329,30 @@ mod tests {
             let goes_on = hands.page_letters();
             now.replace(control("AXButton", "Delete", None));
             assert!(goes_on().is_err());
+            // Letters for a control that is no field: it was the last one decided about.
+            let letters = Pressed::of_text("ab");
+            assert!(hands.page_key(letters, || {}).unwrap().is_none());
+            hands.page_letters()().unwrap();
             hands.web = None;
             hands.page_letters()().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_letter_waits_for_what_the_page_does_with_the_one_before() {
+        // The page is told to have moved the keyboard some time after a letter.
+        let sent = Cell::new(Instant::now());
+        let focus = || {
+            let has_moved = sent.get().elapsed() >= window::LETTER / 2;
+            let text = (!has_moved).then_some("Ada");
+            Some(control("AXTextField", "Name", text))
+        };
+        with_focus(shop(), &|_| panic!("asked"), &focus, |hands| {
+            let web = hands.web.clone().unwrap();
+            web.begun
+                .replace(Some(control("AXTextField", "Name", Some("Ad"))));
+            sent.set(Instant::now());
+            assert!(hands.page_letters()().is_err());
         });
     }
 
