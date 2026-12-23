@@ -316,6 +316,16 @@ impl Rect {
             && self.y < other.y + other.h
             && other.y < self.y + self.h
     }
+    /// The part that both have.
+    pub fn common(&self, other: &Rect) -> Option<Rect> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        self.overlaps(other).then(|| Rect {
+            x,
+            y,
+            w: (self.x + self.w).min(other.x + other.w) - x,
+            h: (self.y + self.h).min(other.y + other.h) - y,
+        })
+    }
 }
 
 pub fn is_trusted() -> bool {
@@ -1776,6 +1786,7 @@ pub fn page_areas(pid: i32, pages: Pages) -> Result<Areas, String> {
     let mut filter = Filter::new(pages);
     let mut queue = VecDeque::from([(window, false)]);
     let (mut visited, mut is_all) = (0, true);
+    let mut closed = Vec::new();
     while let Some((node, in_page)) = queue.pop_front() {
         visited += 1;
         if visited > 20_000 || started.elapsed() > Duration::from_millis(1500) {
@@ -1784,9 +1795,15 @@ pub fn page_areas(pid: i32, pages: Pages) -> Result<Areas, String> {
         }
         let role = node.role();
         if let Ok((node, in_page)) = filter.enter(node, &role, in_page) {
-            if role != "AXStaticText" {
-                queue.extend(node.children().into_iter().map(|n| (n, in_page)));
+            if role == "AXStaticText" {
+                continue;
             }
+            let inner = node.children();
+            if in_page && inner.is_empty() {
+                let place = node.rect();
+                closed.extend(place.filter(|_| window::may_hide_frame(&role, place)));
+            }
+            queue.extend(inner.into_iter().map(|n| (n, in_page)));
         }
     }
     match filter.problem() {
@@ -1801,6 +1818,7 @@ pub fn page_areas(pid: i32, pages: Pages) -> Result<Areas, String> {
                 is_all,
                 suggests: lists.any(|r| r.w > 1.0 && r.h > 1.0),
                 new_tab: filter.new_tab,
+                closed,
             })
         }
     }

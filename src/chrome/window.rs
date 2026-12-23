@@ -37,6 +37,8 @@ pub const DRAG: &str = "Nothing was sent. In Chrome a drag has to begin, stay an
 pub const OUT_OF_SIGHT: &str = "This window is hidden or minimized and does not tell which page it shows, so the user could not be asked about the site. Ask the user to show the window, then call again.";
 const MESSAGE: &str =
     "That belongs to a message of Chrome itself, which is left to the user, so nothing was sent.";
+const FRAME_IN_PICTURE: &str = "The window shows a frame of a site that the user has not been asked about, so no picture was made.";
+const UNDECIDED: &str = "It could not be checked in time whether something in the page is a frame of another site, so no picture was made.";
 const UNKNOWN: &str =
     "It could not be checked which page that belongs to, so nothing was sent. Press a control by name.";
 const MOVED_FOCUS: &str = "The keyboard has gone to something else meanwhile, so the key was not sent. Look again before going on.";
@@ -605,8 +607,56 @@ pub struct Areas {
     pub suggests: bool,
     /// There is a new tab, whose page is not one of `pages`.
     pub new_tab: bool,
+    /// What may be a frame that is not told as one, see `may_hide_frame`.
+    pub closed: Vec<Rect>,
+}
+/// Whether something of a page that has nothing in it may be a frame. Measured: one with
+/// the role "button" is only a button, but a point in it reaches its page. Not those that
+/// are too small to tell much, as every one takes a moment.
+pub fn may_hide_frame(role: &str, place: Option<Rect>) -> bool {
+    !matches!(role, "AXStaticText" | "AXGroup") && place.is_some_and(|p| p.w > 100.0 && p.h > 40.0)
+}
+/// Looks into those by a point, before a picture shows them. `at`: what the window has
+/// there.
+pub fn look_into(
+    closed: &[Rect],
+    pages: Pages,
+    at: &dyn Fn((f64, f64)) -> Option<Element>,
+    until: Instant,
+) -> Result<(), String> {
+    for place in closed {
+        // As in `Web::hit`: the first answer may be an old one, so two have to agree.
+        let (mut last, mut is_firm) = (None, false);
+        for _ in 0..5 {
+            if Instant::now() >= until {
+                break;
+            }
+            let now = at(place.center()).ok_or(UNDECIDED)?;
+            if !now.around.iter().all(|a| pages(a.as_deref())) {
+                return Err(FRAME_IN_PICTURE.into());
+            }
+            is_firm = last.as_ref() == Some(&now);
+            if is_firm {
+                break;
+            }
+            last = Some(now);
+            sleep(Duration::from_millis(30));
+        }
+        let is_known = last.is_some_and(|l| l.is_whole && !l.around.is_empty());
+        if !is_firm || !is_known {
+            return Err(UNDECIDED.into());
+        }
+    }
+    Ok(())
 }
 impl Areas {
+    /// The parts of those that a picture of the window would show.
+    pub fn closed_in_sight(&self, window: &Rect) -> Vec<Rect> {
+        let seen = self.pages.iter().filter_map(|p| p.common(window));
+        let seen: Vec<Rect> = seen.collect();
+        let parts = |c: &Rect| seen.iter().filter_map(|s| c.common(s)).collect::<Vec<_>>();
+        self.closed.iter().flat_map(parts).collect()
+    }
     /// The parts of the window that a picture of it may show.
     pub fn for_picture(&self, asks: bool, window: &Rect) -> Result<Vec<Rect>, String> {
         let in_view = |all: &[Rect]| -> Vec<Rect> {
@@ -620,7 +670,7 @@ impl Areas {
             return Err("Suggestions of the address bar are open, so no picture was made. Escape closes them.".into());
         }
         if !in_view(&self.frames).is_empty() {
-            return Err("The window shows a frame of a site that the user has not been asked about, so no picture was made.".into());
+            return Err(FRAME_IN_PICTURE.into());
         }
         if !self.is_all {
             return Err("This page is too large to look through for frames of other sites, so no picture was made.".into());
@@ -1836,6 +1886,86 @@ mod tests {
     }
     fn browser_with(address: &'static str) -> Fake {
         window(vec![page(address, vec![])])
+    }
+
+    #[test]
+    fn a_frame_that_calls_itself_a_button_is_in_no_picture() {
+        let place = |w, h| {
+            Some(Rect {
+                w,
+                h,
+                ..Rect::default()
+            })
+        };
+        for role in ["AXButton", "AXImage", "AXCheckBox", "AXSlider"] {
+            assert!(may_hide_frame(role, place(404.0, 124.0)), "{role}");
+            assert!(!may_hide_frame(role, place(47.0, 22.0)), "{role}");
+            assert!(!may_hide_frame(role, None), "{role}");
+        }
+        for role in ["AXStaticText", "AXGroup"] {
+            assert!(!may_hide_frame(role, place(404.0, 124.0)), "{role}");
+        }
+
+        let closed = [Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 404.0,
+            h: 124.0,
+        }; 2];
+        let pages: Pages = &|address| address == Some(SHOP);
+        let soon = || Instant::now() + Duration::from_secs(5);
+        let look =
+            |at: &dyn Fn((f64, f64)) -> Option<Element>| look_into(&closed, pages, at, soon());
+        let button = |around: &[&str]| Some(control("AXButton", "Harmless", around));
+        look(&|at| {
+            assert_eq!(at, (212.0, 82.0));
+            button(&[SHOP])
+        })
+        .unwrap();
+        assert_eq!(
+            look(&|_| button(&[BANK, SHOP])).unwrap_err(),
+            FRAME_IN_PICTURE
+        );
+        // The first answer may be from before the page was asked.
+        let turn = Cell::new(0);
+        let count = || turn.replace(turn.get() + 1);
+        let late = |_| match count() {
+            0 => button(&[SHOP]),
+            _ => button(&[BANK, SHOP]),
+        };
+        assert_eq!(look(&late).unwrap_err(), FRAME_IN_PICTURE);
+        // Behind another window, outside of every page, and never the same.
+        assert_eq!(look(&|_| None).unwrap_err(), UNDECIDED);
+        assert_eq!(look(&|_| button(&[])).unwrap_err(), UNDECIDED);
+        let changing = |_| Some(control("AXImage", &count().to_string(), &[SHOP]));
+        assert_eq!(look(&changing).unwrap_err(), UNDECIDED);
+        // More of them than there is time for.
+        let at = |_: (f64, f64)| button(&[SHOP]);
+        let late = look_into(&closed, pages, &at, Instant::now());
+        assert_eq!(late.unwrap_err(), UNDECIDED);
+        look_into(&[], pages, &|_| None, Instant::now()).unwrap();
+    }
+
+    #[test]
+    fn only_what_is_in_sight_is_looked_into() {
+        let rect = |x, y, w, h| Rect { x, y, w, h };
+        let areas = Areas {
+            pages: vec![rect(0.0, 100.0, 900.0, 500.0)],
+            // In sight, cut by the end of the page, scrolled away, under the bars.
+            closed: vec![
+                rect(10.0, 200.0, 400.0, 100.0),
+                rect(10.0, 550.0, 400.0, 100.0),
+                rect(10.0, 900.0, 400.0, 100.0),
+                rect(10.0, 0.0, 400.0, 100.0),
+            ],
+            ..all()
+        };
+        let window = rect(0.0, 0.0, 900.0, 600.0);
+        let seen = [
+            rect(10.0, 200.0, 400.0, 100.0),
+            rect(10.0, 550.0, 400.0, 50.0),
+        ];
+        assert_eq!(areas.closed_in_sight(&window), seen);
     }
 
     #[test]

@@ -757,9 +757,13 @@ pub fn picture(pid: i32, ticket: u64, pages: Option<Pages>) -> Result<image::Pic
         if view.pages.iter().any(|a| !is_fine(a.as_deref())) {
             return Err(CHANGED.to_string());
         }
-        Ok((window, areas.for_picture(view.asks, &window)?))
+        let shown = areas.for_picture(view.asks, &window)?;
+        Ok((window, shown, areas.closed_in_sight(&window)))
     };
     let before = check()?;
+    let number = ax::window_number(pid);
+    let at = |(x, y)| ax::element_at(pid, number, x, y);
+    window::look_into(&before.2, pages, &at, Instant::now() + ms(1500))?;
     let picture = image::take(pid, ticket, Some(&before.1))?;
     match check()? == before {
         true => Ok(picture),
