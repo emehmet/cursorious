@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { USER, answers, ask, attached, calls, eventsSent, happens, settle, show, start, until } from './fake.js';
-import { begin, page, press } from './page.js';
+import { aim, begin, page, press } from './page.js';
 
 const ready = async () => {
   await start();
@@ -175,14 +175,69 @@ test('what a page has said is told without its secrets, and only as long as it i
   assert.deepEqual(await inTime(), [told, 'Saved']);
   happens(7, 'Page.javascriptDialogClosed', { result: true });
   answers['Page.getFrameTree'] = tree;
+  page.secrets = null;
+  assert.deepEqual(await hide(), [null, null], 'nobody knows what is secret');
   page.secrets = [];
   page.loader = 'next';
-  assert.deepEqual(await hide(), [told, 'Saved'], 'the page is another one');
-  assert.deepEqual(await hide(), [null, null], 'only the last one is known');
+  assert.deepEqual(await hide(), [null, null], 'the page is another one');
   opens('alert');
   assert.deepEqual(await inTime(), [null, null]);
 });
 
+/** What is told while the page shows its next dialog. */
+async function whileStuck(text, sites = ['https://a.example']) {
+  const { 'Page.getFrameTree': tree } = answers;
+  answers['Page.getFrameTree'] = () => new Promise(() => {});
+  opens('alert');
+  const { ok } = await ask('hide', { tab: 7, sites, page: 'first', texts: [text] });
+  happens(7, 'Page.javascriptDialogClosed', { result: true });
+  answers['Page.getFrameTree'] = tree;
+  return ok[0];
+}
+test('what became secret after the last look is known from the next input on', async () => {
+  for (const query of [{ focus: true }, { x: 50, y: 40 }]) {
+    await ready();
+    begin();
+    page.loader = 'first';
+    await ask('read', { tab: 7, sites: ['https://a.example'] });
+    assert.equal(await whileStuck('Code 482913'), 'Code 482913');
+    // The user types it.
+    page.secrets = ['482913'];
+    assert.ok((await aim(query)).ok.token);
+    assert.ok(!(await whileStuck('Code 482913')).includes('482913'));
+    page.secrets = null;
+    await aim(query);
+    assert.equal(await whileStuck('Code 482913'), null, 'nobody knows what is secret now');
+  }
+});
+test('the secrets of a page count whatever else is asked about', async () => {
+  await ready();
+  begin();
+  page.loader = 'first';
+  page.secrets = ['hunter22'];
+  // With the questions switched off only the site of the file is named.
+  const { ok } = await ask('hide', { tab: 7, sites: ['https://cdn.example'], page: 'first', texts: ['hunter22.txt'] });
+  assert.ok(!ok[0].includes('hunter22'), ok[0]);
+  assert.ok(!(await whileStuck('It is hunter22')).includes('hunter22'));
+});
+test('what is found in the next page is not taken for this one', async () => {
+  await ready();
+  begin();
+  page.loader = 'first';
+  page.secrets = ['hunter22'];
+  const { 'Page.getFrameTree': tree } = answers;
+  const hide = () => ask('hide', { tab: 7, sites: ['https://a.example'], page: 'first', texts: ['hunter22'] });
+  await hide();
+  page.secrets = [];
+  let looks = 0;
+  answers['Page.getFrameTree'] = () => {
+    if (++looks > 1) page.loader = 'next';
+    return tree();
+  };
+  assert.deepEqual((await hide()).ok, [null]);
+  answers['Page.getFrameTree'] = tree;
+  assert.ok(!(await whileStuck('It is hunter22')).includes('hunter22'));
+});
 test('a secret in the name of a download is found as Chrome writes it', async () => {
   await ready();
   begin();

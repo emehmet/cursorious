@@ -20,11 +20,16 @@ function newPage() {
     class HTMLElement extends Element { click() {} }
     class HTMLFormElement extends HTMLElement { submit() {} }
     class HTMLVideoElement extends HTMLElement { requestPictureInPicture() { note('pip'); } }
+    class HTMLIFrameElement extends HTMLElement {
+      get src() { return this.got; }
+      set src(url) { this.got = url; }
+      setAttribute(name, value) { this.got = value; }
+    }
     class Document extends Node { get defaultView() {} open() {} write() {} writeln() {} querySelectorAll() { return []; } }
     class History { back() { note('back'); } forward() {} go(n) { note('go ' + n); } }
     class MutationObserver { observe() {} }
     Object.assign(window, {
-      EventTarget, Node, Element, HTMLElement, HTMLFormElement, HTMLVideoElement, Document, History, MutationObserver, Event: class {},
+      EventTarget, Node, Element, HTMLElement, HTMLFormElement, HTMLVideoElement, HTMLIFrameElement, Document, History, MutationObserver, Event: class {},
       document: new Document(), history: new History(), cursoriousAsk: said,
       print: () => note('print'), close: () => note('close'), open: () => note('open'),
       alert() {}, confirm() {}, prompt() {}, addEventListener() {}, dispatchEvent() {},
@@ -96,4 +101,18 @@ test('leaving without a request waits until the guards are off', () => {
     assert.equal(real.filter(one => one === what).length, 1);
   }
   assert.deepEqual(said, Array(3).fill({ what: 'leaves' }));
+});
+
+test('a frame does not get the address of another application', () => {
+  const { run, said } = newPage();
+  const frame = (code, address) => run(`{ const f = new HTMLIFrameElement(); f.${code.replace('$', `'${address}'`)}; f.got; }`);
+  run(ON);
+  for (const code of ['src = $', "setAttribute('SRC', $)"]) {
+    assert.equal(frame(code, 'zoommtg://b.example/1'), undefined, code);
+    for (const url of ['https://b.example/', '/x', 'about:blank', 'data:text/html,x', 'blob:https://a.example/1', 'javascript:0', '']) assert.equal(frame(code, url), url);
+  }
+  assert.equal(frame("setAttribute('title', $)", 'zoom: 2'), 'zoom: 2');
+  assert.deepEqual(said, Array(2).fill({ what: 'app', url: 'zoommtg://b.example/1' }));
+  run(off(0));
+  assert.equal(frame('src = $', 'zoommtg://b.example/1'), 'zoommtg://b.example/1');
 });

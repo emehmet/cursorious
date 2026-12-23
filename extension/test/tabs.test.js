@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   USER, answers, ask, attached, calls, closePort, eventsSent, happens, hold, methods, sent, tabs, settle, show, start, until,
 } from './fake.js';
+import { GUARD } from '../guard.js';
 import { press } from './page.js';
 
 const count = (tab, method) => methods(tab).filter(m => m === method).length;
@@ -780,6 +781,7 @@ test('a tab that got past the guard is closed and wanted like any other', async 
   const byOpen = { windowFeatures: ['menubar', 'toolbar'] };
   const comes = async tab => {
     const now = { id: ++id, windowId: 10, active: true, ...tab };
+    tabs[id] = { active: true, ...tabs[id] };
     chrome.tabs.onCreated.fire(now);
     await new Promise(done => setTimeout(done, 40));
     return calls.splice(0).filter(c => c.method.startsWith('tabs.')).map(c => [c.method, c.tab === now.id ? 'new' : c.tab]);
@@ -818,6 +820,35 @@ test('a tab that got past the guard is closed and wanted like any other', async 
   show(USER);
 });
 
+test('a tab that is not for certain of the page is not closed', async () => {
+  const url = 'https://b.example/x';
+  const done = async (asked, tab, { isActive = true, after = 0, later } = {}) => {
+    await start();
+    await ask('attach', { tab: 7 });
+    happens(7, 'Page.windowOpen', { url: asked, windowFeatures: [] });
+    await new Promise(end => setTimeout(end, after));
+    calls.length = 0;
+    tabs[400] = { active: isActive, ...later };
+    chrome.tabs.onCreated.fire({ id: 400, windowId: 10, active: true, ...tab });
+    await new Promise(end => setTimeout(end, 300));
+    delete tabs[400];
+    return calls.filter(c => c.method.startsWith('tabs.')).map(c => [c.method, c.tab]);
+  };
+  const back = [['tabs.update', USER]];
+  // Chrome may have blocked the one that was asked for long ago.
+  assert.deepEqual(await done(url, { pendingUrl: url }, { after: 600 }), []);
+  // An empty one can be anybody's, so only the user is back where they were.
+  assert.deepEqual(await done('', { pendingUrl: 'about:blank' }, { later: { url: 'about:blank' } }), back);
+  assert.deepEqual(await done('', {}, { later: { url: 'https://c.example/' } }), back);
+  assert.deepEqual(await done(url, {}), back);
+  // They have gone elsewhere meanwhile.
+  assert.deepEqual(await done(url, {}, { isActive: false }), []);
+  assert.deepEqual(await done(url, { pendingUrl: url }, { isActive: false }), [['tabs.remove', 400]]);
+  // It is of somebody else.
+  assert.deepEqual(await done(url, {}, { later: { url: 'https://c.example/' } }), []);
+  chrome.tabs.onActivated.fire({ tabId: 400, windowId: 10 });
+  assert.equal(eventsSent('visible').at(-1).opener, null);
+});
 test('an empty tab opened here is not taken for one of the page', async () => {
   await start();
   await ask('attach', { tab: 7 });
@@ -842,6 +873,53 @@ test('a page that closes itself or goes back is asked by Chrome', async () => {
   await until('the guards are on again', () => calls.some(c => /, 3000, 0\)$/.test(c.params?.expression)));
   const said = calls.filter(c => c.method === 'Runtime.evaluate').map(c => [c.session ?? null, /leave\(\)|(?<=, )\d+(?=, \d+\)$)/.exec(c.params.expression)[0]]);
   assert.deepEqual(said, [[null, '0'], ['s', '0'], [null, 'leave()'], [null, '3000'], ['s', '3000']]);
+});
+
+/** What the guards were told, in order. */
+const toldGuards = () => calls.filter(c => c.method === 'Runtime.evaluate').flatMap(c => /leave\(\)|(?<=, )\d+(?=, \d+\)$)/.exec(c.params.expression) ?? []);
+test('until a page has left nothing switches the guards on', async () => {
+  const opens = () => happens(7, 'Page.javascriptDialogOpening', { type: 'alert', message: 'Bye', url: 'https://a.example/' });
+  const closes = () => happens(7, 'Page.javascriptDialogClosed', { result: true });
+  const context = { id: 5, uniqueId: 'new', auxData: { isDefault: true, frameId: 'f' } };
+  for (const [what, act, expected] of [
+    ['a message is closed', () => (opens(), closes()), ['0', 'leave()']],
+    // Its script has switched its own guard on.
+    ['a frame comes', () => happens(7, 'Runtime.executionContextCreated', { context }), ['0', '0', 'leave()']],
+  ]) {
+    await start();
+    await ask('attach', { tab: 7 });
+    calls.length = 0;
+    // The page stands still.
+    const go = hold('Runtime.evaluate');
+    says({ what: 'leaves' });
+    await act();
+    await new Promise(done => setTimeout(done, 50));
+    go();
+    await until('the page may leave', () => toldGuards().includes('leave()'));
+    assert.deepEqual(toldGuards(), expected, what);
+    await until('the guards are on again', () => toldGuards().at(-1) === '3000');
+  }
+});
+test('nor does the next call, as closing takes a moment', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  calls.length = 0;
+  says({ what: 'leaves' });
+  await until('the page may leave', () => toldGuards().includes('leave()'));
+  const left = Date.now();
+  await ask('idle', { tab: 7 });
+  await ask('attach', { tab: 7 });
+  await until('the guards are on again', () => toldGuards().at(-1) === '3000');
+  assert.ok(Date.now() - left >= 290, `${Date.now() - left}`);
+});
+test('every call puts the guard in anew, as a page can take it over between two', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  await ask('idle', { tab: 7 });
+  calls.length = 0;
+  await ask('attach', { tab: 7 });
+  const [{ params }] = calls.filter(c => c.method === 'Runtime.evaluate' && / 3000, 0\)$/.test(c.params.expression));
+  assert.ok(params.expression.startsWith(GUARD));
 });
 
 test('the time of a dialog does not count after a press', async t => {

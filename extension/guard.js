@@ -147,6 +147,28 @@ function guard(secret) {
       return null;
     }
   };
+  // The first document of a new frame hears nothing of where it goes, so what gives
+  // the frame its address is watched. Measured: with the address in `innerHTML` a
+  // `MutationObserver` comes too late.
+  const frames = HTMLIFrameElement.prototype;
+  const isStopped = address => {
+    const url = isOn() && full(address);
+    if (!url || /^(https?|about|blob|data|javascript|chrome-extension):$/.test(url.protocol)) return false;
+    tell({ what: 'app', url: url.href });
+    return true;
+  };
+  const src = Object.getOwnPropertyDescriptor(frames, 'src');
+  Object.defineProperty(frames, 'src', {
+    ...src,
+    set(address) {
+      if (!isStopped(address)) apply(src.set, this, [address]);
+    },
+  });
+  const { setAttribute } = frames;
+  frames.setAttribute = function (name, value) {
+    if (!/^src$/i.test(name) || !isStopped(value)) apply(setAttribute, this, arguments);
+  };
+
   const baseTarget = () => document.querySelector('base[target]')?.getAttribute('target');
 
   const guarded = open => function (address, target, features) {

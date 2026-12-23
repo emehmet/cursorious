@@ -87,7 +87,7 @@ const newState = tab => ({
   /** The page is about to leave in a way that only Chrome can ask about. */
   isLeaving: false,
   /** What was secret in the document `page` when it was last looked at, see `hide` in read.js. */
-  memory: { page: null, secrets: null },
+  memory: { page: null, frames: new Map() },
   /** What the guards have said of pages that are left, by frame: `asks` and `at`. */
   reports: new Map(),
   /** Called with the next report. */
@@ -143,11 +143,12 @@ export const contextOf = (tab, { frame, session }) =>
 export const scriptsOf = (tab, { frame, session }) =>
   [...working(tab).contexts.values()].find(of => of.session === session && of.frame === frame)?.id;
 export const memory = tab => working(tab).memory;
-/** Ends when the page cannot answer: one of its dialogs is open or it is about to leave. */
+/** Whether the page cannot answer: one of its dialogs is open or it is about to leave. */
 export async function stuck(tab, ms) {
   const state = working(tab);
   const isHeld = () => [...state.held.values()].some(one => one.isPage);
-  for (const end = Date.now() + ms; Date.now() < end && !state.dialog && !isHeld(); ) await wait(10);
+  for (const end = Date.now() + ms; Date.now() < end; await wait(10)) if (state.dialog || isHeld()) return true;
+  return false;
 }
 /** Gives a function that fails once the tab was let go or is no longer worked in. */
 export function following(tab) {
@@ -181,12 +182,18 @@ const attachFrames = (state, session) =>
 /** Frames wait for this, and workers too. After a `detach` they go on by themselves. */
 const letRun = (state, session) => tell(state, session, 'Runtime.runIfWaitingForDebugger').catch(() => {});
 
+/**
+ * With the guard itself, as a page can take over the switch while it is off. Never
+ * while a page leaves, or Chrome would not ask about its text.
+ */
+const guardOn = (state, session) => state.isLeaving || everywhere(state, `${GUARD}; ${ON}`, session);
+
 /** Holds page loads back and catches new tabs from now on. */
 async function watch(state, session) {
   const { turn } = state;
   const [{ identifier }] = await Promise.all([
     tell(state, session, 'Page.addScriptToEvaluateOnNewDocument', { source: ON }),
-    everywhere(state, ON, session),
+    guardOn(state, session),
     tell(state, session, 'Fetch.enable', { patterns: [{ resourceType: 'Document' }] }),
   ]);
   if (state.turn === turn) state.sessions.get(session).on = identifier;
@@ -763,7 +770,7 @@ async function leaves(state, session, context) {
   await wait(PATIENCE);
   state.isLeaving = false;
   // With the end of a dialog they are on again too.
-  if (state.isOn && !state.dialog) everywhere(state, ON);
+  if (state.isOn && !state.dialog) guardOn(state);
 }
 /** A page has opened a tab without its guard. Where the user looks at the page, it may have been them. */
 function getsPast(state, url, sized, post) {
@@ -802,6 +809,8 @@ const on = {
     const { isDefault, frameId } = context.auxData ?? {};
     const of = isDefault ? state.contexts : context.name === WORLD ? state.worlds : null;
     of?.set(context.uniqueId, { session, frame: frameId, id: context.id });
+    // The guard of a new document is switched on by its own script.
+    if (isDefault && state.isLeaving) tell(state, session, 'Runtime.evaluate', { expression: off(AHEAD), uniqueContextId: context.uniqueId }).catch(() => {});
   },
   'Runtime.executionContextDestroyed'(state, session, { executionContextUniqueId }) {
     for (const all of [state.contexts, state.worlds]) all.delete(executionContextUniqueId);
@@ -840,7 +849,7 @@ const on = {
     state.pressedAt += Date.now() - state.dialogAt;
     dialogCloses(state, params);
     state.inputAt += Date.now() - state.dialogAt;
-    if (state.isOn) everywhere(state, ON);
+    if (state.isOn) guardOn(state);
   },
   'Page.windowOpen': (state, session, { url, windowFeatures = [] }) =>
     getsPast(state, url, windowFeatures.some(one => /^(left|top|width|height)=/.test(one)), false),

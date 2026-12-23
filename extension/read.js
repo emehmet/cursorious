@@ -461,25 +461,51 @@ function reading(tab, all, view) {
   };
 }
 const secretsIn = parts => parts.reduce((all, part) => all.union(part.secrets), new Set());
-/** Those of the document `page`, for the time when it cannot answer. */
-function remember(tab, page, secrets) {
-  Object.assign(memory(tab), { page, secrets });
-  return hidingAll(secrets);
+/**
+ * Keeps those of the document `page` for the time when it cannot answer. Frames that
+ * were not looked at this time keep theirs. Null for one that did not answer.
+ */
+function remember(tab, page, found) {
+  const known = memory(tab);
+  if (known.page !== page) Object.assign(known, { page, frames: new Map() });
+  for (const [frame, secrets] of found) known.frames.set(frame, secrets ?? null);
+}
+/** Null if it is another document, or one of the frames has not answered. */
+function remembered(tab, page) {
+  const known = memory(tab);
+  const all = [...known.frames.values()];
+  return known.page !== page || all.includes(null) ? null : all.reduce((some, one) => some.union(one), new Set());
 }
 
 /**
- * What `read` would hide in these frames, for a text that is told without it. Gives
- * `hide(text, longest)`, the frames and the document, or null if it cannot be found
- * out in `ms`.
+ * What `read` would hide in these frames, for a text that is told without it. The page
+ * itself and what was read before count too, whoever asks. Gives `hide(text, longest)`,
+ * these frames and the document, or null if it cannot be found out in `ms`.
  */
 export async function hiding(tab, sites, ms) {
   const work = async () => {
     const all = await frames(tab);
-    const parts = await Promise.all(all.filter(allowing(sites)).map(reading(tab, all, measure(tab, all[0]))));
+    const [{ frame: main, loader: page }] = all;
+    const isAllowed = allowing(sites);
+    const known = memory(tab);
+    const isWanted = one => isAllowed(one) || one.frame === main || (known.page === page && known.frames.has(one.frame));
+    const parts = await Promise.all(all.filter(isWanted).map(reading(tab, all, measure(tab, all[0]))));
+    // These may already be of the next page.
+    if ((await frames(tab))[0].loader !== page) return null;
+    remember(tab, page, parts.map(part => [part.frame.frame, part.secrets]));
     const secrets = secretsIn(parts);
-    return { parts, hide: remember(tab, all[0].loader, secrets), page: all[0].loader, secrets };
+    return { parts, hide: hidingAll(secrets), page, secrets };
   };
   return Promise.race([work().catch(() => null), wait(ms).then(() => null)]);
+}
+/**
+ * Looks for what has become secret since the last look, before an input that may make
+ * the page say it. If that fails, nobody knows any more.
+ */
+export async function lookForSecrets(tab, sites) {
+  if (await hiding(tab, sites, ALIVE)) return;
+  const { frames: known } = memory(tab);
+  for (const frame of known.keys()) known.set(frame, null);
 }
 /**
  * What a field holds, told as `read` would do it. Null if it is secret, if its
@@ -502,19 +528,14 @@ export async function telling(tab, sites, { frame, node, name, value }) {
 const UNFIT = /["*/:<>?\\|\p{Cc}\p{Cf}]/gu;
 /**
  * What a page has said, see wants.js, as `read` would tell it. A page that shows its
- * next dialog or is about to leave cannot be asked. Then what the last look has found
- * secret in it counts. Null in doubt, and if `page` is gone, as the secrets of the
- * next one say nothing of it.
+ * next dialog or is about to leave cannot be asked. Only then what was found secret in
+ * it before counts. Null in doubt, and if `page` is gone, as the secrets of the next
+ * one say nothing of it.
  */
 export async function hide({ tab, sites, page, texts }) {
-  const before = { ...memory(tab) };
-  const ask = async () => {
-    const known = await hiding(tab, sites, ALIVE);
-    const isSame = known?.page === page && (await frames(tab))[0].loader === page;
-    return isSame ? known.secrets : null;
-  };
-  const now = await Promise.race([ask().catch(() => null), stuck(tab, ALIVE)]);
-  const secrets = now ?? (before.page === page ? before.secrets : null);
+  const ask = hiding(tab, sites, ALIVE).then(known => (known?.page === page ? known.secrets : null));
+  const orKnown = stuck(tab, ALIVE).then(isStuck => (isStuck ? remembered(tab, page) : null));
+  const secrets = await Promise.race([ask, orKnown]);
   const hideAll = secrets && hidingAll(secrets.union(new Set([...secrets].map(one => one.replace(UNFIT, '_')))));
   return texts.map(text => {
     try {
@@ -579,9 +600,9 @@ export async function read({ tab, sites, stop }) {
     after.some(now => now.frame === frame && now.loader === loader && now.origin === origin);
   if (!isSame(main)) throw new Error(PAGE_CHANGED);
   const known = [page, ...rest.filter(Boolean)];
-  const secrets = secretsIn(known);
-  const isWhole = known.length === working.size;
-  const hide = isWhole ? remember(tab, main.loader, secrets) : hidingAll(secrets);
+  remember(tab, main.loader, [main, ...others].filter(frame => working.has(frame)).map(frame =>
+    [frame.frame, known.find(part => part.frame === frame)?.secrets]));
+  const hide = hidingAll(secretsIn(known));
   const parts = known.filter(part => isSame(part.frame));
 
   // The numbers of nodes begin anew in every document.

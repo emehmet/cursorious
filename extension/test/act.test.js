@@ -272,10 +272,10 @@ test('what a field makes of a text is told, unless it is secret', async () => {
   const becomes = value => () => (page.asked = name => name === 'valueOf' && (page.value = value));
   assert.deepEqual(await insert(becomes('1,234,567')), { sure: true, value: '1,234,567', changed: true });
   assert.deepEqual(await insert(becomes('')), { sure: true, value: '', changed: true });
-  // What was typed needs no look at the page.
+  // Only the aim looks for secrets, what was typed needs no look.
   calls.length = 0;
   assert.deepEqual(await insert(becomes('Nr. 123 45 67')), { sure: true, value: null, changed: false });
-  assert.ok(!methods(7).includes('DOMSnapshot.captureSnapshot'));
+  assert.equal(methods(7).filter(one => one === 'DOMSnapshot.captureSnapshot').length, 1);
   // The page shows a secret there, or in the name that is told with it.
   const shows = (value, more) => () => {
     becomes(value)();

@@ -5,7 +5,7 @@ import { CHANGED, again, look, redrawn } from './aim.js';
 import { choose, hasKeyboard, setValue, takeKeyboard, valueOf } from './inspect.js';
 import { keyOf } from './keys.js';
 import { Told, check } from './link.js';
-import { hiding, telling } from './read.js';
+import { hiding, lookForSecrets, telling } from './read.js';
 import { command, pressing } from './tabs.js';
 
 /** What Chrome scrolls for one line of a wheel. */
@@ -46,6 +46,8 @@ export async function aim({ tab, sites, stop, id, cmd, ...query }) {
   aims.delete(tab);
   if (!Array.isArray(sites)) throw new Error('The sites are missing.');
   if (query.x !== undefined) numbersOnly(query.x, query.y);
+  // Those of what is aimed at by its name are known, as it was read before.
+  if (query.focus || query.x !== undefined) await lookForSecrets(tab, sites);
   const found = await look(tab, { ...query, sites, stop }, (of, frame, at) => mouse(of, frame, 'mouseMoved', at, { button: 'none' }));
   if (!found.token) return found;
   const number = ++numbers;

@@ -29,13 +29,18 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
 });
 /** How many are being opened here right now. */
 let opening = 0;
-/** One that a page has opened past its guard is closed again, and the user is where they were. */
+/**
+ * One that a page has opened past its guard is closed again, if it is one for certain,
+ * and the user is where they were, unless they have gone on themselves.
+ */
 chrome.tabs.onCreated.addListener(async tab => {
   if (opening && [undefined, '', EMPTY].includes(tab.pendingUrl || tab.url)) return;
   const before = shown.get(tab.windowId);
-  const closed = await claim(tab);
+  const { isSure, closed } = await claim(tab);
   if (!closed) return;
-  if (tab.active && before !== undefined && before !== tab.id) await activate(before).catch(() => {});
+  const isActive = async () => (await chrome.tabs.get(tab.id).catch(() => null))?.active;
+  if (tab.active && before !== undefined && before !== tab.id && (await isActive())) await activate(before).catch(() => {});
+  if (!isSure) return;
   await chrome.tabs.remove(tab.id).catch(() => {});
   closed();
 });

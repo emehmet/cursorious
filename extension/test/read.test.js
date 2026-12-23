@@ -434,6 +434,35 @@ test('of a page that is not allowed only its address and title are given', async
   assert.deepEqual([asked('Accessibility.getFullAXTree'), asked('DOMSnapshot.captureSnapshot')], [[], []]);
 });
 
+test('the secrets of a frame that was read count for what the page says', async () => {
+  await open({ marked: [3] });
+  const nodes = [{ id: 1 }, { id: 3, input: 'nearcode77' }];
+  answers['DOMSnapshot.captureSnapshot'] = (_, tab, session) => snapshot(session ? {} : { main: { nodes: [{ id: 1 }] }, near: { nodes } });
+  const said = async () => (await ask('hide', { tab: 7, sites: [A], page: 'loader main', texts: ['It is nearcode77'] })).ok[0];
+  await read(A, C);
+  // Also after a look at less.
+  await read(A);
+  assert.ok(!(await said()).includes('nearcode77'));
+  const { 'Page.getFrameTree': tree } = answers;
+  answers['Page.getFrameTree'] = () => new Promise(() => {});
+  happens(7, 'Page.javascriptDialogOpening', { type: 'alert', message: '', url: A });
+  assert.ok(!(await said()).includes('nearcode77'), 'nor while it is stuck');
+  // An input that nobody could look before. After it the frame still counts.
+  ask('aim', { tab: 7, sites: [A], focus: true }).catch(() => {});
+  await new Promise(done => setTimeout(done, 1600));
+  assert.equal(await said(), null);
+  happens(7, 'Page.javascriptDialogClosed', { result: true });
+  answers['Page.getFrameTree'] = tree;
+  assert.ok(!(await said()).includes('nearcode77'));
+});
+test('nothing is told of a page while a frame has not said what is secret in it', async () => {
+  await open();
+  const nodes = answers['Accessibility.getFullAXTree'];
+  answers['Accessibility.getFullAXTree'] = params => (params.frameId === 'near' ? new Promise(() => {}) : nodes(params));
+  await read(A, C);
+  happens(7, 'Page.javascriptDialogOpening', { type: 'alert', message: '', url: A });
+  assert.deepEqual((await ask('hide', { tab: 7, sites: [A], page: 'loader main', texts: ['It is nearcode77'] })).ok, [null]);
+});
 test('sites are told apart by scheme, name and port', async () => {
   await open();
   for (const site of ['http://a.example', 'https://a.example:8443', 'https://example', 'https://b.a.example', 'a.example', '*', null]) {
