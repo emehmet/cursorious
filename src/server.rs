@@ -1,7 +1,7 @@
 //! MCP over a private socket. `cursorious --mcp` is what a client starts; it
 //! only passes lines to the running application, which holds the permission.
 use crate::{
-    ax, consent, direct,
+    ax, chrome, consent, direct,
     guard::{self, Guard},
     hands::{self, Step},
     image, launch, lock, notes, policy, show, stop, turkish,
@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     sync::OnceLock,
     time::{Duration, Instant},
@@ -528,20 +528,33 @@ pub fn folder() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/Cursorious"))
 }
 
-/// Listens on a socket only this user can open. There is no network port.
-pub async fn serve() -> std::io::Result<()> {
-    let dir = folder().ok_or(std::io::ErrorKind::NotFound)?;
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let owner = std::fs::metadata(&dir)?.uid();
-    let path = dir.join("mcp.sock");
-    if UnixStream::connect(&path).await.is_ok() {
-        // Another copy is already running. Two would fight over the pointer.
-        std::process::exit(0);
-    }
+/// A socket only this user can open, and who that is. One left by a copy that
+/// has ended is replaced.
+pub fn listen(dir: &Path, name: &str) -> std::io::Result<(UnixListener, u32)> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let owner = std::fs::metadata(dir)?.uid();
+    let path = dir.join(name);
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    Ok((listener, owner))
+}
+
+/// Answers MCP clients. There is no network port.
+pub async fn serve() -> std::io::Result<()> {
+    let dir = folder().ok_or(std::io::ErrorKind::NotFound)?;
+    if UnixStream::connect(dir.join("mcp.sock")).await.is_ok() {
+        // Another copy is already running. Two would fight over the pointer.
+        std::process::exit(0);
+    }
+    let (listener, owner) = listen(&dir, "mcp.sock")?;
+    tokio::spawn(async move {
+        // Applications can be used without Chrome.
+        if let Err(e) = chrome::channel::serve(&dir).await {
+            eprintln!("Chrome cannot connect: {e}");
+        }
+    });
     let state = Arc::new(State::default());
     loop {
         let (stream, _) = listener.accept().await?;

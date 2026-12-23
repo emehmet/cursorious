@@ -1,6 +1,6 @@
 //! The question shown to the user. macOS draws it in a separate process, so
 //! neither these tools nor the application being controlled can answer it.
-use crate::{stop, turkish};
+use crate::{presence, stop, turkish};
 use objc2_foundation::{ns_string, NSUserDefaults};
 use std::{
     ffi::{c_char, c_void, CString},
@@ -43,7 +43,11 @@ pub fn allow_all() -> bool {
     NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("allowAll"))
 }
 pub fn set_allow_all(on: bool) {
-    NSUserDefaults::standardUserDefaults().setBool_forKey(on, ns_string!("allowAll"));
+    // Every stop comes here. The tests stop too, and would leave a file of
+    // settings behind.
+    if on != allow_all() {
+        NSUserDefaults::standardUserDefaults().setBool_forKey(on, ns_string!("allowAll"));
+    }
 }
 
 /// The menu item. Switching the questions off is itself a question.
@@ -89,6 +93,7 @@ pub fn answer(header: &str, message: &str, allow: &str, deny: &str, ticket: u64)
     // Nobody could click the answer.
     crate::lock::release();
     let escapes = stop::escapes();
+    let switch = presence::last_switch();
     // The application may be showing a question of its own at the same time.
     let header = &format!("Cursorious: {header}");
     let texts = [header, message, deny, allow];
@@ -150,6 +155,7 @@ pub fn answer(header: &str, message: &str, allow: &str, deny: &str, ticket: u64)
         if answer.is_some() {
             // The key press is reported separately and may arrive a little later.
             std::thread::sleep(Duration::from_millis(150));
+            presence::take_back(switch);
         }
         answer.filter(|_| stop::count() == ticket && stop::escapes() == escapes)
     }

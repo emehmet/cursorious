@@ -18,6 +18,7 @@ mod mouse;
 mod notes;
 mod owners;
 mod policy;
+mod presence;
 mod server;
 mod show;
 mod stop;
@@ -27,9 +28,10 @@ use objc2::{
     define_class, msg_send, rc::Retained, runtime::AnyObject, sel, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSImage, NSMenu,
-    NSMenuItem, NSStatusBar,
+    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSEventType, NSImage, NSMenu, NSMenuItem, NSStatusBar,
 };
+use objc2_core_graphics::{CGEvent, CGEventField};
 use objc2_foundation::{ns_string, NSActivityOptions, NSLocale, NSObject, NSProcessInfo, NSString};
 use std::{ptr::NonNull, sync::OnceLock};
 
@@ -95,17 +97,35 @@ impl Menu {
     }
 }
 
-/// Listens for Escape without taking it from the application in front.
+/// Whether the agent has clicked or typed this, not the user.
+fn is_own(event: &NSEvent) -> bool {
+    let sender = CGEventField::EventSourceUnixProcessID;
+    event.CGEvent().is_some_and(|e| {
+        CGEvent::integer_value_field(Some(&e), sender) == i64::from(std::process::id())
+    })
+}
+
+/// Listens for Escape, and for when the user types or clicks, without taking
+/// anything from the application in front.
 fn watch_escape() {
     const ESCAPE: u16 = 53;
     let handler = block2::RcBlock::new(|event: NonNull<NSEvent>| {
         let event = unsafe { event.as_ref() };
-        if event.keyCode() == ESCAPE && !event.isARepeat() && stop::escape_pressed() {
+        let is_key = event.r#type() == NSEventType::KeyDown;
+        let leads_away = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
+        if !is_own(event) {
+            presence::seen(!is_key || event.modifierFlags().intersects(leads_away));
+        }
+        // AppKit raises an exception when a click is asked for its key.
+        if is_key && event.keyCode() == ESCAPE && !event.isARepeat() && stop::escape_pressed() {
             eprintln!("Stopped with a double Escape.");
         }
     });
-    let monitor =
-        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler);
+    let kinds = NSEventMask::KeyDown
+        | NSEventMask::LeftMouseDown
+        | NSEventMask::RightMouseDown
+        | NSEventMask::OtherMouseDown;
+    let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(kinds, &handler);
     // It lives as long as the application.
     std::mem::forget(monitor);
 }

@@ -13,8 +13,8 @@ use tokio::{
 };
 
 /// Chrome closes the port when a message to it is longer.
-const MAX_TO_CHROME: usize = 1024 * 1024;
-const MAX_FROM_CHROME: usize = 8 * 1024 * 1024;
+pub const MAX_TO_CHROME: usize = 1024 * 1024;
+pub const MAX_FROM_CHROME: usize = 8 * 1024 * 1024;
 /// Messages kept while the application is not there to take them.
 const MAX_WAITING: usize = 1024;
 const RETRY: Duration = Duration::from_secs(2);
