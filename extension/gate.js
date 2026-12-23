@@ -16,7 +16,7 @@ export function gate(dom, hold) {
     globalThis.gate.listen();
     return globalThis.gate;
   }
-  const { rootOf, activeOf, hitIn, contains, shadowOf, editedOf, bodyOf, topOf } = dom();
+  const { rootOf, activeOf, hitIn, contains, shadowOf, editedOf, contextOf, bodyOf, topOf } = dom();
 
   const POINTER = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu'];
   /** Right after these, something is written where the keyboard is then. */
@@ -63,7 +63,7 @@ export function gate(dom, hold) {
   };
   /** Whether a text would be written into it. A shadow root it has got since then is not known, but the selection is in there. */
   const isWritten = node => {
-    if (isField(node) || node.editContext) return true;
+    if (isField(node) || contextOf(node)) return true;
     const root = rootOf(node);
     const at = editedOf(node) && (root === document ? window : root).getSelection()?.anchorNode;
     return !!at && contains(node, at);
@@ -136,6 +136,25 @@ export function gate(dom, hold) {
       tell(input, !!input.isWritten);
     }
   };
+  /**
+   * One that draws its text itself hears of it only when it has got it, and
+   * nothing can stop that. So it does not get the keyboard while a text for
+   * something else is on its way.
+   */
+  const enter = event => {
+    const input = event.isTrusted && inputs.at(-1);
+    if (!input || input.kind !== 'text' || input.to !== Infinity || event.target === window) return;
+    const target = event.composedPath()[0];
+    if (target === input.node || !(target instanceof HTMLElement) || !contextOf(target)) return;
+    HTMLElement.prototype.blur.call(target);
+    tell(input, false);
+  };
+  const draw = () => {
+    const input = inputs.at(-1);
+    if (input?.kind !== 'text' || input.to !== Infinity) return;
+    input.isWritten = true;
+    tell(input, true);
+  };
   /** It has been written. Where the keyboard goes now does not matter any more. */
   const note = event => {
     // Others are changed by the pointer of the user.
@@ -181,6 +200,7 @@ export function gate(dom, hold) {
     listen() {
       for (const type of [...POINTER, ...KEYBOARD, ...MOVES]) window.addEventListener(type, receive, { capture: true, passive: false });
       window.addEventListener('blur', move, true);
+      window.addEventListener('focus', enter, true);
       window.addEventListener('input', note, true);
       window.addEventListener('beforeunload', leave, true);
       stay();
@@ -201,6 +221,7 @@ export function gate(dom, hold) {
       // Inside of a shadow root the keyboard moves without a word to anybody around it.
       for (let root = rootOf(node); hostOf(root); root = rootOf(hostOf(root))) root.addEventListener('blur', move, true);
       (shadowOf(node) ?? inside)?.addEventListener('focus', move, true);
+      if (node instanceof HTMLElement) contextOf(node)?.addEventListener('textupdate', draw);
       return true;
     },
     /** Whether the page has not been left since it was shut. For its main frame. */

@@ -22,6 +22,9 @@ class HTMLElement extends Listens {
   focus() {
     chrome.focus(this);
   }
+  blur() {
+    chrome.focus(chrome.body);
+  }
 }
 class HTMLInputElement extends HTMLElement {}
 class ShadowRoot extends Listens {
@@ -93,10 +96,17 @@ const chrome = {
     for (let one = node; one; one = hostOf(one)) one.root.active = one;
     if (node.shadow) node.shadow.active = null;
     document.at = own(node) ? node : hostOf(node).parent ?? {};
-    pathOf(node).filter(one => one instanceof ShadowRoot).forEach(root => root.hears({ type: 'focus', isTrusted: true, target: node }));
+    const focused = { type: 'focus', isTrusted: true, target: node, composedPath: () => pathOf(topmost(node)) };
+    pathOf(node).filter(one => one instanceof ShadowRoot).forEach(root => root.hears(focused));
+    window.hears(focused);
   },
   /** As `Input.insertText` does it: it writes where the keyboard is at the end. */
   write(text) {
+    // One that draws its text itself hears of nothing before. Measured.
+    if (chrome.focused().context) {
+      chrome.focused().value += text;
+      return chrome.focused().context.hears({ type: 'textupdate', isTrusted: true });
+    }
     for (const type of ['beforeinput', 'textInput']) if (!chrome.send(type, chrome.focused())) return;
     const node = chrome.focused();
     node.value += text;
@@ -120,12 +130,12 @@ function page() {
   const contains = (one, other) => !!other && (one === other || contains(one, other.parent));
   const dom = () => ({
     rootOf: node => node.root, activeOf: root => root.active, hitIn: root => root.hit ?? null, contains,
-    shadowOf: node => (node.shadow?.isOpen ? node.shadow : null), editedOf: node => node.isEdited, bodyOf: () => null, topOf: () => null,
+    shadowOf: node => (node.shadow?.isOpen ? node.shadow : null), editedOf: node => node.isEdited, contextOf: node => node.context ?? null, bodyOf: () => null, topOf: () => null,
   });
   // Every page has a world of its own.
   const names = ['globalThis', 'window', 'document', 'setTimeout', 'dom', 'hold'];
   const state = new Function(...names, `return (${gate})(dom, hold)`)(world, window, document, later, dom, HOLD);
-  const body = new HTMLElement(document);
+  const body = (chrome.body = new HTMLElement(document));
   document.active = body;
   return {
     state, body,
@@ -217,6 +227,26 @@ test('a field that becomes a password gets nothing any more', () => {
   chrome.onPage = ({ type }) => type === 'beforeinput' && (own.type = 'password');
   assert.equal(during(state, 'text', own, () => chrome.write('geheim')), false);
   assert.equal(own.value, '');
+});
+
+test('one that draws its text itself gets it, and no other one', () => {
+  const { state, body, field } = page();
+  const drawn = () => new HTMLElement(document, body, { context: new Listens() });
+  const [own, other] = [drawn(), drawn()];
+  chrome.focus(own);
+  assert.equal(during(state, 'text', own, () => chrome.write('Ada')), true);
+  assert.equal(own.value, 'Ada');
+  for (const node of [own, field(), null]) {
+    chrome.focus(node ?? body);
+    const isSure = during(state, 'text', node, () => {
+      chrome.focus(other);
+      chrome.write('geheim');
+    });
+    assert.deepEqual([other.value, isSure], ['', false]);
+  }
+  // Without an input it is the page's own affair.
+  chrome.focus(other);
+  assert.equal(chrome.focused(), other);
 });
 
 test('what a field does with a text is its own affair', () => {

@@ -79,7 +79,7 @@ export function reveal() {
  */
 export function inspect(known, isKey, x, y, ...closed) {
   const tools = dom(closed);
-  const { is, read, pathOf, tagOf, rootOf, activeOf, hitIn, bodyOf, topOf, isConnected, shadowOf } = tools;
+  const { is, read, pathOf, tagOf, rootOf, activeOf, hitIn, bodyOf, topOf, isConnected, shadowOf, contextOf } = tools;
   const { isField, isEdited, textOf, areaOf, areaText } = shown(tools);
   const { formOf, isInput, isSecret, factsOf } = forms(tools);
 
@@ -100,8 +100,8 @@ export function inspect(known, isKey, x, y, ...closed) {
     const address = read(e, 'href') ?? e.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
     return address === null ? null : resolved(address);
   };
-  /** The root of an editor. */
-  const isEditor = e => isEdited(e) && isField(e);
+  /** The root of an editor, also of one that draws its text itself. */
+  const isEditor = e => (e instanceof HTMLElement && !!contextOf(e)) || (isEdited(e) && isField(e));
   const isControl = e => is(e, CONTROL) || addressOf(e) !== null || isEditor(e);
 
   const root = rootOf(this);

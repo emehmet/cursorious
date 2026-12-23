@@ -91,5 +91,7 @@ export function dom(closed = []) {
     activeOf, hitIn, bodyOf, topOf, isElement, isForm, shadowOf, pathOf, deep,
     ownerOf: getter(Node, 'ownerDocument'), fieldsOf: getter(HTMLFormElement, 'elements'),
     editedOf: getter(HTMLElement, 'isContentEditable'),
+    /** What a page that draws its text itself gets it with. */
+    contextOf: getter(HTMLElement, 'editContext'),
   };
 }
