@@ -47,6 +47,7 @@ const UNKNOWN: &str =
 const MOVED_FOCUS: &str = "The keyboard has gone to something else meanwhile, so the key was not sent. Look again before going on.";
 /// What a page does with a letter is told some 10 ms later.
 pub const LETTER: Duration = Duration::from_millis(10);
+const OLD_BARS: &str = "Nothing was sent, as the bars of Chrome still belong to another page than the one in this window, which may not have finished loading. Go on in the page itself, or wait and send this again.";
 const LEFT_TEXT: &str = "The page has moved the keyboard on while this was typed, so only the beginning of the text was sent. Look again before going on.";
 /// What stands in the place of the title of another page.
 pub const HIDDEN: &str = "(tab)";
@@ -841,7 +842,8 @@ pub struct Element {
     pub text: Option<String>,
     /// The addresses of the frames and the page it is in, from inside to outside.
     pub around: Vec<Option<String>>,
-    /// The address that Chrome gives to what holds the page and the bars.
+    /// The address that Chrome gives to what holds the page and the bars. While a page
+    /// loads it is still the one before (browser_view.cc), so it only counts for the bars.
     pub outside: Vec<Option<String>>,
     /// Where it and its page are on the screen. Only told for a point.
     pub place: Option<Rect>,
@@ -984,16 +986,18 @@ impl Element {
     fn is_private(&self) -> bool {
         self.around.is_empty() && (self.role == "AXRadioButton" || self.is_bookmark)
     }
-    /// The same control. What a field holds only matters in the address bar.
+    /// The same control. What a field holds only matters in the address bar, and the page
+    /// behind that may go on meanwhile.
     fn is(&self, other: &Element) -> bool {
         let plain = |e: &Element| Element {
-            text: e.text.as_ref().map(|_| String::new()),
+            text: match self.is_address_bar() {
+                true => e.text.clone(),
+                false => e.text.as_ref().map(|_| String::new()),
+            },
+            outside: vec![],
             ..e.clone()
         };
-        match self.is_address_bar() {
-            true => self == other,
-            false => plain(self) == plain(other),
-        }
+        plain(self) == plain(other)
     }
 }
 
@@ -1286,19 +1290,30 @@ impl Web<'_> {
         if !element.around.iter().all(|a| (self.pages)(a.as_deref())) {
             return Err(FRAME.into());
         }
-        // Another page than the view has told, or its source.
         let is_fine = |a: Option<&str>| is_new_tab(a) || (self.pages)(a);
-        if let Some(a) = element.outside.iter().find(|a| !is_fine(a.as_deref())) {
-            return Err(refusal(a.as_deref()));
+        if element.around.is_empty() && !element.outside.iter().all(|a| is_fine(a.as_deref())) {
+            return Err(OLD_BARS.into());
         }
         match element.is_whole {
             true => Ok(()),
             false => Err(UNKNOWN.into()),
         }
     }
-    fn may_point(&self, at: Option<&Element>) -> Result<(), String> {
-        self.free()?;
-        self.may_use(at.ok_or(UNKNOWN)?)
+    /// What `get` finds, if that may be used. The bars get a moment while a page loads.
+    fn usable(&self, get: impl Fn() -> Option<Element>) -> Result<Option<Element>, String> {
+        let until = Instant::now() + LOADS;
+        loop {
+            self.free()?;
+            let Some(element) = get() else {
+                return Ok(None);
+            };
+            match self.may_use(&element) {
+                Err(e) if e == OLD_BARS && Instant::now() < until => {
+                    sleep(Duration::from_millis(40));
+                }
+                result => return result.map(|()| Some(element)),
+            }
+        }
     }
     /// What is at a point, if that may be used.
     fn hit(&self, at: (f64, f64), areas: &Areas) -> Result<Element, String> {
@@ -1307,16 +1322,15 @@ impl Web<'_> {
         }
         // Chrome answers at once from what it knows, and asks the page only then. Where
         // not all frames are known, only this answer counts, so it has to be a firm one.
-        let mut last = (self.at)(at);
-        self.may_point(last.as_ref())?;
+        let look = || self.usable(|| (self.at)(at))?.ok_or(UNKNOWN.to_string());
+        let mut last = look()?;
         for _ in 0..5 {
             sleep(Duration::from_millis(30));
-            let now = (self.at)(at);
-            self.may_point(now.as_ref())?;
+            let now = look()?;
             let is_firm = now == last;
             last = now;
             if areas.is_all || is_firm {
-                return last.ok_or_else(|| UNKNOWN.into());
+                return Ok(last);
             }
         }
         Err(UNKNOWN.into())
@@ -1357,10 +1371,7 @@ impl Web<'_> {
     }
 
     fn focused(&self) -> Result<Element, String> {
-        self.free()?;
-        let element = (self.focus)().ok_or(UNKNOWN)?;
-        self.may_use(&element)?;
-        Ok(element)
+        self.usable(self.focus)?.ok_or(UNKNOWN.into())
     }
     fn may_take(&self, element: &Element, key: Pressed) -> Result<(), String> {
         match element.is_address_bar() && !key.in_bar {
@@ -1370,12 +1381,8 @@ impl Web<'_> {
     }
     /// The address bar, while it has the keyboard.
     fn bar(&self) -> Result<Option<String>, String> {
-        self.free()?;
-        let Some(element) = (self.focus)().filter(Element::is_address_bar) else {
-            return Ok(None);
-        };
-        self.may_use(&element)?;
-        Ok(element.text)
+        let bar = self.usable(|| (self.focus)().filter(Element::is_address_bar))?;
+        Ok(bar.and_then(|bar| bar.text))
     }
     /// What it holds once that has stayed the same for a moment.
     fn bar_holds(&self, done: impl Fn(&str) -> bool) -> Result<String, String> {
@@ -2525,15 +2532,15 @@ mod tests {
             });
         }
         user.with(&showing(SHOP), &inside, |web| {
-            web.may_point(Some(&control("AXButton", "Bold", &[SHOP])))
+            web.usable(|| Some(control("AXButton", "Bold", &[SHOP])))
                 .unwrap();
-            assert!(web.may_point(None).is_err());
+            assert!(web.usable(|| None).unwrap().is_none());
             // It is not known where it belongs.
             let lost = Element {
                 is_whole: false,
                 ..control("AXButton", "Bold", &[])
             };
-            assert!(web.may_point(Some(&lost)).is_err());
+            assert!(web.usable(|| Some(lost.clone())).is_err());
         });
         assert!(user.asked().is_empty());
     }
@@ -2755,7 +2762,10 @@ mod tests {
         let popup = control("AXButton", "x", &["chrome://omnibox-popup.top-chrome/"]);
         for element in [suggestion, popup] {
             user.with(&showing(SHOP), &element, |web| {
-                assert_eq!(web.may_point(Some(&element)).unwrap_err(), SUGGESTION);
+                assert_eq!(
+                    web.usable(|| Some(element.clone())).unwrap_err(),
+                    SUGGESTION
+                );
                 assert_eq!(web.judge(key("return")).unwrap_err(), SUGGESTION);
             });
         }
@@ -3312,20 +3322,43 @@ mod tests {
                 assert_eq!(web.judge(key("tab")).unwrap_err(), BAR);
             });
         }
-        // What stands there is another page than the view has told.
-        for (page, why) in [
-            (BANK, "The page is now on https://bank.example."),
-            ("view-source:https://shop.example/cart", NO_PAGE),
-            ("chrome://settings/", NO_PAGE),
+        // While a page loads the address of the one before stays there. The bars wait for
+        // that, but what is in the page can be used, also when only its source is shown.
+        let in_page = |page| {
+            described(
+                &[
+                    &[("AXButton", None), ("AXWebArea", Some(SHOP))],
+                    &outside(page)[..],
+                ]
+                .concat(),
+            )
+        };
+        for before in [
+            BANK,
+            "view-source:https://shop.example/cart",
+            "chrome://settings/",
         ] {
-            user.with(&showing(SHOP), &in_bars(page), |web| {
-                for combo in ["return", "escape", "a"] {
-                    let error = web.judge(key(combo)).unwrap_err();
-                    assert!(error.starts_with(why), "{page}: {error}");
-                }
-                assert!(web.point((1.0, 1.0)).unwrap_err().starts_with(why));
+            user.with(&showing(SHOP), &in_page(before), |web| {
+                web.point((1.0, 1.0)).unwrap();
+                web.judge(key("a")).unwrap();
+            });
+            user.with(&showing(SHOP), &in_bars(before), |web| {
+                assert_eq!(web.judge(key("escape")).unwrap_err(), OLD_BARS, "{before}");
+                assert_eq!(web.point((1.0, 1.0)).unwrap_err(), OLD_BARS, "{before}");
             });
         }
+        let turn = Cell::new(0);
+        let loads = || match turn.replace(turn.get() + 1) {
+            0..3 => Some(in_bars(BANK)),
+            _ => Some(in_bars(SHOP)),
+        };
+        user.within(&|| showing(SHOP), &loads, &all(), |web| {
+            assert!(web.judge(key("escape")).unwrap().0.is_address_bar());
+            turn.set(0);
+            web.point((1.0, 1.0)).unwrap();
+            turn.set(0);
+            assert_eq!(web.bar(), Ok(Some(String::new())));
+        });
         // A page and the frames in it, one of them with the role "presentation".
         let area = [("AXWebArea", Some(SHOP)), ("AXScrollArea", None)];
         let button = [("AXButton", None)];
@@ -3338,6 +3371,26 @@ mod tests {
         }
         // One that does not tell its address stays unknown.
         assert_eq!(around(&button, &[("AXWebArea", None)]), [None]);
+    }
+
+    #[test]
+    fn a_page_behind_the_bar_may_change_its_address_during_a_question() {
+        let user = User::that_may(SHOP);
+        let now = RefCell::new(Element {
+            outside: some(&[SHOP]),
+            ..bar("shop.example")
+        });
+        let focus = || Some(now.borrow().clone());
+        user.within(&|| showing(SHOP), &focus, &all(), |web| {
+            fill(web, "shop.example");
+            let (element, wish) = web.judge(key("return")).unwrap();
+            assert_eq!(wish, Some(open("shop.example")));
+            now.borrow_mut().outside = some(&["https://shop.example/other"]);
+            web.still(&element).unwrap();
+            // Not so another text in it.
+            now.borrow_mut().text = Some("bank.example".into());
+            assert_eq!(web.still(&element).unwrap_err(), MOVED_FOCUS);
+        });
     }
 
     #[test]
