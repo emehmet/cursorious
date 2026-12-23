@@ -619,20 +619,46 @@ pub fn clean(text: &str, max: usize) -> String {
 }
 
 /// A text of a page as part of a question. It cannot end the quotation marks
-/// around it, begin a line or turn the direction of the writing.
+/// around it, begin a line, turn the direction of the writing or cover others.
 pub(crate) fn quoted(text: &str, max: usize) -> String {
-    let plain = text.chars().filter_map(|c| match c {
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => None,
-        '\u{61c}' | '\u{ad}' | '\u{feff}' | '\u{180e}' | '\u{e0000}'..='\u{e007f}' => None,
-        // Letters, but nothing is to be seen of them.
-        '\u{3164}' | '\u{115f}' | '\u{1160}' | '\u{ffa0}' => None,
-        '"' | '«' | '»' | '\u{201c}'..='\u{201f}' | '\u{2033}' | '\u{ff02}' => Some('\''),
-        '\u{275d}' | '\u{275e}' | '\u{301d}'..='\u{301f}' => Some('\''),
-        c if c.is_control() || c.is_whitespace() => Some(' '),
-        c => Some(c),
+    let mut marks = 0;
+    let plain = text.chars().filter_map(|c| {
+        marks = if is_mark(c) { marks + 1 } else { 0 };
+        match c {
+            c if is_invisible(c) || marks > 2 => None,
+            '"' | '«' | '»' | '\u{201c}'..='\u{201f}' | '\u{2033}' | '\u{ff02}' => Some('\''),
+            '\u{275d}' | '\u{275e}' | '\u{301d}'..='\u{301f}' => Some('\''),
+            'ʺ' | '˝' | '״' | '〃' | '❠' | 'ˮ' => Some('\''),
+            c if c.is_control() || c.is_whitespace() => Some(' '),
+            c => Some(c),
+        }
     });
     let plain: String = plain.collect();
     clean(plain.trim(), max)
+}
+/// Letters and signs of which nothing is to be seen. Control characters are
+/// not among them.
+pub(crate) fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+/// Accents and the like, which are written over or under the letter before.
+pub(crate) fn is_accent(c: char) -> bool {
+    matches!(c,
+        '\u{300}'..='\u{36f}' | '\u{483}'..='\u{489}' | '\u{1ab0}'..='\u{1aff}'
+        | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+}
+/// The same in Hebrew, Arabic and Thai, where they pile up as well.
+fn is_mark(c: char) -> bool {
+    is_accent(c)
+        || matches!(c,
+            '\u{591}'..='\u{5bd}' | '\u{5bf}'..='\u{5c7}' | '\u{610}'..='\u{61a}'
+            | '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{e31}' | '\u{e34}'..='\u{e3a}'
+            | '\u{e47}'..='\u{e4e}')
 }
 
 /// The bundle identifier in lower case.
@@ -3185,5 +3211,21 @@ mod tests {
             let element = hands.page_key(key, || is_free.set(true)).unwrap();
             assert!(element.is_none() && !is_free.get());
         });
+    }
+
+    #[test]
+    fn a_quoted_text_stays_in_its_place() {
+        let marks = "a\u{301}\u{302}\u{303}\u{304}b\u{301}";
+        assert_eq!(quoted(marks, 80), "a\u{301}\u{302}b\u{301}");
+        assert_eq!(quoted("aʺb˝c״d〃e❠fˮg”h", 80), "a'b'c'd'e'f'g'h");
+        assert_eq!(quoted("a\u{2800}\u{34f}\u{fe0f}b", 80), "ab");
+        // Ordinary texts stay as they are.
+        for text in [
+            "Şu an “iyi”".replace(['“', '”'], "'"),
+            "नमस्ते हिन्दी".into(),
+            "שָׁלוֹם".into(),
+        ] {
+            assert_eq!(quoted(&text, 80), text);
+        }
     }
 }

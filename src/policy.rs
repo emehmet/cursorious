@@ -1,7 +1,7 @@
 //! What the tools may never touch, and what needs the user's yes each time.
 use crate::{
     chrome::sites::{site_shown, web, Site},
-    hands::{quoted, Names, Place, Step},
+    hands::{is_accent, is_invisible, quoted, Names, Place, Step},
     keys::{self, Named},
 };
 use objc2::rc::autoreleasepool;
@@ -201,20 +201,21 @@ pub fn risky_steps(steps: &[Step], text_focused: bool) -> Vec<String> {
 pub struct Element {
     pub role: String,
     pub name: String,
-    /// What is written in it. Never what somebody has typed into a field.
+    /// What is written in it. Never what somebody has typed, so it is empty for
+    /// fields, contenteditable among them.
     pub text: String,
     /// Buttons, links and labels around it: role and name.
     pub around: Vec<(String, String)>,
     pub site: String,
     /// It is a button that sends a form.
     pub submits: bool,
-    /// It belongs to a search.
+    /// It belongs to a search form that is sent with GET.
     pub search: bool,
     pub secret: bool,
     /// There is a secret field in the same form.
     pub secret_form: bool,
-    /// By what it is in the DOM: input, textarea or contenteditable. Never by its
-    /// role alone, which a page can give to anything.
+    /// An input that takes text, a textarea or contenteditable, by the DOM. Never
+    /// by its role alone, which a page can give to anything.
     pub editable: bool,
     pub canvas: bool,
     /// The whole address, as Chrome would open it.
@@ -330,18 +331,17 @@ fn weigh(element: Option<&Element>, act: &Act) -> Result<Verdict, String> {
     if element.secret && (fills || matches!(stroke, Stroke::Edit | Stroke::Space)) {
         return Err(SECRET.into());
     }
-    let is_open = element.editable || element.canvas;
+    let is_open = element.takes_text() || element.canvas;
+    let is_focused = element.editable || element.canvas;
     match stroke {
         Stroke::Edit if !is_open => Err(NO_FIELD.into()),
         Stroke::Edit if element.canvas => Ok(drawing(&site)),
         Stroke::Pass | Stroke::Edit => Ok(Verdict::Go),
         Stroke::Return { .. } if matches!(act, Act::Type(_)) && !is_open => Err(NO_FIELD.into()),
-        Stroke::Return { alone } if is_open => element.takes_return(alone, &site),
+        Stroke::Return { alone } if is_focused => element.takes_return(alone, &site),
         Stroke::Return { alone: false } => Err(RETURN_ALONE.into()),
         Stroke::Return { alone: true } => element.reached(By::Return, &site),
-        Stroke::Space if element.editable && element.is_field() && !element.canvas => {
-            Ok(Verdict::Go)
-        }
+        Stroke::Space if element.is_plain_field() => Ok(Verdict::Go),
         Stroke::Space => element.reached(By::Space, &site),
         Stroke::None => match act {
             Act::Choose(option) => element.chosen(option, &site),
@@ -392,8 +392,8 @@ fn stroke(combo: &str) -> Result<Stroke, String> {
         }),
         Tab if !has(Option) => Ok(Stroke::Pass),
         Escape if held.is_empty() => Ok(Stroke::Pass),
-        Space if held.is_empty() => Ok(Stroke::Space),
-        Space if !has(Option) => Ok(Stroke::Edit),
+        // With shift it presses just the same.
+        Space if !has(Option) => Ok(Stroke::Space),
         Backspace | Delete => Ok(Stroke::Edit),
         Up | Down | Left | Right | PageUp | PageDown | Home | End => match held.is_empty() {
             true => Ok(Stroke::Pass),
@@ -421,6 +421,34 @@ impl Element {
     fn is_field(&self) -> bool {
         ["TextField", "TextArea", "ComboBox"].contains(&self.role.as_str())
     }
+    /// The keyboard writes there. With a highlighted item it still is in a field,
+    /// but in a check box or a button letters are shortcuts of the page.
+    fn takes_text(&self) -> bool {
+        let is_item = ["option", "menuitem", "treeitem"]
+            .iter()
+            .any(|role| self.role.eq_ignore_ascii_case(role));
+        self.editable && (self.is_field() || is_item)
+    }
+    /// A press or a space reaches nothing but the field.
+    fn is_plain_field(&self) -> bool {
+        let presses = ["button", "link", "menuitem", "option"];
+        let is_inside = self.around.iter().any(|(role, _)| {
+            let mut roles = presses.iter();
+            roles.any(|one| role.eq_ignore_ascii_case(one))
+        });
+        self.editable && self.is_field() && !self.canvas && !is_inside
+    }
+    /// What it is called and what is seen of it, unless `main` says so already.
+    fn also(&self, main: &str) -> Vec<String> {
+        let texts = [("its name is", &self.name), ("it shows", &self.text)];
+        let others = texts.into_iter().filter(|(_, text)| {
+            let text = shown(text);
+            !text.is_empty() && !main.contains(&text)
+        });
+        others
+            .map(|(what, text)| format!("{what} “{}”", brief(text)))
+            .collect()
+    }
     fn names(&self) -> impl Iterator<Item = &str> {
         self.around.iter().map(|(_, name)| name.as_str())
     }
@@ -442,19 +470,11 @@ impl Element {
             return Err(UNSAVED.into());
         }
 
-        // A press there only moves the keyboard, so what it is for does not matter,
-        // unless it also reaches something around it.
-        let presses = ["button", "link", "menuitem", "option"];
-        let is_inside = self.around.iter().any(|(role, _)| {
-            let mut roles = presses.iter();
-            roles.any(|one| role.eq_ignore_ascii_case(one))
-        });
+        // A press there only moves the keyboard, so what it is for does not matter.
         let only_focus = by == By::Press
-            && !is_inside
-            && self.editable
-            && self.is_field()
+            && self.is_plain_field()
             && self.href.is_none()
-            && !(self.submits || self.download || self.canvas);
+            && !(self.submits || self.download);
         let parts: Vec<&str> = match only_focus {
             true => {
                 let others = self.around.iter().filter(|(role, _)| role != "Label");
@@ -479,7 +499,7 @@ impl Element {
             Ok(Verdict::Ask(format!("{verb} {what} on {site}{notes}")))
         };
         if let Some((part, note)) = risky_part(&parts) {
-            notes.splice(..0, note);
+            notes.splice(..0, note.into_iter().chain(self.also(&part)));
             return ask(&format!("“{part}”"), &notes);
         }
         if only_focus {
@@ -510,8 +530,10 @@ impl Element {
             return Ok(Verdict::Go);
         }
         let seen = || parts.iter().find(|part| !shown(part).is_empty());
-        let what = match (named.or_else(seen), returns) {
-            (Some(part), _) => format!("“{}”", shown(part)),
+        let main = named.or_else(seen).map(|part| shown(part));
+        notes.splice(..0, self.also(main.as_deref().unwrap_or_default()));
+        let what = match (main, returns) {
+            (Some(part), _) => format!("“{part}”"),
             (None, true) => "a text field".into(),
             (None, false) => "something without a name".into(),
         };
@@ -588,20 +610,47 @@ fn leads(href: &str, download: bool) -> Result<Option<String>, String> {
 }
 
 /// Words in addresses that do something as soon as they are opened.
-const ADDRESS_WORDS: &[&str] = &["logout", "signout", "delete", "unsubscribe", "remove"];
-
+const ADDRESS_WORDS: &[&str] = &[
+    "logout",
+    "signout",
+    "logoff",
+    "logoutall",
+    "delete",
+    "deleteall",
+    "destroy",
+    "remove",
+    "trash",
+    "unsubscribe",
+    "sil",
+    "cikis",
+    "çıkış",
+];
+/// More bytes than any of them has.
+const LONGEST_WORD: usize = 12;
 /// What stands behind these is looked for, and not done.
-const SEARCH_KEYS: &[&str] = &["q", "query", "search", "s", "text", "keyword", "arama"];
+const SEARCH_KEYS: &[&str] = &[
+    "q",
+    "query",
+    "search",
+    "s",
+    "text",
+    "keyword",
+    "arama",
+    "search_query",
+    "k",
+    "as_q",
+];
 
-/// Only the beginning of a part counts, so that an article about how to delete
-/// files does not.
+/// Only the beginning and the end of a part count, so that an article about how
+/// to delete files does not.
 fn address_word(url: &Url) -> Option<&'static str> {
     let is_part = |c: char| c.is_alphanumeric() || "-_ ".contains(c);
-    let find = |text: &str| text.split(|c| !is_part(c)).find_map(begins_with_word);
+    let find = |text: &str| text.split(|c| !is_part(c)).find_map(says_word);
     let places = [
         (Some(url.path()), false),
         (url.query(), true),
-        (url.fragment(), true),
+        // Behind this stand words that Chrome marks in the page.
+        (url.fragment().and_then(|f| f.split(":~:").next()), true),
     ];
     places.into_iter().find_map(|(place, has_keys)| {
         let kept = |text: &str| match has_keys {
@@ -620,27 +669,57 @@ fn address_word(url: &Url) -> Option<&'static str> {
     })
 }
 
-/// "delete", "delete-account", "deleteAccount" and "Log-Out", but not "deleted".
-fn begins_with_word(part: &str) -> Option<&'static str> {
-    let mut read = String::new();
+/// "delete", "delete-account", "doDelete" and "Log-Out", but not "deleted".
+fn says_word(part: &str) -> Option<&'static str> {
+    let mut pieces = vec![String::new()];
     let mut was_small = false;
-    let is_word = |read: &str| ADDRESS_WORDS.iter().find(|word| **word == read).copied();
     for c in part.chars() {
-        let ends = !c.is_alphanumeric() || (was_small && c.is_uppercase());
-        if let (true, Some(word)) = (ends, is_word(&read)) {
-            return Some(word);
+        if !c.is_alphanumeric() || (was_small && c.is_uppercase()) {
+            pieces.push(String::new());
         }
         was_small = c.is_lowercase();
-        read.extend(c.to_lowercase().filter(|c| c.is_alphanumeric()));
+        let c = c.to_lowercase().filter(|c| c.is_alphanumeric());
+        pieces.last_mut()?.extend(c);
     }
-    is_word(&read)
+    pieces.retain(|piece| !piece.is_empty());
+    if pieces.first()? == "undo" {
+        return None;
+    }
+    let find = |pieces: &mut dyn Iterator<Item = &String>, is_end: bool| {
+        let mut read = String::new();
+        for piece in pieces {
+            read = match is_end {
+                true => format!("{piece}{read}"),
+                false => format!("{read}{piece}"),
+            };
+            if read.len() > LONGEST_WORD {
+                break;
+            }
+            let word = ADDRESS_WORDS.iter().find(|word| **word == read);
+            if word.is_some() {
+                return word.copied();
+            }
+        }
+        None
+    };
+    find(&mut pieces.iter(), false).or_else(|| find(&mut pieces.iter().rev(), true))
 }
 
+/// Nobody searches for "/logout".
+fn is_path(value: &str) -> bool {
+    let mut value = value.to_string();
+    (0..3).any(|_| {
+        let decoded = form_urlencoded::parse(value.as_bytes()).next();
+        let decoded = decoded.map_or(String::new(), |(first, _)| first.into_owned());
+        value = decoded;
+        value.trim_start().starts_with('/')
+    })
+}
 /// Before anything is decoded, or a value could end too early or too late.
 fn without_searches(text: &str) -> String {
     let is_search = |pair: &&str| {
-        let key = pair.split_once('=').map_or("", |(key, _)| key);
-        SEARCH_KEYS.iter().any(|one| key.eq_ignore_ascii_case(one))
+        let (key, value) = pair.split_once('=').unwrap_or_default();
+        SEARCH_KEYS.iter().any(|one| key.eq_ignore_ascii_case(one)) && !is_path(value)
     };
     let pairs = text.split(['?', '&', '#', ';']);
     let pairs: Vec<&str> = pairs.filter(|pair| !is_search(pair)).collect();
@@ -657,8 +736,18 @@ const PAGE_WORDS: &[&str] = &[
     "silin",
     "silinsin",
     "siliyorum",
+    "gönderin",
+    "paylaşın",
+    "yayınlayın",
+    "kaldırın",
+    "onaylayın",
+    "çıkış",
     "discard",
     "deactivate",
+    "unsubscribe",
+    "donate",
+    "withdraw",
+    "revoke",
 ];
 /// Whole words, as "Sipariş verileri" are only data.
 const PAGE_PHRASES: &[&str] = &[
@@ -666,35 +755,101 @@ const PAGE_PHRASES: &[&str] = &[
     "cancel order",
     "cancel membership",
     "end subscription",
-    "aboneliği iptal",
-    "üyeliği iptal",
-    "siparişi iptal",
     "order now",
-    "sipariş ver",
-    "hemen al",
     "close account",
-    "hesabı kapat",
-    "oturumu kapat",
+    "log off",
+    "move to trash",
+    "place bid",
+    "check out",
 ];
-/// Refusing a request is never the risky answer.
-const HARMLESS: &[&str] = &["don't allow", "izin verme"];
+/// The same in Turkish: each of the first with each of the second.
+const PAGE_FORMS: &[(&[&str], &[&str])] = &[
+    (
+        &[
+            "sipariş",
+            "siparişi",
+            "siparişimi",
+            "siparişini",
+            "siparişinizi",
+            "teklif",
+        ],
+        &["ver", "verin"],
+    ),
+    (
+        &[
+            "siparişi",
+            "siparişimi",
+            "siparişini",
+            "siparişinizi",
+            "aboneliği",
+            "aboneliğimi",
+            "aboneliğini",
+            "aboneliğinizi",
+            "üyeliği",
+            "üyeliğimi",
+            "üyeliğini",
+            "üyeliğinizi",
+        ],
+        &["iptal"],
+    ),
+    (
+        &[
+            "hesabı",
+            "hesabımı",
+            "hesabını",
+            "hesabınızı",
+            "oturumu",
+            "oturumumu",
+            "oturumunu",
+            "oturumunuzu",
+        ],
+        &["kapat", "kapatın"],
+    ),
+    (
+        &[
+            "abonelikten",
+            "aboneliğimden",
+            "aboneliğinizden",
+            "üyelikten",
+            "üyeliğimden",
+            "üyeliğinizden",
+        ],
+        &["çık", "çıkın"],
+    ),
+    (&["hemen", "şimdi"], &["al", "alın"]),
+    (&["çöpe"], &["taşı", "taşıyın"]),
+    (&["bağış"], &["yap", "yapın"]),
+    (&["para"], &["çek", "çekin"]),
+];
+/// May stand inside a phrase: "Cancel my order", "Place a bid".
+const FILLERS: &[&str] = &["my", "your", "a"];
+/// Whole names: refusing a request is never the risky answer, and dates are no
+/// way out.
+const HARMLESS: &[&str] = &[
+    "don't allow",
+    "izin verme",
+    "çıkış tarihi",
+    "çıkış saati",
+    "check out date",
+];
 /// Names that only look like two words.
 const BRANDS: &[&str] = &["PayPal", "SharePoint"];
 /// More than this, in bytes and in number, is not read but asked for.
 const MOST_TEXT: usize = 100_000;
 const MOST_PARTS: usize = 100;
 const BIN: &[char] = &['🗑', '🚮'];
-/// Say enough without a word. A cross does not, as it closes or deletes.
-const SIGNS: &str = "‹›«»<>←→↑↓⟨⟩❮❯…⋯⋮☰≡▾▸▴◂▼▶▲◀";
+/// Say enough without a word: directions, menus, search, settings, home, bell,
+/// star, pause, play, reload. A cross does not, as it closes or deletes.
+const SIGNS: &str = "‹›«»<>←→↑↓⟨⟩❮❯…⋯⋮☰≡▾▸▴◂▼▶▲◀🔍🔎⚙🏠⌂🔔★☆⭐⏸⏯⏵↻⟳🔄";
 
 /// The risky names as `fold` writes them, with the way they are shown.
 struct Risky {
-    words: HashMap<String, &'static str>,
+    words: HashMap<String, String>,
     phrases: Vec<Phrase>,
 }
 struct Phrase {
     words: Vec<String>,
-    shown: &'static str,
+    shown: String,
     /// The last word may go on, as in windows: "Satın alın".
     goes_on: bool,
 }
@@ -702,27 +857,41 @@ static RISKY: LazyLock<Risky> = LazyLock::new(|| {
     let phrases = |list: &'static [&'static str], goes_on| {
         list.iter().map(move |shown| Phrase {
             words: fold(shown, false),
-            shown,
+            shown: shown.to_string(),
             goes_on,
         })
     };
-    let phrases = phrases(RISKY_PHRASES, true).chain(phrases(PAGE_PHRASES, false));
+    let forms = PAGE_FORMS.iter().flat_map(|(things, verbs)| {
+        let verbs = verbs.iter();
+        verbs.flat_map(|verb| things.iter().map(move |thing| format!("{thing} {verb}")))
+    });
+    let forms = forms.map(|shown| Phrase {
+        words: fold(&shown, false),
+        shown,
+        goes_on: false,
+    });
+    let phrases = phrases(RISKY_PHRASES, true)
+        .chain(phrases(PAGE_PHRASES, false))
+        .chain(forms);
     let phrases: Vec<Phrase> = phrases.collect();
     let words = RISKY_WORDS.iter().chain(PAGE_WORDS);
     Risky {
         // "Logout" is as good as "Log out".
         words: words
-            .map(|word| (fold(word, false).concat(), *word))
-            .chain(phrases.iter().map(|p| (p.words.concat(), p.shown)))
+            .map(|word| (fold(word, false).concat(), word.to_string()))
+            .chain(phrases.iter().map(|p| (p.words.concat(), p.shown.clone())))
             .collect(),
         phrases,
     }
 });
 impl Risky {
-    fn find(&self, words: &[String]) -> Option<&'static str> {
-        let get = |word: &str| self.words.get(word).copied();
-        let word = words.iter().find_map(|word| get(word));
+    fn word(&self, word: &str) -> Option<&str> {
+        self.words.get(word).map(String::as_str)
+    }
+    fn find(&self, words: &[String]) -> Option<&str> {
+        let word = words.iter().find_map(|word| self.word(word));
         let phrase = || {
+            let words = without_fillers(words);
             self.phrases.iter().find_map(|phrase| {
                 let (last, first) = phrase.words.split_last()?;
                 let is_it = |found: &[String]| {
@@ -731,38 +900,48 @@ impl Risky {
                         && (end == last || (phrase.goes_on && end.starts_with(last)))
                 };
                 let mut found = words.windows(phrase.words.len());
-                found.any(is_it).then_some(phrase.shown)
+                found.any(is_it).then_some(phrase.shown.as_str())
             })
         };
         // "Shut down", "De-lete". Short words come about by chance: "Year's end".
         let halves = || {
             words.windows(2).find_map(|pair| {
                 let whole = pair.concat();
-                let counts = whole.len() > 5 && whole != "checkout";
-                counts.then(|| get(&whole)).flatten()
+                (whole.len() > 5).then(|| self.word(&whole)).flatten()
             })
         };
+        // But not when there is nothing else: "Pa y".
+        let whole = || self.word(&words.concat());
         // "D e l e t e"
         let letters = || {
             words.split(|word| word.len() > 1).find_map(|run| {
                 let run = run.concat();
                 let mut all = self.words.iter();
-                all.find_map(|(word, shown)| run.contains(word.as_str()).then_some(*shown))
+                all.find_map(|(word, shown)| run.contains(word).then_some(shown.as_str()))
             })
         };
-        word.or_else(phrase).or_else(halves).or_else(letters)
+        word.or_else(phrase)
+            .or_else(halves)
+            .or_else(whole)
+            .or_else(letters)
     }
     /// What only appears where one text goes on in another.
-    fn find_across(&self, one: &[String], other: &[String]) -> Option<&'static str> {
+    fn find_across(&self, one: &[String], other: &[String]) -> Option<&str> {
         let (last, first) = (one.last()?, other.first()?);
-        let word = self.words.get(&format!("{last}{first}")).copied();
-        word.or_else(|| {
+        self.word(&format!("{last}{first}")).or_else(|| {
+            let (one, other) = (without_fillers(one), without_fillers(other));
             self.phrases.iter().find_map(|Phrase { words, shown, .. }| {
                 let is_it = |at| one.ends_with(&words[..at]) && other.starts_with(&words[at..]);
-                (1..words.len()).any(is_it).then_some(*shown)
+                (1..words.len()).any(is_it).then_some(shown.as_str())
             })
         })
     }
+}
+fn without_fillers(words: &[String]) -> Vec<String> {
+    let kept = words
+        .iter()
+        .filter(|word| !FILLERS.contains(&word.as_str()));
+    kept.cloned().collect()
 }
 
 /// The risky one of the texts of an element, ready to be shown, and what else
@@ -831,7 +1010,7 @@ fn risk(text: &str) -> Option<Risk> {
 fn is_named(text: &str) -> bool {
     let mut seen = text
         .chars()
-        .filter(|c| !is_invisible(*c) && !c.is_whitespace())
+        .filter(|c| !is_unseen(*c) && !c.is_whitespace())
         .peekable();
     let is_sign = seen.peek().is_some() && seen.clone().all(|c| SIGNS.contains(c));
     is_sign || seen.any(char::is_alphanumeric)
@@ -839,22 +1018,21 @@ fn is_named(text: &str) -> bool {
 
 /// Part of a question. A sign of a font of the page would only be a box there.
 fn shown(text: &str) -> String {
+    shown_to(text, 160)
+}
+fn brief(text: &str) -> String {
+    shown_to(text, 80)
+}
+fn shown_to(text: &str, max: usize) -> String {
     let seen = text
         .chars()
-        .filter(|c| !is_invisible(*c) && !matches!(c, '\u{e000}'..='\u{f8ff}'));
+        .filter(|c| !is_unseen(*c) && !matches!(c, '\u{e000}'..='\u{f8ff}'));
     let seen: String = seen.take(2000).collect();
-    quoted(&seen, 160)
+    quoted(&seen, max)
 }
 
-/// Letters and signs of which nothing is to be seen.
-fn is_invisible(c: char) -> bool {
-    matches!(c,
-        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
-        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
-        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
-        || (c.is_control() && !c.is_whitespace())
+fn is_unseen(c: char) -> bool {
+    is_invisible(c) || (c.is_control() && !c.is_whitespace())
 }
 
 /// The words of a text, written so that what looks the same is the same: small
@@ -862,9 +1040,11 @@ fn is_invisible(c: char) -> bool {
 /// they look like. `apart` divides words at digits, at what is invisible and
 /// before a capital letter: "DeleteAccount".
 fn fold(text: &str, apart: bool) -> Vec<String> {
-    let is_sign = |c: char| c.is_ascii_digit() || "|@$".contains(c);
+    let is_sign = |c: char| c.is_ascii_digit() || "|@$!€∂".contains(c);
     let mut words = Vec::new();
     for run in plain(text, apart).split(|c: char| !(c.is_alphanumeric() || is_sign(c))) {
+        // At the end of a word it is what it is: "Send!"
+        let run = run.trim_matches('!');
         // A number is only a number: 511.
         let is_word = run.contains(char::is_alphabetic);
         let run = run.chars().map(|c| match is_sign(c) {
@@ -886,7 +1066,7 @@ fn plain(text: &str, apart: bool) -> String {
     let mut seen = String::with_capacity(text.len());
     let mut was_small = false;
     for c in text.chars() {
-        let is_seen = !is_invisible(c);
+        let is_seen = !is_unseen(c);
         if apart && (!is_seen || (was_small && c.is_uppercase())) {
             seen.push(' ');
         }
@@ -900,23 +1080,17 @@ fn plain(text: &str, apart: bool) -> String {
         text.decomposedStringWithCompatibilityMapping().to_string()
     });
     let letters = usual.chars().flat_map(char::to_lowercase);
-    letters
-        .filter(|c| {
-            !matches!(c,
-                '\u{300}'..='\u{36f}' | '\u{483}'..='\u{489}' | '\u{1ab0}'..='\u{1aff}'
-                | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
-        })
-        .collect()
+    letters.filter(|c| !is_accent(*c)).collect()
 }
 
 fn looks_like(c: char) -> char {
     match c {
-        'i' | '1' | '|' | 'ı' | 'ɪ' | 'і' | 'ӏ' | 'ι' | 'ł' | 'ʟ' => 'l',
+        'i' | '1' | '|' | '!' | 'ı' | 'ɪ' | 'і' | 'ӏ' | 'ι' | 'ł' | 'ʟ' => 'l',
         '@' | 'а' | 'α' | 'ɑ' | 'ᴀ' => 'a',
         'в' | 'ь' | 'β' | 'ʙ' => 'b',
         'с' | 'ᴄ' => 'c',
-        'ԁ' | 'đ' | 'ð' | 'ᴅ' => 'd',
-        '3' | 'е' | 'ε' | 'ə' | 'ɛ' | 'ᴇ' => 'e',
+        '∂' | 'ԁ' | 'đ' | 'ð' | 'ᴅ' => 'd',
+        '3' | '€' | 'е' | 'ε' | 'ə' | 'ɛ' | 'ᴇ' => 'e',
         'ꜰ' => 'f',
         'ɡ' | 'ɢ' => 'g',
         'һ' | 'н' | 'ħ' | 'ʜ' => 'h',
@@ -1436,7 +1610,6 @@ mod tests {
             "alt+backspace",
             "a",
             "shift+a",
-            "shift+space",
         ] {
             let secret = field(json!({"secret": true}));
             check(vec![
@@ -1721,7 +1894,7 @@ mod tests {
             (
                 json!({"name": "Next", "text": "Sil"}),
                 Press,
-                "press “Sil” on https://example.com",
+                "press “Sil” on https://example.com (its name is “Next”)",
             ),
             (
                 json!({"name": "De", "text": "lete"}),
@@ -1956,7 +2129,7 @@ mod tests {
                 "delete+account",
                 "logout",
                 "a%26delete%3D1",
-                "%2Flogout",
+                "a%2Flogout",
             ] {
                 let address = format!("https://site.example/find?a=1&{key}={value}&page=2");
                 assert_eq!(of(&address), Go, "{address}");
@@ -1987,5 +2160,272 @@ mod tests {
         ] {
             assert_eq!(of(address), Go, "{address}");
         }
+    }
+
+    #[test]
+    fn space_presses_whatever_is_around_or_highlighted() {
+        let inside = |name: &str| field(json!({"name": "", "around": [["Button", name]]}));
+        for key in ["space", "shift+space"] {
+            check(vec![
+                (inside("Delete"), Key(key), Ask),
+                (inside("Bold"), Key(key), Go),
+                (field(json!({})), Key(key), Go),
+                (
+                    field(json!({"around": [["Label", "Delete after"]]})),
+                    Key(key),
+                    Go,
+                ),
+                (button("Bold"), Key(key), Go),
+                (button("Delete"), Key(key), Ask),
+                (field(json!({"secret": true})), Key(key), Refuse),
+                (json!({"role": "Canvas", "canvas": true}), Key(key), Once),
+            ]);
+            for role in ["Button", "CheckBox", "Option"] {
+                let of = |name: &str| json!({"role": role, "name": name, "editable": true});
+                check(vec![
+                    (of("Delete project"), Key(key), Ask),
+                    (of("Red"), Key(key), Go),
+                ]);
+            }
+            assert_eq!(kind(&judge(None, &Key(key))), Refuse);
+        }
+    }
+
+    #[test]
+    fn only_what_takes_text_gets_letters() {
+        for act in [
+            Key("j"),
+            Type("j"),
+            Type("j\n"),
+            Key("backspace"),
+            Key("cmd+a"),
+        ] {
+            for role in ["CheckBox", "Button", "Link", "PopUpButton", "generic"] {
+                let given = json!({"role": role, "name": "Bold", "editable": true});
+                check(vec![(given, act, Refuse)]);
+            }
+            let expected = match act {
+                Type("j\n") => Ask,
+                _ => Go,
+            };
+            for role in [
+                "TextField",
+                "TextArea",
+                "ComboBox",
+                "Option",
+                "MenuItem",
+                "TreeItem",
+            ] {
+                let given = json!({"role": role, "name": "Bold", "editable": true});
+                check(vec![(given, act, expected)]);
+            }
+        }
+        let given = json!({"role": "CheckBox", "name": "Bold", "editable": true});
+        check(vec![(given, Key("return"), Ask)]);
+    }
+
+    #[test]
+    fn everyday_forms_and_more_verbs_need_a_yes() {
+        for name in [
+            "Siparişi ver",
+            "Siparişimi ver",
+            "Sipariş verin",
+            "Hesabımı kapat",
+            "Hesabınızı kapatın",
+            "Aboneliğimi iptal et",
+            "Siparişimi iptal et",
+            "Üyeliğinizi iptal edin",
+            "Oturumumu kapat",
+            "Cancel my subscription",
+            "Cancel your order",
+            "End my subscription",
+            "Close my account",
+            "Place your order",
+            "Gönderin",
+            "Paylaşın",
+            "Yayınlayın",
+            "Kaldırın",
+            "Onaylayın",
+            "Çıkış",
+            "ÇIKIŞ",
+            "Güvenli çıkış",
+            "Log off",
+            "Logoff",
+            "Unsubscribe",
+            "Abonelikten çık",
+            "Üyelikten çık",
+            "Move to trash",
+            "Çöpe taşı",
+            "Place bid",
+            "Place a bid",
+            "Teklif ver",
+            "Donate",
+            "Bağış yap",
+            "Withdraw",
+            "Para çek",
+            "Şimdi al",
+            "Revoke",
+            "Check out",
+            "Check-out",
+            "Checkout",
+            "Proceed to check out",
+            // Divided, or with signs for letters.
+            "Se nd",
+            "Pa y",
+            "S il",
+            "S\u{200a}il",
+            "De!ete",
+            "S!l",
+            "S!l!",
+            "Send!",
+            "S€nd",
+            "∂elete",
+        ] {
+            check(vec![
+                (button(name), Press, Ask),
+                (json!({"text": name}), Press, Ask),
+            ]);
+        }
+        check(vec![(
+            json!({"name": "Cancel my", "text": "order"}),
+            Press,
+            Ask,
+        )]);
+        for name in [
+            "Reply",
+            "Archive",
+            "Star",
+            "Fork",
+            "Add to basket",
+            "Play",
+            "Next video",
+            "Files changed",
+            "Year's end",
+            "Trash",
+            "My account",
+            "Your orders",
+            "Çıkış tarihi",
+            "Check-out date",
+            "Para birimi",
+            "Teklifler",
+            "Bağışlar",
+            "Şimdi izle",
+            "Hi!",
+            "€5",
+            "Save €5 today!",
+            "Sipariş iptal ve iade",
+            "Place",
+            "Off",
+            // Signs.
+            "🔍",
+            "🔎",
+            "⚙",
+            "⚙\u{fe0f}",
+            "🏠",
+            "⌂",
+            "🔔",
+            "★",
+            "☆",
+            "⭐",
+            "⏸",
+            "⏯",
+            "▶\u{fe0f}",
+            "⏵",
+            "↻",
+            "⟳",
+            "🔄",
+        ] {
+            check(vec![
+                (button(name), Press, Go),
+                (json!({"text": name}), Press, Go),
+            ]);
+        }
+        check(vec![(button("❌"), Press, Ask), (button("⏹"), Press, Ask)]);
+    }
+
+    #[test]
+    fn addresses_may_end_with_the_word() {
+        let of = |address: &str| kind(&judge_address(&Url::parse(address).unwrap()));
+        for rest in [
+            "/logoff",
+            "/destroy",
+            "/cikis",
+            "/%C3%A7%C4%B1k%C4%B1%C5%9F",
+            "/sil",
+            "/trash",
+            "/confirm-delete",
+            "/do_delete",
+            "/doDelete",
+            "/email_unsubscribe",
+            "/user-log-out",
+            "/deleteall",
+            "/logoutall",
+            "/a?do=confirm_delete",
+            "/a?q=%2Flogout",
+            "/a?q=/logout",
+            "/a?s=%252Flogout",
+            "/a?k=x&do=trash",
+            "/#/a?q=/delete",
+            "/a?do=delete#:~:text=how",
+        ] {
+            let address = format!("https://site.example{rest}");
+            assert_eq!(of(&address), Ask, "{address}");
+        }
+        for rest in [
+            "/how-to-delete-files",
+            "/undo-delete",
+            "/silgi",
+            "/basil",
+            "/trashed",
+            "/destroyer",
+            "/results?search_query=delete",
+            "/s?k=remove+stains",
+            "/search?as_q=logout",
+            "/a#:~:text=delete",
+            "/a#part:~:text=log%20out,delete",
+        ] {
+            let address = format!("https://site.example{rest}");
+            assert_eq!(of(&address), Go, "{address}");
+        }
+        let long = format!("https://site.example/{}", "a-".repeat(200_000));
+        assert_eq!(of(&long), Go);
+    }
+
+    #[test]
+    fn a_question_shows_the_name_and_what_is_seen() {
+        let says = |given: Value, act: Act| match judge(Some(&element(given)), &act) {
+            Verdict::Ask(text) => text,
+            verdict => panic!("{verdict:?}"),
+        };
+        for (given, expected) in [
+            (
+                json!({"name": "Sil", "text": "Next"}),
+                "press “Sil” on https://example.com (it shows “Next”)",
+            ),
+            (
+                json!({"name": "Go on", "text": "Weiter", "submits": true}),
+                "press “Go on” on https://example.com (it shows “Weiter”, sends a form)",
+            ),
+            // Nothing new in the other one.
+            (
+                json!({"name": "Sil", "text": "Sil"}),
+                "press “Sil” on https://example.com",
+            ),
+            (
+                json!({"name": "Delete account", "text": "Delete"}),
+                "press “Delete account” on https://example.com",
+            ),
+            (
+                json!({"name": "Sil", "text": "\u{e001}\u{2800}"}),
+                "press “Sil” on https://example.com",
+            ),
+        ] {
+            assert_eq!(says(given, Press), expected);
+        }
+        let long = "Delete this ".repeat(50);
+        let text = says(json!({"name": long, "text": long}), Press);
+        assert!(!text.contains("it shows"), "{text}");
+        let marks = format!("Sil{}", "\u{336}".repeat(500));
+        assert!(says(button(&marks), Press).chars().count() < 50);
     }
 }
