@@ -491,6 +491,8 @@ pub struct Filter<'a, N> {
     /// Their site and themselves.
     pub frames: Vec<(String, N)>,
     asks: bool,
+    /// See `needs_page`.
+    pub needs_page: bool,
     /// What may be the infobars. Whether it is, is only known with all pages.
     infobars: Vec<N>,
     /// All pages, also those that may not be read.
@@ -510,6 +512,7 @@ impl<'a, N: Node> Filter<'a, N> {
             refused: vec![],
             frames: vec![],
             asks: false,
+            needs_page: true,
             infobars: vec![],
             shown: vec![],
             tops: vec![],
@@ -574,7 +577,9 @@ impl<'a, N: Node> Filter<'a, N> {
     }
     /// Whether a question is open. Once everything was entered.
     pub fn asks(&self) -> bool {
-        self.asks || asks_something(&self.infobars, &self.shown)
+        // As in `view_of`, a window of its own asks something without a page.
+        let is_own = !self.needs_page && self.shown.is_empty() && !self.infobars.is_empty();
+        self.asks || is_own || asks_something(&self.infobars, &self.shown)
     }
     /// The texts of the infobars. Once everything was entered. Their buttons are for the
     /// user, as one of them ends the debugging.
@@ -1817,6 +1822,7 @@ mod tests {
     /// The names a reading would tell.
     fn read(root: Fake, pages: Pages) -> (Vec<&'static str>, Filter<Fake>) {
         let mut filter = Filter::new(pages);
+        filter.needs_page = needs_page(&root);
         let mut queue = std::collections::VecDeque::from([(root, false)]);
         let mut names = Vec::new();
         while let Some((node, in_page)) = queue.pop_front() {
@@ -2114,6 +2120,11 @@ mod tests {
         assert!(!view.asks && view.pages.is_empty());
         let (_, filter) = read(root, &|_| true);
         assert!(!filter.asks() && filter.is_empty() && filter.told().is_empty());
+        // In a window that never gets a page it is one, and `look` tells that.
+        let own = of("AXUnknown", node("AXWindow", "", vec![infobars()]));
+        assert!(survey_all(vec![own.clone()]).asks);
+        let (_, filter) = read(own, &|_| true);
+        assert!(filter.asks() && filter.told().is_empty());
         let user = User::that_may(SHOP);
         let turn = Cell::new(0);
         let page_comes = || match turn.replace(turn.get() + 1) {

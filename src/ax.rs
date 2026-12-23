@@ -1840,8 +1840,9 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
     let window = front_window(&app).ok_or_else(|| no_window(pid))?;
     let rect = window.rect().ok_or("The window has no position.")?;
     let mut title = window.string("AXTitle").unwrap_or_default();
-    // Its title is that of its page.
-    let needs_page = filter.is_some() && window::needs_page(&window);
+    if let Some(filter) = &mut filter {
+        filter.needs_page = window::needs_page(&window);
+    }
     let (mut tabs, mut own_texts) = (Vec::new(), Vec::new());
     let started = Instant::now();
     let (mut controls, mut texts, mut areas) = (Vec::new(), Vec::new(), Vec::new());
@@ -1969,10 +1970,11 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         if let Some(problem) = filter.problem() {
             return Err(problem);
         }
-        if needs_page && filter.is_empty() {
+        if filter.needs_page && filter.is_empty() {
             if !filter.asks() {
                 return Err(window::NO_ADDRESS.into());
             }
+            // It is that of its page.
             title = window::HIDDEN.into();
         }
         (asks, new_tab) = (filter.asks(), filter.new_tab);
