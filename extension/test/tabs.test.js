@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   USER, answers, ask, attached, calls, closePort, eventsSent, happens, hold, methods, openers, sent, settle, show, start, until,
 } from './fake.js';
+import { press } from './page.js';
 
 const count = (tab, method) => methods(tab).filter(m => m === method).length;
 const opens = (type, tab = 7) =>
@@ -131,7 +132,7 @@ test('whatever crosses, the last command counts', async () => {
       // An idle that finds an attach which has not ended lets the tab go.
       const allowed = { attach: ['on'], idle: ['idle', 'gone'], release: ['gone'] }[c];
       assert.ok(allowed.includes(now(7)), `${order}: ${now(7)}`);
-      const { ok } = await ask('press', { tab: 7, x: 1, y: 1, count: 1 });
+      const { ok } = await press();
       assert.equal(!!ok, c === 'attach', order);
     }
   }
@@ -430,7 +431,7 @@ test('a failed attach leaves nothing behind', async () => {
   answers['Page.enable'] = () => Promise.reject(new Error('{"message":"Not allowed"}'));
   assert.deepEqual(await ask('attach', { tab: 7 }), { error: 'Not allowed' });
   assert.equal(attached.size, 0);
-  assert.match((await ask('press', { tab: 7, x: 1, y: 1, count: 1 })).error, /not attached/);
+  assert.match((await press()).error, /not attached/);
 });
 
 test('release cancels an open dialog first', async () => {
@@ -662,7 +663,7 @@ test('a frame of another site waits for its guard, but never for ever', async ()
 test('a window without an address is told', async () => {
   await start();
   await ask('attach', { tab: 7 });
-  await ask('press', { tab: 7, x: 1, y: 1, count: 1 });
+  await press();
   says({ what: 'popup', url: 'about:blank', sized: true });
   assert.deepEqual(eventsSent('popup'), [
     { event: 'popup', tab: 7, url: 'about:blank', sized: true, post: false },
@@ -691,12 +692,12 @@ test('a pop-up counts once and only soon after a press', async t => {
   const popup = { what: 'popup', url: 'https://b.example/', sized: false, post: false };
   says(popup);
   assert.deepEqual(eventsSent('popup'), []);
-  await ask('press', { tab: 7, x: 1, y: 1, count: 1 });
+  await press();
   says(popup);
   says(popup);
   const { what, ...told } = popup;
   assert.deepEqual(eventsSent('popup'), [{ event: 'popup', tab: 7, ...told }]);
-  await ask('press', { tab: 7, x: 1, y: 1, count: 1 });
+  await press();
   const now = Date.now();
   t.mock.method(Date, 'now', () => now + 3100);
   says(popup);
@@ -706,7 +707,7 @@ test('a pop-up counts once and only soon after a press', async t => {
 test('the time of a dialog does not count after a press', async t => {
   await start();
   await ask('attach', { tab: 7 });
-  await ask('press', { tab: 7, x: 1, y: 1, count: 1 });
+  await press();
   opens('confirm');
   const now = Date.now();
   t.mock.method(Date, 'now', () => now + 20_000);
@@ -721,7 +722,7 @@ test('the time of a dialog does not count after a press', async t => {
 test('what the page says is only data', async () => {
   await start();
   await ask('attach', { tab: 7 });
-  await ask('press', { tab: 7, x: 1, y: 1, count: 1 });
+  await press();
   const popup = { what: 'popup', url: 'https://b.example/' };
   for (const bad of [
     '', 'null', '5', '{', '[]', { what: 'press' }, { what: 'popup' }, { ...popup, url: 5 },
@@ -744,7 +745,7 @@ test('a tab that is let go by Chrome is told', async () => {
   attached.delete(7);
   chrome.debugger.onDetach.fire({ tabId: 7 }, 'canceled_by_user');
   assert.deepEqual(eventsSent('detached'), [{ event: 'detached', tab: 7, reason: 'canceled_by_user' }]);
-  assert.match((await ask('press', { tab: 7, x: 1, y: 1, count: 1 })).error, /not attached/);
+  assert.match((await press()).error, /not attached/);
 });
 
 test('which tab is shown is always told', async () => {
@@ -786,23 +787,4 @@ test('the list has what the application needs', async () => {
   assert.deepEqual(await ask('tabs'), {
     ok: [{ tab: USER, window: 10, url: 'https://user.example/', title: 'User', active: true }],
   });
-});
-
-test('press and scroll send whole numbers of clicks at a real point', async () => {
-  await start();
-  await ask('attach', { tab: 7 });
-  await ask('press', { tab: 7, x: 5, y: 6, count: 2 });
-  const input = () => calls.filter(c => c.method === 'Input.dispatchMouseEvent').map(c => c.params);
-  assert.deepEqual(input().map(p => [p.type, p.x, p.y, p.clickCount]), [
-    ['mousePressed', 5, 6, 1], ['mouseReleased', 5, 6, 1], ['mousePressed', 5, 6, 2], ['mouseReleased', 5, 6, 2],
-  ]);
-  calls.length = 0;
-  await ask('scroll', { tab: 7, x: 5, y: 6, lines: 3 });
-  assert.deepEqual(input(), [{ type: 'mouseWheel', x: 5, y: 6, deltaX: 0, deltaY: 120 }]);
-  calls.length = 0;
-  for (const bad of [{ x: null }, { y: 'a' }, { count: 0 }, { count: 9 }, { count: 1.5 }]) {
-    assert.ok((await ask('press', { tab: 7, x: 5, y: 6, count: 1, ...bad })).error);
-  }
-  assert.ok((await ask('scroll', { tab: 7, x: 5, y: 6 })).error);
-  assert.deepEqual(input(), []);
 });

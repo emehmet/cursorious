@@ -11,13 +11,14 @@ const PAGE = 6000;
 const FRAMES = 700;
 const LIMITS = { controls: 600, texts: 2000, characters: 30_000, areas: 40 };
 /** The application shows less of a name and of a text, and cuts them itself. */
-const LONGEST_NAME = 300;
+export const LONGEST_NAME = 300;
 const SHOWN_NAME = 160;
 const LONGEST_TEXT = 4100;
 const LONGEST_ADDRESS = 8000;
 /** More secret fields than this in one frame, and nothing is read. */
 const MOST_SECRETS = 500;
 const TOO_MANY = 'Too many secret fields.';
+const PAGE_CHANGED = 'The page changed while it was read. Look again.';
 /**
  * Nothing else runs while secrets are taken out of all texts, not even a stop.
  * So there is a limit for what the secrets hold together and for what is looked
@@ -31,7 +32,7 @@ const SPARE = 1000;
 /** A shorter secret is part of too many words. */
 const SHORTEST_SECRET = 4;
 const MASK = '-webkit-text-security';
-const WORLD = 'cursorious';
+export const WORLD = 'cursorious';
 
 const wait = ms => new Promise(done => setTimeout(done, ms));
 
@@ -57,7 +58,7 @@ const AREAS = new Set([
 const property = (node, name) => node.properties?.find(p => p.name === name)?.value?.value;
 const text = value => (value === undefined || value === null ? '' : String(value));
 
-function roleOf(node) {
+export function roleOf(node) {
   const role = node.role?.value;
   if (!Object.hasOwn(ROLES, role)) return null;
   if (role === 'textbox' && property(node, 'multiline') === true) return 'TextArea';
@@ -343,7 +344,7 @@ export function compact(ax, boxes, view, limits, hide = hiding(allSecrets(ax, bo
 // --- Asking Chrome for it
 
 /** Scheme, host and port, or null for what is no site. */
-function siteOf(address) {
+export function siteOf(address) {
   try {
     const { protocol, origin } = new URL(address);
     return /^https?:$/.test(protocol) ? origin : null;
@@ -355,7 +356,7 @@ function siteOf(address) {
  * Where a frame comes from. An empty one has the origin of whoever made it. A
  * sandbox takes the origin away, and then the server it came from counts.
  */
-const siteOfFrame = ({ origin, url }) => siteOf(origin) ?? siteOf(url);
+export const siteOfFrame = ({ origin, url }) => siteOf(origin) ?? siteOf(url);
 
 /** Frames share a session, and releasing a group must not take another frame's objects. */
 let groups = 0;
@@ -381,7 +382,7 @@ async function marksOf(tab, frame) {
 }
 
 /** Size of the view and pixels for one of the page. Not from the page, which can change them. */
-async function measure(tab, main) {
+export async function measure(tab, main) {
   const { executionContextId } = await command(tab, main, 'Page.createIsolatedWorld', { frameId: main.frame, worldName: WORLD });
   const params = { expression: '[innerWidth, innerHeight, devicePixelRatio]', contextId: executionContextId, returnByValue: true };
   const [width, height, ratio] = (await command(tab, main, 'Runtime.evaluate', params)).result.value;
@@ -403,7 +404,7 @@ const once = get => {
 };
 
 /** Where the content of every frame is in the page's view, and what can be seen of it. */
-function placing(tab, all, view) {
+export function placing(tab, all, view) {
   const [main] = all;
   const place = once(async frame => {
     if (frame === main) return { x: 0, y: 0, scale: [1, 1], seen: [0, 0, ...(await view).size] };
@@ -446,12 +447,13 @@ export async function read({ tab, sites, stop }) {
 
   const [silent, late] = [wait(ALIVE), wait(PAGE)];
   const all = await Promise.race([frames(tab), silent]);
-  const { title = '', url = '' } = await chrome.tabs.get(tab);
+  const { title = '', url = '', status } = await chrome.tabs.get(tab);
   check(stop);
   const [main, ...others] = all ?? [];
   const notRead = {
     title: cut(title, LONGEST_NAME), url: addressOf(url), size: [0, 0], controls: [], texts: [],
     areas: [], frames: [{ site: (main ? siteOfFrame(main) : siteOf(url)) ?? 'unknown', read: false }], left_out: 0,
+    loading: status === 'loading',
   };
   // What is secret there is not known, and the title may repeat it or be the address.
   const noAnswer = { ...notRead, title: siteOf(url) ?? '', url: addressOf(withoutQuery(url)) };
@@ -477,8 +479,14 @@ export async function read({ tab, sites, stop }) {
   const reading = new Map([main, ...others.filter(isAllowed)].map(frame => [frame, readFrame(frame)]));
   for (const work of reading.values()) work.catch(() => {});
 
-  const isAlive = await Promise.race([view, silent]);
-  const page = isAlive && (await Promise.race([reading.get(main), late]));
+  // Chrome only says that it cannot find something.
+  const orChanged = async error => {
+    const now = await Promise.race([frames(tab).catch(() => null), wait(FRAMES)]);
+    check(stop);
+    throw now?.[0]?.frame === main.frame && now[0].loader === main.loader ? error : new Error(PAGE_CHANGED);
+  };
+  const isAlive = await Promise.race([view, silent]).catch(orChanged);
+  const page = isAlive && (await Promise.race([reading.get(main), late]).catch(orChanged));
   if (!page) return noAnswer;
   const soon = wait(FRAMES);
   // Without what is secret in a frame it could stay readable elsewhere.
@@ -494,12 +502,13 @@ export async function read({ tab, sites, stop }) {
   if (!after) return noAnswer;
   const isSame = ({ frame, loader, origin }) =>
     after.some(now => now.frame === frame && now.loader === loader && now.origin === origin);
-  if (!isSame(main)) throw new Error('The page changed while it was read. Look again.');
+  if (!isSame(main)) throw new Error(PAGE_CHANGED);
   const known = [page, ...rest.filter(Boolean)];
   const hide = hiding(known.reduce((all, part) => all.union(part.secrets), new Set()));
   const parts = known.filter(part => isSame(part.frame));
 
-  const by = key => new Map(parts.map(part => [part.frame.frame, part[key]]));
+  // The numbers of nodes begin anew in every document.
+  const by = key => new Map(parts.map(part => [`${part.frame.frame}:${part.frame.loader}`, part[key]]));
   return {
     ...notRead,
     title: hide(title, LONGEST_NAME),

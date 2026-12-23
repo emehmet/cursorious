@@ -1,6 +1,6 @@
 // Starts everything. Decides nothing: what may be done is decided by the
 // application, and this carries it out.
-import { press, scroll } from './act.js';
+import * as act from './act.js';
 import { connect } from './link.js';
 import { read } from './read.js';
 import * as tabs from './tabs.js';
@@ -18,8 +18,12 @@ const commands = {
   held: ({ hold, allow }) => tabs.decide(hold, allow === true),
   dialog: ({ tab, dialog, accept }) => tabs.answer(tab, dialog, accept === true),
   stop: () => tabs.releaseAll(),
-  press,
-  scroll,
+  aim: act.aim,
+  press: act.press,
+  insert: act.insert,
+  key: act.key,
+  set: act.set,
+  scroll: act.scroll,
 };
 
 const handle = {

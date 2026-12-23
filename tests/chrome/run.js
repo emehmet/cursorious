@@ -3,7 +3,9 @@
 // runs NAME.js from this folder and prints `ok` and `FAILED` lines. The exit code
 // is 0 only when everything was measured and passed, 1 for a failure and 2 when
 // the screen was locked, so that nothing could come to the front, or when it did
-// not start because the user is working in Chrome. It plays the application: Chrome starts the real bridge, which connects to a socket here.
+// not start because the user is working in Chrome. It plays the application: Chrome
+// starts the real bridge, which connects to a socket here. A test with `isReal` plays
+// the agent instead, and the application is the real one with answers from a file.
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -28,7 +30,7 @@ if (!/^[a-z]+$/.test(name ?? '') || !fs.existsSync(path.join(here, `${name}.js`)
 }
 
 /** `flags` are for Chrome. */
-const { default: test, flags = [] } = await import(`./${name}.js`);
+const { default: test, flags = [], isReal = false } = await import(`./${name}.js`);
 const started = Date.now();
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 async function until(what, get, ms = 5000) {
@@ -79,6 +81,8 @@ async function giveBack() {
 // Short, as the path of a socket may have only 104 bytes.
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-'));
 let chrome = null;
+/** The real one. */
+let application = null;
 let isEnding = false;
 // Whatever happens to this process, nothing stays behind.
 process.on('exit', () => {
@@ -154,7 +158,38 @@ const server = net.createServer(socket => {
     lines.push(...parts.map(part => JSON.parse(part)));
   });
 });
-await new Promise(done => server.listen(path.join(folder, 'chrome.sock'), done));
+
+/** The agent, in a test with the real application. */
+const answers = path.join(folder, 'answers.json');
+const agent = {
+  socket: null, lines: [], id: 0,
+  /** Gives the answer, or `{ error }`. */
+  async call(name, args) {
+    const id = ++agent.id;
+    agent.socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: { app: 'Google Chrome', ...args } } })}\n`);
+    const { result } = await until(`an answer to ${name}`, () => agent.lines.find(line => line.id === id), 30_000);
+    const [{ text }] = result.content;
+    return result.isError ? { error: text } : JSON.parse(text);
+  },
+  /** What the user says, as `[part of the question, answer, milliseconds]`. */
+  say: (...all) => fs.writeFileSync(answers, JSON.stringify(all.map(([part, says, after = 0]) => [part, says, after]))),
+  /** Every question so far. */
+  asked: () => (fs.existsSync(`${folder}/answers.asked`) ? fs.readFileSync(`${folder}/answers.asked`, 'utf8') : '')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line)),
+};
+if (isReal) {
+  agent.say();
+  application = spawn(path.join(root, 'target/debug/cursorious'), [], {
+    stdio: ['ignore', 'ignore', 'inherit'], env: { ...process.env, CURSORIOUS_FOLDER: folder, CURSORIOUS_ANSWERS: answers },
+  });
+  await until('the application listens', () => ['mcp', 'chrome'].every(one => fs.existsSync(path.join(folder, `${one}.sock`))));
+  let rest = '';
+  agent.socket = net.connect(path.join(folder, 'mcp.sock')).setEncoding('utf8').on('error', () => {}).on('data', data => {
+    const parts = (rest + data).split('\n');
+    rest = parts.pop();
+    agent.lines.push(...parts.map(part => JSON.parse(part)));
+  });
+} else await new Promise(done => server.listen(path.join(folder, 'chrome.sock'), done));
 
 // --- Chrome
 
@@ -168,10 +203,10 @@ chrome = spawn(CHROME, [
 
 /** Everything this run has started, helpers that have left their parent included. */
 function family() {
-  if (!chrome?.pid) return [];
+  if (!chrome?.pid) return application?.pid ? [application.pid] : [];
   const rows = execFileSync('ps', ['-axwwo', 'pid=,ppid=,command='], { encoding: 'utf8', maxBuffer: 1 << 26 })
     .split('\n').map(row => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(row)).filter(Boolean);
-  const all = new Set([chrome.pid]);
+  const all = new Set([chrome.pid, application?.pid].filter(Boolean));
   for (let size = 0; size !== all.size;) {
     size = all.size;
     for (const [, pid, parent, command] of rows) {
@@ -201,6 +236,7 @@ async function finish(error) {
   if (error) ok(error.message ?? String(error), false);
   const all = family();
   if (chrome) end(chrome.pid, 'SIGTERM');
+  if (application?.pid) end(application.pid, 'SIGTERM');
   const isOver = () => !all.some(isAlive);
   await until('Chrome ends', isOver, 3000).catch(() => {
     all.forEach(pid => end(pid, 'SIGKILL'));
@@ -258,10 +294,14 @@ async function begin() {
   const session = await connectTo(worker.targetId);
   /** In the service worker, past the application. */
   const inWorker = expression => evaluate(expression, session);
-  await until('hello', () => app.events('hello').length);
+  if (isReal) {
+    agent.say(['“Google Chrome”', true]);
+    await until('the application knows the tabs', async () => (await agent.call('look', { tab: 'list' })).tabs?.length);
+    agent.say();
+  } else await until('hello', () => app.events('hello').length);
   // Never into the folder of the user.
   await devtools('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
-  const [user] = await app.ask('tabs');
+  const user = { tab: await inWorker('chrome.tabs.query({ active: true }).then(tabs => tabs[0].id)') };
   await giveBack();
 
   /** A page as its own scripts see it, also while nothing of ours is attached. */
@@ -279,12 +319,19 @@ async function begin() {
     const r = e.getBoundingClientRect();
     return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
   })()`);
+  /** At a point, as the application does it. */
+  const pressAt = async (tab, at) => {
+    const sites = ['127.0.0.1', 'localhost', 'x.localhost', 'a.localhost', 'x.a.localhost'].map(host => `http://${host}:${port}`);
+    const { token } = await app.ask('aim', { tab, sites, ...at });
+    const { sure } = await app.ask('press', { tab, aim: token, count: 1 });
+    if (!sure) throw new Error('it is not sure that the press arrived');
+  };
   const isUserShown = () => inWorker(`chrome.tabs.get(${user.tab}).then(t => t.active)`);
 
   return {
-    app, devtools, dialogs, downloads, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, place, sessions, site, sleep, until,
+    agent, app, devtools, dialogs, downloads, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, place, pressAt, sessions, site, sleep, until,
     user: user.tab,
-    press: async (tab, selector) => app.ask('press', { tab, count: 1, ...(await place(tab, selector)) }),
+    press: async (tab, selector) => pressAt(tab, await place(tab, selector)),
     /** Loads a page through the application and allows what is held for it. */
     async load(tab, url) {
       const id = app.send('go', { tab, url });
@@ -296,8 +343,6 @@ async function begin() {
       });
       if (answer.error) throw new Error(answer.error);
       await until('it is ready', () => page(tab, 'document.readyState === "complete"'));
-      // Measured: in a new tab a press before the first picture can get lost.
-      await page(tab, 'new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))');
     },
     /**
      * Does something, then watches for a while: the user's tab stays the active

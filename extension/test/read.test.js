@@ -421,7 +421,7 @@ test('a frame is read only with a yes for its site', async () => {
   assert.deepEqual(all.frames, [{ site: C, read: true }, { site: B, read: true }]);
   // Twice as large, at the place of the frame, and with two pixels for one.
   assert.deepEqual(all.controls.filter(c => c.name !== 'Field').map(c => [c.ref, c.name, c.rect]), [
-    ['main:2', 'In main', [10, 20, 20, 10]], ['near:2', 'In near', [120, 40, 40, 20]], ['far:2', 'In far', [20, 340, 40, 20]],
+    ['main:loader main:2', 'In main', [10, 20, 20, 10]], ['near:loader near:2', 'In near', [120, 40, 40, 20]], ['far:loader far:2', 'In far', [20, 340, 40, 20]],
   ]);
 });
 
@@ -429,7 +429,7 @@ test('of a page that is not allowed only its address and title are given', async
   await open();
   assert.deepEqual(await read(B, C, 'null'), {
     title: `Shop ${SECRET}`, url: `${A}/page?q=${SECRET}`, size: [0, 0],
-    controls: [], texts: [], areas: [], frames: [{ site: A, read: false }], left_out: 0,
+    controls: [], texts: [], areas: [], frames: [{ site: A, read: false }], left_out: 0, loading: false,
   });
   assert.deepEqual([asked('Accessibility.getFullAXTree'), asked('DOMSnapshot.captureSnapshot')], [[], []]);
 });
@@ -562,6 +562,24 @@ test('what has changed its page meanwhile is not given', async () => {
     const { ok, error } = await ask('read', { tab: 7, sites: [A, C] });
     if (frame === 'main') assert.match(error, /changed/);
     else assert.deepEqual([ok.frames[0], names(ok.controls)], [{ site: C, read: false }, ['In main', 'Field']]);
+  }
+});
+
+test('what fails because the page has gone is told as a change', async () => {
+  for (const method of ['DOMSnapshot.captureSnapshot', 'Page.createIsolatedWorld']) {
+    let isNew = false;
+    await open({ loaders: { main: () => (isNew ? 'new' : 'old') } });
+    answers[method] = () => {
+      isNew = true;
+      throw new Error('Cannot find context with specified id');
+    };
+    assert.match((await ask('read', { tab: 7, sites: [A] })).error, /^The page changed while it was read/, method);
+    // On the same page it is what it is.
+    await open();
+    answers[method] = () => {
+      throw new Error('It broke.');
+    };
+    assert.match((await ask('read', { tab: 7, sites: [A] })).error, /It broke/, method);
   }
 });
 

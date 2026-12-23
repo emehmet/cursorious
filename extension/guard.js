@@ -33,9 +33,38 @@ function guard() {
     };
   }
 
+  // Input of the agent. When the page has just moved, Chrome may lead it to
+  // something else, and there it does nothing.
+  let aim = null;
+  const isAt = (event, node) => {
+    const path = event.composedPath();
+    if (path.includes(node)) return true;
+    // Of a closed shadow root only what it belongs to is told.
+    let { host } = node.getRootNode();
+    while (host && host !== path[0]) ({ host } = host.getRootNode());
+    return !!host;
+  };
+  const receive = event => {
+    if (!aim || !event.isTrusted) return;
+    if (Date.now() > aim.until) return void (aim = null);
+    if (aim.isRight === undefined && event.type === { press: 'pointerdown', key: 'keydown' }[aim.kind]) {
+      aim.isRight = isAt(event, aim.node);
+      tell({ what: 'input', number: aim.number, isRight: aim.isRight });
+    }
+    if (aim.isRight === false) {
+      event.stopImmediatePropagation();
+      event.preventDefault();
+    }
+  };
+  for (const type of [
+    'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'keydown', 'keypress', 'beforeinput', 'keyup',
+  ]) window.addEventListener(type, receive, { capture: true, passive: false });
+
   // Leaving with unsaved text. The extension holds the request instead.
   let trial = null;
   let olderAsks = false;
+  /** Some pages show that they are being left, so they are asked only if it is needed. */
+  const isFirst = !document.documentElement?.hasChildNodes();
   const wouldAsk = () => {
     trial = document.createEvent('BeforeUnloadEvent');
     trial.initEvent('beforeunload', false, true);
@@ -60,7 +89,7 @@ function guard() {
   /** Whether Chrome itself would ask, as the page is older than the guard. */
   state.wouldAsk = () => {
     olderAsks = false;
-    wouldAsk();
+    if (!isFirst) wouldAsk();
     return olderAsks;
   };
 
@@ -231,7 +260,21 @@ function guard() {
     all = all.filter(field => field.deref());
     return all.map(field => field.deref()).filter(Boolean);
   };
-  Object.defineProperties(state, { isSecret: { value: isMarked }, secrets: { value: marked } });
+  /**
+   * Whether a field is or was secret, and whether there is such a one beside it.
+   * With a number the next input is awaited at `node`.
+   */
+  const aimed = (node, field, number, kind) => {
+    const all = marked();
+    if (!all) return null;
+    if (number !== undefined) aim = { node, number, kind, until: Date.now() + 1000 };
+    const isBeside = one =>
+      one.isConnected && (field.form ? one.form === field.form : !one.form && one.checkVisibility({ visibilityProperty: true }));
+    return [isMarked(field), all.some(isBeside)];
+  };
+  Object.defineProperties(state, {
+    isSecret: { value: isMarked }, secrets: { value: marked }, aimed: { value: aimed },
+  });
 
   Object.defineProperty(window, '__cursorious', { value: state });
 }

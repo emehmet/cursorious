@@ -71,6 +71,8 @@ const newState = tab => ({
   reports: new Map(),
   /** Called with the next report. */
   onReport: [],
+  /** Input that is on its way, by its number. */
+  inputs: new Map(),
   timer: 0,
 });
 
@@ -114,6 +116,18 @@ async function allFrames(state) {
 /** The unique number of the page's own scripts in this frame, if any can run. */
 export const contextOf = (tab, { frame, session }) =>
   [...working(tab).contexts].find(([, of]) => of.session === session && of.frame === frame)?.[0];
+
+/** The same as a number that counts only in its session. */
+export const scriptsOf = (tab, { frame, session }) =>
+  [...working(tab).contexts.values()].find(of => of.session === session && of.frame === frame)?.id;
+/** Gives a function that fails once the tab was let go or is no longer worked in. */
+export function following(tab) {
+  const state = working(tab);
+  const { turn } = state;
+  return () => {
+    if (attached.get(tab) !== state || state.turn !== turn) throw new Error('The tab was let go meanwhile.');
+  };
+}
 
 /** In every frame. `undefined` stands for one that did not answer in time. */
 function everywhere(state, expression, session) {
@@ -477,11 +491,14 @@ async function takeReports(state, frame) {
   return mine.some(([, { asks }]) => asks);
 }
 
+/** Whether Chrome itself would ask before the page is left, for every frame. */
+export const wouldAsk = tab => everywhere(working(tab), WOULD_ASK);
+
 export async function go(tab, address, stop) {
   const state = working(tab);
   const url = web(address);
   if (!url) throw new Error('Only http and https addresses can be opened.');
-  const asks = await everywhere(state, WOULD_ASK);
+  const asks = await wouldAsk(tab);
   check(stop);
   if (asks.includes(true)) throw new Error('unsaved');
   // It may have something to lose as well.
@@ -521,6 +538,18 @@ async function forgetEmpty(tab) {
 /** Notes a press, as a new tab right after it is wanted. */
 export const pressing = tab => (working(tab).pressedAt = Date.now());
 
+/**
+ * A number for the guard, which then says where the next input has arrived.
+ * `arrived` gives true or false, or undefined if nothing came in time.
+ */
+export function awaiting(tab) {
+  const { inputs } = working(tab);
+  const number = ++numbers;
+  const answer = new Promise(done => inputs.set(number, done));
+  const arrived = ms => Promise.race([answer, wait(ms)]).finally(() => inputs.delete(number));
+  return { number, arrived };
+}
+
 /** The page can say this too, so it is checked like any other input. */
 function hear(state, session, payload, context) {
   if (typeof payload !== 'string' || payload.length > LONGEST_PAYLOAD) return;
@@ -535,6 +564,7 @@ function hear(state, session, payload, context) {
     state.reports.set(of?.frame ?? null, { asks: said.asks === true, at: Date.now() });
     state.onReport.splice(0).forEach(done => done());
   }
+  if (said?.what === 'input') state.inputs.get(said.number)?.(said.isRight === true);
   // An empty one is often a window for signing in that gets its address later.
   const url = said?.what === 'popup' && (said.url === EMPTY ? EMPTY : typeof said.url === 'string' && web(said.url));
   if (!url || !state.isOn || Date.now() - state.pressedAt > SOON) return;

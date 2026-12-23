@@ -84,7 +84,7 @@ export default async t => {
     !seen('127.0.0.1/other.html'), hits);
   await app.ask('attach', { tab });
   const point = await t.place(tab, '#leave');
-  await app.ask('press', { tab, count: 1, ...point });
+  await t.pressAt(tab, point);
   const held = await app.next('held');
   ok('and holds the tab as before', held.unsaved, held);
   await app.ask('held', { hold: held.hold, allow: false });

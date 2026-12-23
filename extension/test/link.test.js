@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   alarms, ask, atStart, attached, calls, closePort, eventsSent, happens, hold, leftAtStart, methods, port, sent, settle, start, until,
 } from './fake.js';
+import { SITE, aim, begin, holdPress } from './page.js';
 
 test('a tab an earlier worker has left attached is let go', () => {
   const mine = atStart.filter(c => c.tab === 77).map(c => c.method);
@@ -54,9 +55,12 @@ test('a new port counts stops from the beginning', async () => {
 test('what an earlier port asked for ends with it', async () => {
   await start();
   await ask('attach', { tab: 7, stop: 3 });
-  const go = hold('Input.dispatchMouseEvent');
-  port.onMessage.fire({ id: 1, stop: 3, cmd: 'press', tab: 7, x: 1, y: 1, count: 1 });
-  await settle();
+  begin();
+  const { ok } = await ask('aim', { tab: 7, sites: [SITE], x: 1, y: 1, stop: 3 });
+  const go = holdPress();
+  calls.length = 0;
+  port.onMessage.fire({ id: 1, stop: 3, cmd: 'press', tab: 7, aim: ok.token, count: 1 });
+  await until('the press', () => methods(7).includes('Input.dispatchMouseEvent'));
   await start();
   await ask('attach', { tab: 7 });
   go();
@@ -69,15 +73,18 @@ test('what an earlier port asked for ends with it', async () => {
 test('a dialog is answered while a press waits', async () => {
   await start();
   await ask('attach', { tab: 7 });
-  const go = hold('Input.dispatchMouseEvent');
-  const press = ask('press', { tab: 7, x: 1, y: 1, count: 1 });
-  await settle();
+  begin();
+  const { ok } = await aim();
+  const go = holdPress();
+  calls.length = 0;
+  const press = ask('press', { tab: 7, aim: ok.token, count: 1 });
+  await until('the press', () => methods(7).includes('Input.dispatchMouseEvent'));
   happens(7, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Sure?' });
   const [{ dialog }] = eventsSent('dialog');
   assert.deepEqual(await ask('dialog', { tab: 7, dialog, accept: true }), { ok: {} });
   assert.deepEqual(calls.at(-1).params, { accept: true });
   go();
-  assert.deepEqual(await press, { ok: {} });
+  assert.deepEqual(await press, { ok: { sure: true } });
 });
 
 test('a held request is decided while go waits', async () => {
@@ -117,9 +124,12 @@ test('a stop in the middle of attach leaves no tab attached', async () => {
 test('a stop between press and release sends no more input', async () => {
   await start();
   await ask('attach', { tab: 7 });
-  const go = hold('Input.dispatchMouseEvent');
-  const press = ask('press', { tab: 7, x: 1, y: 1, count: 2 });
-  await settle();
+  begin();
+  const { ok } = await aim();
+  const go = holdPress();
+  calls.length = 0;
+  const press = ask('press', { tab: 7, aim: ok.token, count: 2 });
+  await until('the press', () => methods(7).includes('Input.dispatchMouseEvent'));
   await ask('stop', { stop: 1 });
   go();
   assert.deepEqual(await press, { error: 'stopped' });

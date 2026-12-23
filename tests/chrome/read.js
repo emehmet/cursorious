@@ -2,14 +2,13 @@
 export const flags = ['--force-device-scale-factor=2'];
 
 export default async t => {
-  const { app, ok, page, load, until, sleep, site, otherSite } = t;
+  const { app, ok, page, pressAt, load, until, sleep, site, otherSite } = t;
   const { port } = new URL(site);
   const { tab } = await app.ask('open', { group: 'Claude' });
   await app.ask('attach', { tab });
   const read = (...sites) => app.ask('read', { tab, sites });
   const has = (list, name) => list.some(item => item.name === name);
-  const press = ({ rect: [x, y, width, height] }) =>
-    app.ask('press', { tab, x: x + width / 2, y: y + height / 2, count: 1 });
+  const press = ({ rect: [x, y, width, height] }) => pressAt(tab, { x: x + width / 2, y: y + height / 2 });
   const pays = result => result.controls.filter(c => c.name === 'Öde');
   /** Reads until so many frames have loaded their button. */
   const loaded = (sites, count) => until(`${count} frames`, async () => {
@@ -57,6 +56,9 @@ export default async t => {
   // Its frame begins at 102, 62 of the one around it, which is shown 1.5 times as large.
   ok('a frame inside a frame has its place too', second[0] - first[0] === 153 && second[1] - first[1] === 93 &&
     second[2] === first[2], first, second);
+  await press(pays(deep)[1]);
+  const paidThere = (await read(site, otherSite, inmost)).texts;
+  ok('and a press arrives there', has(paidThere, 'paid x.localhost true'), paidThere);
 
   // Browser zoom, on a scrolled page.
   await load(tab, `${site}/read.html?localhost`);
@@ -64,11 +66,7 @@ export default async t => {
   await zoom(1.5);
   await until('it is larger', () => page(tab, 'devicePixelRatio === 3'));
   await page(tab, 'scrollTo(0, 1500)');
-  // Measured: right after zoom and scroll Chrome loses one press in ten, and the next at the same place hits.
-  await until('the press in the frame hits', async () => {
-    await press(pays(await loaded([site, otherSite], 1))[0]);
-    return has((await read(site, otherSite)).texts, 'paid localhost true');
-  });
+  await press(pays(await loaded([site, otherSite], 1))[0]);
   await page(tab, 'document.getElementById("low").scrollIntoView({ block: "center" })');
   await press((await read(site)).controls.find(c => c.name === 'Low'));
   const zoomed = await read(site, otherSite);
