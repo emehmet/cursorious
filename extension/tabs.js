@@ -264,10 +264,9 @@ async function prepare(state, session, still) {
   await say('Runtime.enable');
   await say('Runtime.addBinding', { name: BINDING });
   await say('Runtime.addBinding', { name: ARRIVED, executionContextName: WORLD });
-  await say('Page.addScriptToEvaluateOnNewDocument', { source: GUARD });
+  // Before the guard, which keeps `beforeunload` from all who listen later.
   await say('Page.addScriptToEvaluateOnNewDocument', { source: GATE, worldName: WORLD });
-  await everywhere(state, GUARD, session);
-  still();
+  await say('Page.addScriptToEvaluateOnNewDocument', { source: GUARD });
   if (!session) state.main = (await tree(state, null))[0].frame;
   still();
   // As early as possible, as whoever listens first hears of an event first. A frame
@@ -275,6 +274,8 @@ async function prepare(state, session, still) {
   if (!state.sessions.get(session).isWaiting) {
     await briefly(tree(state, session).then(all => Promise.allSettled(all.map(frame => inWorld(state, frame, GATE)))));
   }
+  still();
+  await everywhere(state, GUARD, session);
   still();
   await say('Network.enable');
   // Measured: a page load answered by a service worker is never held.

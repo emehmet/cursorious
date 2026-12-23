@@ -37,7 +37,6 @@ class ShadowRoot extends Listens {
 }
 Object.assign(globalThis, { HTMLElement, HTMLInputElement, HTMLTextAreaElement: class {}, HTMLSelectElement: class {}, ShadowRoot });
 globalThis.InputEvent = class {};
-globalThis.BeforeUnloadEvent = class {};
 
 const document = { active: null, hit: null };
 let window;
@@ -326,10 +325,9 @@ test('a page is not left before an input that is on its way is here', async () =
   const { state, field } = page();
   const own = field();
   chrome.focus(own);
-  const leave = () => {
+  const leave = (isTrusted = true) => {
     const from = performance.now();
-    // Measured: Chrome does not mark this one as trusted.
-    window.hears(Object.assign(new BeforeUnloadEvent(), { type: 'beforeunload', isTrusted: false }));
+    window.hears({ type: 'beforeunload', isTrusted });
     return performance.now() - from;
   };
   // Nothing is on its way.
@@ -340,6 +338,9 @@ test('a page is not left before an input that is on its way is here', async () =
   const since = state.shut(1001, 'key');
   assert.ok(since >= 40 && since < 1000, since);
   assert.ok(state.stays(1001) && state.expect(1001, own, null));
+  // Only asked by a script what would happen, as the guard does.
+  assert.ok(leave(false) < HOLD / 2);
+  assert.ok(state.stays(1001));
   const time = leave();
   assert.ok(time >= HOLD && time < HOLD * 3, time);
   assert.ok(!state.stays(1001));

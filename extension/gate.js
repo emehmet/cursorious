@@ -170,8 +170,8 @@ export function gate(dom, hold) {
    */
   let left = -Infinity;
   const leave = event => {
-    // Measured: Chrome does not mark it as trusted. A page that makes one only holds itself up.
-    if (!(event instanceof BeforeUnloadEvent)) return;
+    // The guard asks the page with one of its own, and stops the one of Chrome after this.
+    if (!event.isTrusted) return;
     left = null;
     setTimeout(() => (left = performance.now()));
     const input = inputs.at(-1);

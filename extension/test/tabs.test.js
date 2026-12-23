@@ -96,6 +96,21 @@ test('attach after idle only switches on again, in every session', async () => {
   }
 });
 
+test('the gate comes before the guard, which keeps things from whoever listens later', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  const order = calls.flatMap(({ method, params }) => {
+    const source = method === 'Page.addScriptToEvaluateOnNewDocument' ? params.source : method === 'Runtime.evaluate' ? params.expression : '';
+    const what = /function (gate|guard)\(/.exec(source)?.[1];
+    return what ? [`${method} ${what}`] : [];
+  });
+  for (const method of ['Page.addScriptToEvaluateOnNewDocument', 'Runtime.evaluate']) {
+    const mine = order.filter(one => one.startsWith(method));
+    assert.match(mine[0], /gate$/);
+    assert.ok(mine.some(one => one.endsWith('guard')), order.join());
+  }
+});
+
 test('an idle that overtakes attach leaves nothing switched on', async () => {
   await start();
   await ask('attach', { tab: 7 });
