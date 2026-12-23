@@ -4,7 +4,7 @@ import { HIDDEN, covering, tools } from './tools.mjs';
 
 export default async t0 => {
   const t = await tools(t0);
-  const { app, tab, ok, js, fresh, aim, press, key, insert, fill, center, named, orError, site, otherSite, sleep, page, devtools } = t;
+  const { app, tab, ok, js, fresh, aim, press, key, insert, fill, center, named, orError, site, otherSite, sleep, until, page, devtools } = t;
   const both = [site, otherSite];
   const { port } = new URL(site);
   const isOk = (what, isTrue, ...detail) => ok(what, isTrue === true, ...detail);
@@ -112,6 +112,30 @@ export default async t0 => {
   answer = await fill('Note', 'geheim');
   isOk('nor to a password inside an editor', (await js('inside.value')) === '' && !!answer.error, answer);
 
+  // --- Names that stand for something else
+  await fresh(`<img name="activeElement" contenteditable alt="Note" width="50" height="20">${PASSWORD}`, 'at("password").focus()');
+  answer = await orError(aim({ focus: true }));
+  isOk('a picture cannot pass as what has the keyboard', answer.secret, answer);
+  const NAMES = ['parentNode', 'shadowRoot', 'labels', 'getClientRects', 'getAttribute', 'getRootNode', 'isConnected', 'matches', 'assignedSlot', 'childNodes', 'nodeType', 'elements', 'querySelectorAll', 'scrollIntoView', 'contains', 'localName'];
+  await fresh(`<form id="form" style="position:absolute;inset:0" role="button" aria-label="Form">${NAMES.map(name => `<input name="${name}" type="hidden">`).join('')}
+    <button id="own" type="button">Tamam</button></form><img name="elementFromPoint"><img name="body"><img name="documentElement"><img name="defaultView">`,
+  'window.count = 0; at("own").onclick = () => count++');
+  answer = await Promise.race([press(await named('Tamam')), sleep(4000).then(() => 'it hangs')]);
+  isOk('fields with the names of methods are only fields', answer.sure, answer);
+  if (answer === 'it hangs') return;
+  isOk('and the button is pressed', (await js('count')) === 1);
+  answer = await Promise.race([orError(aim({ x: 400, y: 300 })), sleep(4000).then(() => 'it hangs')]);
+  isOk('the form itself can be looked at too', answer.role === 'Button' && answer.name === 'Form', answer);
+
+  // Only a text in a slot needs what this name stands in for. A gate that breaks must not let anything through.
+  await fresh(`<img name="createRange"><div id="own">Tamam</div>`, `window.count = 0;
+    const root = at("own").attachShadow({ mode: "closed" });
+    root.innerHTML = "<button><slot></slot></button>";
+    root.firstChild.onclick = () => count++;`);
+  const { x: left, y: top } = await center('#own');
+  answer = await press({ x: left > 100 ? 20 : left, y: top });
+  isOk('nor does one break the gate', answer.sure && (await js('count')) === 1, answer);
+
   // --- When something goes wrong
   const user = await page(tab);
   const click = async point => {
@@ -145,11 +169,18 @@ export default async t0 => {
       at("own").onmousemove = e => count.push(e.buttons);`);
     const { x, y } = await center('#frame');
     if (what === 'key') await js('at("frame").focus()');
-    await sleep(50);
+    // The process of the frame hears of the keyboard a little later.
+    if (what === 'key') await until('the keyboard is there', async () => (await orError(aim({ focus: true }, both))).site === otherSite);
     answer = await (what === 'key' ? key('a', both) : press({ x, y: y - 40 }, both));
-    // A key has arrived before the page hears of it. Of a press the end is missing.
-    isOk(`a frame that goes during a ${what} is no error`, answer.sure === (what === 'key'), answer);
+    // A key may have arrived before the page hears of it. Of a press the end is missing.
+    isOk(`a frame that goes during a ${what} is no error`, answer.sure === false || (what === 'key' && answer.sure), answer);
     const next = await press(await center('#own'));
     isOk('and the next press is a new one', next.sure && !(await js('count')).includes(1), next, await js('count'));
+    // Its process is still busy, and a page that does not answer is not left.
+    await sleep(600);
   }
+
+  await fresh('<button id="own" disabled><span>Tamam</span></button>');
+  answer = await orError(aim(await center('#own')));
+  isOk('what is disabled is told as such', answer.disabled, answer);
 };

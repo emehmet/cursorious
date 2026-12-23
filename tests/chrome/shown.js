@@ -1,0 +1,43 @@
+// What an element shows decides whether the user is asked. Pages may not hide it,
+// and the ones of every day should not make anybody ask in bulk.
+export const isReal = true;
+
+export default async ({ agent, ok, page, site, inWorker, until }) => {
+  agent.say(['“Google Chrome” uygulamasını', true], ['use “Google Chrome”', true], [`“${site}”`, true]);
+  const opened = await agent.call('do', { tab: 'new', url: `${site}/shown.html` });
+  const tab = String(opened.tab);
+  const mine = await inWorker('chrome.tabs.query({ active: false }).then(tabs => tabs[0].id)');
+  const js = expression => page(mine, expression);
+  await until('the page', () => js('typeof placeOf === "function"'));
+  /** What was asked, or what it could not do. */
+  const run = async (...steps) => {
+    const before = agent.asked().length;
+    const { error } = await agent.call('do', { tab, steps });
+    return { asked: agent.asked().slice(before).join(' '), error };
+  };
+  const click = async name => run({ click: await js(`placeOf(${JSON.stringify(name)})`) });
+
+  const names = await js('Object.keys(ORDINARY)');
+  const asking = [];
+  for (const name of names) {
+    await js('void (pressed.length = 0)');
+    const { asked, error } = await click(name);
+    if (error || !(await js('pressed')).includes(name)) asking.push([name, asked || error]);
+  }
+  ok(`${names.length} things of every day are pressed without a question`, !asking.length, asking);
+
+  for (const name of await js('Object.keys(ASKED)')) {
+    await js('void (pressed.length = 0)');
+    const { asked, error } = await click(name);
+    // The first three only have to be asked for.
+    const word = /^a /.test(name) ? '' : name.split('|').at(-1).split('#')[0];
+    ok(`asked for: ${name}`, !!asked && asked.includes(word) && !(await js('pressed.length')), asked, error?.split('\n')[0]);
+  }
+  const odd = await click('cannot be read');
+  ok('what cannot be read is not pressed', /cannot be read/.test(odd.error), odd);
+
+  const chosen = await run({ fill: { Plan: 'keep' } });
+  ok('an option is not chosen by what only the page knows', !!chosen.error && (await js('document.querySelector("select").value')) === '', chosen);
+  const named = await run({ fill: { Plan: 'Delete account' } });
+  ok('but by its text, and that is asked for', named.asked.includes('Delete account'), named);
+};
