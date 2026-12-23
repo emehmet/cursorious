@@ -130,10 +130,12 @@ export function inspect(known, isKey, x, y, ...closed) {
   const isNobody = !activeOf(root) && this === (bodyOf(document) ?? topOf(document));
   if (isKey && activeOf(root) !== this && !isNobody) return null;
 
+  const isDate = is(main, 'input') && /^(date|time|month|week|datetime-local)$/.test(main.type);
   /** Something of macOS that comes up when it is pressed. */
   const opens =
     is(main, 'select:not([multiple])') && main.size < 2 ? 'menu'
-    : is(main, 'input[type="file" i]') ? 'files' : is(main, 'input[type="color" i]') ? 'colors' : null;
+    : is(main, 'input[type="file" i]') ? 'files' : is(main, 'input[type="color" i]') ? 'colors'
+    : isDate ? 'calendar' : null;
   // Of a component it is not known which part of it takes the press.
   const isLeftOut = e => !shadowOf(this) && isControl(e) && e !== this;
   const text = isKey || isControl(main) ? textOf(main) : areaText(area, isLeftOut);
@@ -146,7 +148,7 @@ export function inspect(known, isKey, x, y, ...closed) {
     isLost: !!active && !item,
     opens,
     /** How it is filled in. */
-    takes: is(main, 'select') ? 'option' : is(main, 'input') && /^(date|time|month|week|datetime-local)$/.test(main.type) ? 'value' : 'text',
+    takes: is(main, 'select') ? 'option' : isDate ? 'value' : 'text',
     isDisabled: is(main, ':disabled'),
     editable: (isInput(own) && !own.readOnly && !is(own, ':disabled')) || isEditor(own),
     canvas: is(this, 'canvas'),

@@ -27,8 +27,9 @@ pub(super) struct Wants {
     left_out: usize,
     /// What still has to be freed of the secrets of its page.
     quotes: Vec<Quote>,
-    /// The user has said no to this page, so it cannot ask them again in this call.
-    has_heard_no: bool,
+    /// The user has said no while the agent was there. So nothing is asked for these
+    /// again in this call, wherever the page leads by itself.
+    refused: HashSet<Site>,
     unasked: usize,
     /// The tab whose page has opened this one, and what came of it meanwhile.
     opener: Option<i64>,
@@ -184,10 +185,11 @@ impl Run<'_> {
     /// switched off too. After a no it could go on and on, so nobody hears of it.
     fn ask_of_page(
         &mut self,
+        site: &Site,
         dialog: Option<u64>,
         ask: impl FnOnce(&mut dyn Questions) -> bool,
     ) -> Result<bool, String> {
-        if self.wants.has_heard_no {
+        if self.has_heard_no() {
             self.wants.unasked += 1;
             return Ok(false);
         }
@@ -208,8 +210,14 @@ impl Run<'_> {
         if let Some(accepted) = self.find(closed) {
             yes = accepted;
         }
-        self.wants.has_heard_no |= !yes;
+        if !yes {
+            self.wants.refused.insert(site.clone());
+            self.wants.refused.insert(self.tab.site.clone());
+        }
         Ok(yes)
+    }
+    fn has_heard_no(&self) -> bool {
+        self.wants.refused.contains(&self.tab.site)
     }
     fn may_leave(
         &mut self,
@@ -221,7 +229,7 @@ impl Run<'_> {
         let Some(site) = site else {
             return Ok(false);
         };
-        self.ask_of_page(dialog, |questions| questions.leave(&site, url))
+        self.ask_of_page(&site, dialog, |questions| questions.leave(&site, url))
     }
 
     fn on_dialog(&mut self, event: Event) -> Result<(), String> {
@@ -242,7 +250,9 @@ impl Run<'_> {
         let accept = match (kind.as_str(), &site) {
             ("alert", _) => true,
             ("confirm", Some(site)) if !answered => {
-                self.ask_of_page(Some(dialog), |questions| questions.confirm(site, &text))?
+                self.ask_of_page(site, Some(dialog), |questions| {
+                    questions.confirm(site, &text)
+                })?
             }
             // The page is older than the attachment, or it would be held.
             ("beforeunload", _) if !answered => self.may_leave(Some(dialog), site.clone(), None)?,
@@ -328,7 +338,7 @@ impl Run<'_> {
         if let Some(why) = why {
             return not_opened(self, why);
         }
-        if self.wants.has_heard_no {
+        if self.has_heard_no() {
             self.wants.unasked += 1;
             return Ok(());
         }
@@ -340,7 +350,7 @@ impl Run<'_> {
         if may.and_then(|()| self.ask_for(url.as_str())).is_err() {
             self.sure()?;
             self.is_there()?;
-            self.wants.has_heard_no = true;
+            self.wants.refused.insert(self.tab.site.clone());
             return not_opened(self, "The user did not allow it.");
         }
         match self.open_tab(&url)? {
@@ -371,6 +381,7 @@ impl Run<'_> {
             channel,
             chrome_tab,
             number,
+            site: Site::from(url),
             allowed: &mut *self.tab.allowed,
         };
         let mut run = Run::new(tab, &mut *self.questions, &self.client, true, false);
@@ -386,6 +397,10 @@ impl Run<'_> {
         }
         self.wants.left_out += wants.left_out;
         self.wants.unasked += wants.unasked;
+        // Or a page could open one that asks in its place.
+        if !wants.refused.is_empty() {
+            self.wants.refused.insert(self.tab.site.clone());
+        }
         Ok((number, result.err()))
     }
 
@@ -708,6 +723,67 @@ mod tests {
             said[1].starts_with("31 more questions of the page were answered with no"),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn a_no_holds_until_the_agent_goes_to_another_site() {
+        let place = Place::new();
+        let shop = "https://shop.example/2";
+        // Where the agent goes by itself, and how often the user is asked then.
+        for (goes, asked) in [
+            (vec![shop], 1),
+            (vec![NEWS], 2),
+            (vec![NEWS, shop], 2),
+            (vec![NEWS, "https://news.example/2"], 2),
+        ] {
+            let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);
+            let mut client = client(|_| false);
+            client.allowed.sites.insert(Site::of(NEWS).unwrap());
+            let target = Target::New(Url::parse(SHOP).unwrap());
+            let steps: Vec<Value> = goes.iter().map(|url| json!({ "go": url })).collect();
+            let mut is_read = false;
+            let page = client
+                .call(
+                    &mut chrome,
+                    target,
+                    super::super::tests::steps(json!(steps)),
+                    |browser, command| {
+                        // Once on each page, before it is left.
+                        let is_go = command["cmd"] == "go";
+                        if command["cmd"] == "read" && !is_read {
+                            let url = browser.tabs.last().unwrap().1.clone();
+                            let site = Site::of(&url).unwrap().to_string();
+                            let sure = with(dialog("confirm", "Sure?"), "site", json!(site));
+                            browser.is_told(with(sure, "tab", json!(50)));
+                        }
+                        is_read = !is_go && (is_read || command["cmd"] == "read");
+                        false
+                    },
+                )
+                .unwrap();
+            let of_page = |q: &&String| q.starts_with("confirm");
+            assert_eq!(
+                client.user.asked.iter().filter(of_page).count(),
+                asked,
+                "{goes:?} {page}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_that_leads_elsewhere_by_itself_does_not_ask_again() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let mut client = client(|_| false);
+        client.allowed.sites.insert(Site::of(NEWS).unwrap());
+        let of_news = with(
+            dialog("confirm", "And now?"),
+            "site",
+            json!("https://news.example"),
+        );
+        let all = vec![dialog("confirm", "Sure?"), held(NEWS, false), of_news];
+        do_while_all(&mut client, &mut chrome, all).unwrap();
+        assert_eq!(client.user.asked, ["confirm https://shop.example Sure?"]);
     }
 
     #[test]

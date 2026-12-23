@@ -63,7 +63,7 @@ export default async t => {
 
   const secret = await run({ fill: { Password: 'geheim' } });
   ok('a password is left to the user', /left to the user/.test(secret.error) && !secret.error.includes('geheim') && (await js('at("password").value')) === '', secret);
-  for (const [name, says] of [['Country', /Use fill/], ['File', /panel of macOS/]]) {
+  for (const [name, says] of [['Country', /Use fill/], ['Day', /Use fill/], ['File', /panel of macOS/]]) {
     const { error } = await run({ press: name });
     ok(`nothing of macOS opens for ${name}`, says.test(error), error);
   }

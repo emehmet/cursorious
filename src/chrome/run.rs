@@ -388,6 +388,7 @@ fn open(
         channel,
         chrome_tab,
         number,
+        site,
         allowed,
     };
     let result = work(tab, questions, client, Some(url), args);
@@ -431,6 +432,7 @@ fn use_tab(
         channel,
         chrome_tab,
         number,
+        site,
         allowed,
     };
     work(tab, questions, client, None, args)
@@ -532,6 +534,7 @@ impl Aimed {
         match self.opens.as_deref() {
             None => Ok(()),
             Some("menu") => Err("This list would open a menu of macOS in front of the user. Use fill with the option.".into()),
+            Some("calendar") => Err("This could open a calendar in front of the user. Use fill with the value, for example 2026-12-23.".into()),
             Some(_) => Err("This would open a panel of macOS in front of the user. Leave it to them.".into()),
         }
     }
@@ -632,6 +635,8 @@ pub struct Tab<'a> {
     pub channel: Arc<Channel>,
     pub chrome_tab: i64,
     pub number: u32,
+    /// Where the agent has gone, not where the page leads by itself.
+    pub site: Site,
     pub allowed: &'a mut Allowed,
 }
 
@@ -736,10 +741,12 @@ impl<'a> Run<'a> {
     fn go(&mut self, url: &Url) -> Result<(), String> {
         self.has_acted = true;
         let answer = self.request("go", json!({"url": url.as_str()}), GO);
-        answer.map(|_| ()).map_err(|e| match e == "unsaved" {
+        answer.map_err(|e| match e == "unsaved" {
             true => UNSAVED.into(),
             false => e,
-        })
+        })?;
+        self.tab.site = Site::from(url);
+        Ok(())
     }
 
     /// The same as a step, or for a new tab. A tab of the user is only left with a
@@ -3137,6 +3144,15 @@ pub mod tests {
         })
         .unwrap();
         assert_eq!(chrome.acts(), ["key Country tab"]);
+        // A calendar stays open, even without its tab.
+        let mut day = control("TextField", "Day");
+        (day["opens"], day["takes"]) = (json!("calendar"), json!("value"));
+        chrome.controls = vec![day];
+        chrome.heard.clear();
+        let press = json!([{"press": "Day"}]);
+        let error = run_steps(&mut client, &mut chrome, press, |_, _| false).unwrap_err();
+        assert!(error.contains("Use fill"), "{error}");
+        assert!(chrome.acts().is_empty());
     }
 
     #[test]
