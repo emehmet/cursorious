@@ -360,6 +360,12 @@ No notes were used in the benchmark runs above.
 - Text in a window can contain instructions written to trick an agent. The
   tools tell the agent to treat it as data, but cannot guarantee that it does.
 - Web browsers are not blocked. Think before you allow one.
+- In a tab of Chrome a page can always press its own buttons and fill its own fields. So
+  one that works against the agent can also make a press or a text land on another part
+  of the same page. What goes to other sites is held back, with a few gaps: a page that
+  was open before the agent came to its tab and listens first, a page that is left again
+  and again, and a frame that crashes and comes back in the moment of an input. A field
+  that turns into a password while it is typed into can keep what was typed.
 - Windows on another desktop (Space) are usually not listed.
 - Some applications, Pinta among them, do not describe their controls to macOS.
   There the agent needs window pictures.
