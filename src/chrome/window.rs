@@ -1073,7 +1073,7 @@ pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result
                     let mut dialogs = Dialogs { ask, ticket };
                     return allowed.site(&site, || dialogs.site(&site, Some(url.as_str())));
                 }
-                // The question before the steps leaves this one out, see `opens`.
+                // The question before the steps leaves this one out, see `Step::Open`.
                 let question = address_question(url.as_str(), turkish());
                 let question = match may_differ {
                     true => with_keyword(question, true, turkish()),
@@ -1113,14 +1113,6 @@ fn with_keyword(question: (String, String), is_address: bool, turkish: bool) -> 
     (header, format!("{message}\n\n{more}"))
 }
 
-/// What the user was asked about the steps before they began.
-#[derive(Default)]
-pub struct Asked {
-    /// A text had the focus then.
-    pub text_focused: bool,
-    /// The steps that were left out, see `opens`.
-    pub opens: Vec<usize>,
-}
 /// Every Return that comes right behind the filling of one field, and the name of that.
 /// If it is the address bar, the user is only asked when the Return comes, with the
 /// address or the words.
@@ -1158,23 +1150,28 @@ fn is_refused_now(view: &View, steps: Option<&[Step]>) -> bool {
     view.asks && (view.pages.is_empty() || first.is_some_and(|step| !waits(step)))
 }
 /// Comes before anything is done in a window, and before the question about the steps.
-/// The answer is which of them that leaves out. `is_bar`: whether a name surely means the
-/// address bar.
+/// The answer is the steps, with those marked that this leaves out. `is_bar`: whether a
+/// name surely means the address bar.
 pub fn allow(
     allowed: &mut Allowed,
     ask: &Ask,
     bundle: &str,
     view: &View,
-    steps: Option<&[Step]>,
+    mut steps: Option<Vec<Step>>,
     is_bar: impl Fn(&str) -> bool,
-) -> Result<Vec<usize>, String> {
-    if is_refused_now(view, steps) {
+) -> Result<Option<Vec<Step>>, String> {
+    if is_refused_now(view, steps.as_deref()) {
         return Err(QUESTION.into());
     }
     allow_sites(allowed, ask, bundle, &view.pages)?;
-    let opens = opens(steps.unwrap_or_default()).into_iter();
-    let opens = opens.filter(|(_, name)| is_bar(name));
-    Ok(opens.map(|(i, _)| i).collect())
+    if let Some(steps) = &mut steps {
+        let opens = opens(steps).into_iter();
+        let opens = opens.filter(|(_, name)| is_bar(name)).map(|(i, _)| i);
+        for i in opens.collect::<Vec<_>>() {
+            steps[i] = Step::Open;
+        }
+    }
+    Ok(steps)
 }
 
 /// What this call has filled into the address bar, as long as nothing else was done.
@@ -1203,9 +1200,7 @@ pub struct Web<'a> {
     pub behind: bool,
     /// Something was typed, or a text had the focus from the beginning.
     pub typed: Cell<bool>,
-    /// The steps that the question before them has left out, see `opens`.
-    pub opens: &'a [usize],
-    /// The one that is running is among them.
+    /// The question before the steps has left out the one that is running.
     pub unasked: Cell<bool>,
     pub filled: Filled,
     /// The focus may still be moving.
@@ -1261,8 +1256,10 @@ impl Web<'_> {
         self.moves.set(true);
         let filled = self.filled.text.take();
         self.filled.opens.replace(None);
+        self.unasked.set(matches!(step, Step::Open));
         match step {
             Step::WaitText(_) | Step::WaitMs(_) => drop(self.filled.text.replace(filled)),
+            Step::Open => drop(self.filled.opens.replace(filled)),
             Step::Key(k) if keys::parse(k).is_ok_and(|k| k == [Named::Return]) => {
                 self.filled.opens.replace(filled);
             }
@@ -1642,7 +1639,6 @@ mod tests {
                 areas: &|| Ok(areas.clone()),
                 behind: false,
                 typed: Cell::new(false),
-                opens: &[],
                 unasked: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
@@ -1688,7 +1684,7 @@ mod tests {
     /// As if the call had filled the address bar and Return came next.
     fn fill(web: &Web, text: &str) {
         web.filled.text.replace(Some(text.into()));
-        web.before(&step(json!({"key": "return"}))).unwrap();
+        web.before(&Step::Open).unwrap();
     }
     fn control(role: &str, name: &str, around: &[&str]) -> Element {
         Element {
@@ -1996,7 +1992,6 @@ mod tests {
             areas: &|| Ok(all()),
             behind: false,
             typed: Cell::new(false),
-            opens: &[],
             unasked: Cell::new(false),
             filled: Filled::default(),
             moves: Cell::new(true),
@@ -2879,7 +2874,6 @@ mod tests {
                 areas: &|| Ok(areas.clone()),
                 behind: false,
                 typed: Cell::new(false),
-                opens: &[],
                 unasked: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
@@ -2940,7 +2934,6 @@ mod tests {
                 areas: &areas,
                 filled: Filled::default(),
                 typed: Cell::new(false),
-                opens: &[],
                 unasked: Cell::new(false),
                 moves: Cell::new(true),
                 begun: RefCell::default(),
@@ -3140,7 +3133,6 @@ mod tests {
                 areas: &|| Ok(all()),
                 behind,
                 typed: Cell::new(false),
-                opens: &[],
                 unasked: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
@@ -3715,7 +3707,7 @@ mod tests {
         let steps =
             json!([{"click": "Message"}, {"key": "return"}, {"type": "a"}, {"key": "return"}]);
         let steps: Vec<Step> = serde_json::from_value(steps).unwrap();
-        assert_eq!(policy::risky_steps(&steps, false, &[]).len(), 1);
+        assert_eq!(policy::risky_steps(&steps, false).len(), 1);
         user.with(&showing(SHOP), &field, |web| {
             for (step, wishes) in steps.iter().zip([None, Some(true), None, Some(false)]) {
                 web.before(step).unwrap();
@@ -3759,9 +3751,10 @@ mod tests {
 
         // Only that one, and only once it is known to be the address bar.
         let all = json!([fill(), enter(), {"press": "Send"}, {"type": "a"}, enter()]);
-        let all = steps(all);
-        assert_eq!(policy::risky_steps(&all, true, &[]).len(), 3);
-        let rest = policy::risky_steps(&all, true, &[1]);
+        let mut all = steps(all);
+        assert_eq!(policy::risky_steps(&all, true).len(), 3);
+        all[1] = Step::Open;
+        let rest = policy::risky_steps(&all, true);
         assert_eq!(rest, ["press “Send”", "press return"]);
         let field = |name: &str, is_bar| (name.to_string(), is_bar);
         assert!(means_bar(&[field(bar, true)], bar));
@@ -3813,6 +3806,7 @@ mod tests {
         };
         let press = steps(json!([{"press": "Allow"}, {"wait_ms": 1}]));
         let waits = steps(json!([{"wait_text": "Done"}, {"press": "Allow"}]));
+        assert!(serde_json::from_value::<Step>(json!("open")).is_err());
         for (view, steps, is_refused) in [
             (&asks, Some(&press), true),
             (&asks, Some(&waits), false),
@@ -3824,16 +3818,22 @@ mod tests {
             (&alone, None, true),
             (&alone, Some(&waits), true),
         ] {
-            let steps = steps.map(Vec::as_slice);
             assert_eq!(
-                is_refused_now(view, steps),
+                is_refused_now(view, steps.map(Vec::as_slice)),
                 is_refused,
                 "{view:?} {steps:?}"
             );
             // Not even about the site.
             let user = User::new(|| true);
             let mut allowed = user.allowed.borrow_mut();
-            let result = allow(&mut allowed, &user.ask, CHROME, view, steps, |_| true);
+            let result = allow(
+                &mut allowed,
+                &user.ask,
+                CHROME,
+                view,
+                steps.cloned(),
+                |_| true,
+            );
             assert_eq!(result.is_err(), is_refused);
             assert_eq!(user.asked().len(), usize::from(!is_refused));
         }
@@ -3850,10 +3850,14 @@ mod tests {
             let mut allowed = user.allowed.borrow_mut();
             let is_bar = |name: &str| name == "Address and search bar";
             let view = showing(SHOP);
-            allow(&mut allowed, &user.ask, CHROME, &view, steps, is_bar)
+            allow(&mut allowed, &user.ask, CHROME, &view, steps, is_bar).unwrap()
         };
-        assert_eq!(left_out(Some(&steps)), Ok(vec![3]));
-        assert_eq!(left_out(None), Ok(vec![]));
+        let steps = left_out(Some(steps)).unwrap();
+        let marked = steps.iter().map(|step| matches!(step, Step::Open));
+        assert_eq!(marked.collect::<Vec<_>>(), [false, false, false, true]);
+        // Only the other one is in the question before.
+        assert_eq!(policy::risky_steps(&steps, false), ["press return"]);
+        assert!(left_out(None).is_none());
         let user = User::new(|| false);
         let mut allowed = user.allowed.borrow_mut();
         let view = showing(SHOP);

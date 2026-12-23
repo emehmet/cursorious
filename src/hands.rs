@@ -121,6 +121,11 @@ pub enum Step {
     TypeRing(Ring),
     Type(String),
     Key(String),
+    /// A Return that opens what the address bar holds. No client can send it: the question
+    /// before the steps has left it out, so it is asked for when it comes, see
+    /// `window::allow`.
+    #[serde(skip)]
+    Open,
     Scroll([f64; 3]),
     WaitText(String),
     WaitMs(u64),
@@ -208,6 +213,7 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
             }
             Step::Type(t) => text(t, 4000, &['\n', '\t'])?,
             Step::Key(k) => keys::parse(k).map(|_| ())?,
+            Step::Open => {}
             Step::WaitMs(n) if *n > 5000 => return Err("Wait at most 5000 ms.".into()),
             Step::WaitMs(_) => {}
             Step::Go(url) => sites::web(url).map(|_| ())?,
@@ -2721,12 +2727,10 @@ impl<'a> Hands<'a> {
         }
     }
 
-    /// Comes before every step. `i`: its place among them.
-    fn begin(&self, i: usize, step: &Step) -> Result<Begun, String> {
-        if let Some(web) = &self.web {
-            web.unasked.set(web.opens.contains(&i));
-            web.before(step)?;
-        }
+    /// Comes before every step.
+    fn begin(&self, step: &Step) -> Result<Begun, String> {
+        let web = self.web.as_ref();
+        web.map_or(Ok(()), |web| web.before(step))?;
         Ok(Begun(()))
     }
 
@@ -2769,6 +2773,7 @@ impl<'a> Hands<'a> {
             }),
             Step::Type(text) => self.write(text),
             Step::Key(combo) => self.key(combo),
+            Step::Open => self.key("return"),
             Step::Scroll([x, y, lines]) => self
                 .point([*x, *y])
                 .and_then(|at| self.scroll(at, lines.round() as i32)),
@@ -2797,9 +2802,9 @@ pub fn run(
     real: bool,
     receivers: HashMap<String, i32>,
     ticket: u64,
-    // Only for Chrome: which pages may be used, how to ask for more, and what the user
-    // was asked before.
-    web: Option<(Pages, Asks, &window::Asked)>,
+    // Only for Chrome: which pages may be used, how to ask for more, and whether a text had
+    // the focus when the user was asked about the steps.
+    web: Option<(Pages, Asks, bool)>,
 ) -> Result<Value, String> {
     let started = Instant::now();
     let pages = web.map(|(pages, ..)| pages);
@@ -2809,7 +2814,7 @@ pub fn run(
         ax::element_at(pid, Some(number), x, y)
     };
     let areas = || ax::page_areas(pid, pages.ok_or("Not in Chrome.")?, false);
-    let web = web.map(|(pages, asks, asked)| {
+    let web = web.map(|(pages, asks, text_focused)| {
         Rc::new(Web {
             pages,
             asks,
@@ -2818,8 +2823,7 @@ pub fn run(
             at: &at,
             areas: &areas,
             behind: !real,
-            typed: Cell::new(asked.text_focused),
-            opens: &asked.opens,
+            typed: Cell::new(text_focused),
             unasked: Cell::new(false),
             filled: Filled::default(),
             moves: Cell::new(true),
@@ -2881,7 +2885,7 @@ pub fn run(
         if !real {
             ax::remember_windows(pid);
         }
-        let begun = hands.begin(i, step);
+        let begun = hands.begin(step);
         let may_go = begun.is_ok();
         let begun = begun.and_then(|b| hands.place_window(&mut window).map(|()| b));
         if let (true, Some((rect, texts)), Some(p)) = (acted, &pictured, point_of(step)) {
@@ -3159,8 +3163,7 @@ mod tests {
             ..Default::default()
         }
     }
-    /// The same with this in the focus and at every point. The question before the steps
-    /// has left out the second one.
+    /// The same with this in the focus and at every point.
     fn with_focus(
         view: View,
         asks: Asks,
@@ -3187,7 +3190,6 @@ mod tests {
             areas: &|| Ok(areas.clone()),
             behind: false,
             typed: Cell::new(false),
-            opens: &[1],
             unasked: Cell::new(false),
             filled: Filled::default(),
             moves: Cell::new(true),
@@ -3223,14 +3225,11 @@ mod tests {
         let press: Step = serde_json::from_value(json!({"press": "OK"})).unwrap();
         // Steps take a `Begun` and points a `Spot`, which only the checks give.
         with_hands(asking, &|_| panic!("asked"), |hands| {
-            assert_eq!(
-                hands.begin(0, &press).err().as_deref(),
-                Some(window::QUESTION)
-            );
+            assert_eq!(hands.begin(&press).err().as_deref(), Some(window::QUESTION));
             assert!(hands.page_point((50.0, 50.0)).is_err());
         });
         with_hands(shop, &|_| panic!("asked"), |hands| {
-            assert!(hands.begin(0, &press).is_ok());
+            assert!(hands.begin(&press).is_ok());
             assert_eq!(hands.page_point((50.0, 50.0)).unwrap().at(), (50.0, 50.0));
             assert_eq!(hands.page_point((5.0, 5.0)).unwrap_err(), window::FRAME);
             let own = hands.pid;
@@ -3288,11 +3287,11 @@ mod tests {
         let enter: Step = serde_json::from_value(json!({"key": "return"})).unwrap();
         with_focus(shop(), &asks, &|| Some(field.clone()), |hands| {
             hands.web.as_ref().unwrap().typed.set(true);
-            for (i, questions) in [(0, 0), (1, 1), (2, 1)] {
-                hands.begin(i, &enter).unwrap();
+            for (step, questions) in [(&enter, 0), (&Step::Open, 1), (&enter, 1)] {
+                hands.begin(step).unwrap();
                 let key = Pressed::of_keys(&keys::parse("return").unwrap());
                 hands.page_key(key, || {}).unwrap();
-                assert_eq!(asked.borrow().len(), questions, "step {i}");
+                assert_eq!(asked.borrow().len(), questions, "{step:?}");
             }
         });
         assert_eq!(asked.into_inner(), [window::Wish::Return("Message".into())]);

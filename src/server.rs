@@ -314,7 +314,7 @@ async fn allow_app(
 }
 
 /// Asks for the sites that a window of Chrome shows, before anything is done there. The
-/// answer is which steps open what the address bar holds then.
+/// answer is the steps, see `window::allow`.
 async fn allow_window(
     state: &State,
     told: &Told,
@@ -322,7 +322,7 @@ async fn allow_window(
     window: Option<String>,
     steps: Option<Vec<Step>>,
     ticket: u64,
-) -> Result<Vec<usize>, String> {
+) -> Result<Option<Vec<Step>>, String> {
     let (allowed, ask) = (told.allowed.clone(), state.ask.clone());
     let (pid, bundle) = (app.pid, app.bundle.clone());
     let work = move || {
@@ -334,7 +334,7 @@ async fn allow_window(
             allowed.renew(ticket);
             allowed.all = consent::allow_all();
             let is_bar = |name: &str| ax::means_bar(pid, name);
-            window::allow(&mut allowed, &ask, &bundle, &view, steps.as_deref(), is_bar)
+            window::allow(&mut allowed, &ask, &bundle, &view, steps, is_bar)
         })
     };
     tokio::task::spawn_blocking(work)
@@ -546,13 +546,13 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     }
     let receivers = receivers.into_iter().map(|(n, a)| (n, a.pid)).collect();
     let is_chrome = window::is_chrome(&app.bundle);
-    let mut asked = window::Asked::default();
-    if is_chrome {
-        asked.opens =
-            allow_window(state, told, &app, window.clone(), steps.clone(), ticket).await?;
-    }
+    let steps = match is_chrome {
+        true => allow_window(state, told, &app, window.clone(), steps, ticket).await?,
+        false => steps,
+    };
+    let mut text_focused = false;
     if let Some(steps) = &steps {
-        let text_focused = {
+        text_focused = {
             let pid = app.pid;
             tokio::task::spawn_blocking(move || {
                 autoreleasepool(|_| ax::focus_in(pid) == ax::Focus::Text)
@@ -562,8 +562,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                 // That window may have its focus elsewhere.
                 || window.is_some()
         };
-        asked.text_focused = text_focused;
-        let risky = policy::risky_steps(steps, text_focused, &asked.opens);
+        let risky = policy::risky_steps(steps, text_focused);
         if !allow_all && !risky.is_empty() {
             let mut list = risky.join("\n");
             if list.chars().count() > 400 {
@@ -676,7 +675,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             let mut result = match steps {
                 None => hands::look(pid, positions, Instant::now(), pages),
                 Some(steps) => {
-                    let web = pages.map(|pages| (pages, &asks as window::Asks, &asked));
+                    let web = pages.map(|pages| (pages, &asks as window::Asks, text_focused));
                     hands::run(pid, &steps, positions, front, receivers, ticket, web)
                 }
             }?;

@@ -777,9 +777,12 @@ impl<'a> Run<'a> {
             Step::WaitText(text) => self.wait_text(text),
             Step::WaitMs(n) => self.listen(Duration::from_millis(*n)),
             Step::Go(address) => self.go_to(address),
-            Step::Menu(_) | Step::Drag(_) | Step::Move(_) | Step::DragTo(_) | Step::TypeRing(_) => {
-                Err("This does not work in a tab.".into())
-            }
+            Step::Menu(_)
+            | Step::Drag(_)
+            | Step::Move(_)
+            | Step::DragTo(_)
+            | Step::TypeRing(_)
+            | Step::Open => Err("This does not work in a tab.".into()),
         }
     }
     /// Says how far it came.
