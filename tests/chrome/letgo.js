@@ -18,7 +18,7 @@ export default async ({ agent, devtools, downloads, inWorker, ok, page, site, sl
     tab = String(opened.tab);
     mine = (await ids()).find(id => !before.includes(id));
   };
-  const LET_GO = /Chrome let the tab go, for example because another extension has put a frame into the page\./;
+  const LET_GO = /Chrome let the tab go\. .* another extension has put a frame into it\./;
   const folder = path.join(downloads, '..', 'x');
   fs.mkdirSync(folder);
   fs.writeFileSync(`${folder}/manifest.json`, JSON.stringify({
@@ -48,4 +48,5 @@ export default async ({ agent, devtools, downloads, inWorker, ok, page, site, sl
     const without = await agent.call('look', { tab });
     ok('and without it all works', without.title === 'Wants', without);
   }
+  await devtools('Extensions.uninstall', { id });
 };

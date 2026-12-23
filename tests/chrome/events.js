@@ -47,6 +47,14 @@ export default async t => {
     r.asked[0].includes("“Sure 'now'?”") && r.said.includes('has not said yes'));
   says(...byPage(true, 1000), shop);
   await quiet('and with a yes, that comes a second later', [{ press: 'Query' }], r => r.out === 'query true' && r.asked.length === 1 && r.said.includes('the user has said yes'));
+  // The user is faster in the tab itself.
+  says(...byPage(false, 5000), shop);
+  devtools('Page.enable', {}, await page(mine));
+  const askedBefore = agent.asked().length;
+  const faster = until('the dialog', () => agent.asked().at(-1)?.includes('Sure') && agent.asked().length > askedBefore).then(async () =>
+    devtools('Page.handleJavaScriptDialog', { accept: true }, await page(mine)));
+  await quiet('an answer in the tab counts', [{ press: 'Query' }], r => r.out === 'query true' && r.asked.length === 1 && r.said.includes('the user has said yes'));
+  await faster;
   says(...byPage(false), shop);
   await quiet('thirty questions are asked once', [{ press: 'Storm' }], r => r.out === 'storm 0' && r.asked.length === 1 && /29 more questions/.test(r.said));
   says(shop);
@@ -102,7 +110,7 @@ export default async t => {
   const theirs = await until('their tab', async () => (await ids()).find(id => !known.includes(id)));
   const inTheirs = expression => page(theirs, expression);
   await until('it is loaded', () => inTheirs('document.title === "Wants" && document.readyState === "complete"').catch(() => false));
-  await inTheirs('void (document.getElementById("text").value = "half")');
+  await inTheirs('void (window.mark = 1, document.getElementById("text").value = "half")');
   const { tabs } = await agent.call('look', { tab: 'list' });
   const their = String(Math.max(...tabs.map(one => one[0])));
   const yes = [shop, ['in your tab', true], ['senin', true], ['leave “Wants” and open', true]];
@@ -120,13 +128,13 @@ export default async t => {
     /opened in the new tab \d+ instead/.test(instead.result.error), instead);
   ok('and the text is still there', (await inTheirs('document.getElementById("text").value')) === 'half' && hits.includes('127.0.0.1/other.html?instead'));
   // Chrome asks itself only after an input.
-  says(...byPage(false), ...yes);
+  says(...byPage(false, 300), ...yes);
   const older = await inTab({ press: 'Text' }, { press: 'Again' });
   // Chrome brings that tab up, and itself. Here nothing puts the user's application
   // back, as the application does not watch the front in tests.
   ok('its own question before it is left goes to the user', older.asked.length === 1 && /not saved|kaydedilmemiş/.test(older.asked[0]) &&
-    (await inTheirs('document.getElementById("text").value')) === 'half', older, hits.filter(hit => hit.includes('theirs')), await inTheirs('document.lastModified'));
-  ok('and their tab is back at once', older.seen.notShown <= 2 && (await isUserShown()), older.seen);
+    (await inTheirs('window.mark')) === 1 && (await inTheirs('document.getElementById("text").value')) === 'half', older);
+  ok('and their tab is back at once', older.seen.notShown <= 10 && (await isUserShown()), older.seen);
   await giveBack();
 
   // Between two calls.

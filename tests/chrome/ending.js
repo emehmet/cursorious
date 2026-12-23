@@ -58,6 +58,28 @@ export default async t => {
   }
   ok('no end loses the text of a page that is leaving', !lost.length && byChrome < 15, lost, byChrome);
 
+  // A page that is busy hears late that its guard is off.
+  const left = [];
+  for (const end of ['idle', 'release', 'stop']) {
+    for (const busy of [500, 1500]) {
+      app.lines.length = 0;
+      hits.length = 0;
+      await app.ask('attach', { tab });
+      await page(tab, 'sessionStorage.asked = ""');
+      page(tab, `(() => { for (const end = Date.now() + ${busy}; Date.now() < end; ); document.getElementById("leave").click(); })()`).catch(() => {});
+      await sleep(100);
+      if (end === 'stop') app.stop++;
+      await app.ask(end, { tab });
+      await sleep(300);
+      if ((await text(tab)) === 'half' && !seen('127.0.0.1/other.html')) continue;
+      if (!(await isAsked())) left.push([end, busy]);
+      await app.ask('attach', { tab });
+      await load(tab, `${site}/unsaved.html`);
+      await write(tab);
+    }
+  }
+  ok('nor does one while the page is busy', !left.length, left);
+
   await app.ask('attach', { tab });
   hits.length = 0;
   const going = app.ask('go', { tab, url: `${site}/other.html` }).catch(e => e.message);

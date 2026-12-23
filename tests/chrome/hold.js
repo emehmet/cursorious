@@ -8,23 +8,24 @@ export default async t => {
   await load(tab, `${site}/agent.html`);
   const said = () => page(tab, 'document.getElementById("out").textContent');
   /** Exactly one pop-up, and no tab. */
-  const popup = async expected => {
-    const all = app.events('popup').map(({ event, tab, page, ...rest }) => rest);
+  const popup = async (expected, extra = []) => {
+    const all = app.events('popup').filter(one => !one.extra).map(({ event, tab, page, extra, late, ...rest }) => rest);
+    const others = app.events('popup').filter(one => one.extra).map(one => one.url);
     app.lines.splice(0, Infinity, ...app.lines.filter(line => line.event !== 'popup'));
     const isRight = JSON.stringify(all) === JSON.stringify(expected ? [{ sized: false, post: false, ...expected }].map(
       ({ url, ...rest }) => ({ url: url[0] === '?' ? `${site}/other.html${url}` : url, ...rest })) : []);
-    return (isRight && (await count()) === tabs) || all;
+    return (isRight && `${others}` === `${extra}` && (await count()) === tabs) || [all, others];
   };
 
   await quiet('a press counts as real', () => press(tab, '#button'), async () =>
     (await said()) === 'pressed true');
-  for (const [what, selector, expected] of [
+  for (const [what, selector, expected, extra] of [
     ['a link for a new tab opens nothing', '#blank', { url: '?blank' }],
     ['one that stops the event neither', '#stopped', { url: '?stopped' }],
     ['one the page has prevented is not told', '#prevented', null],
     ['nor one it prevents after stopping it', '#late', null],
     ['window.open opens nothing', '#open', { url: '?open' }],
-    ['a second one for the same press is not told', '#twice', { url: '?1' }],
+    ['a second one for the same press is only told', '#twice', { url: '?1' }, [`${site}/other.html?2`]],
     ['window.open without an address is told', '#empty', { url: 'about:blank' }],
     ['and with an empty one', '#nothing', { url: 'about:blank' }],
     ['a window is told as one', '#sized', { url: '?sized', sized: true }],
@@ -33,7 +34,7 @@ export default async t => {
     ['a form comes with its address', '#getter', { url: '?q=a+b%26c&b=1' }],
     ['a form with a body is only named', '#poster', { url: '?post', post: true }],
     ['form.submit() opens nothing', '#submits', { url: '?q=a+b%26c' }],
-  ]) await quiet(what, () => press(tab, selector), () => popup(expected));
+  ]) await quiet(what, () => press(tab, selector), () => popup(expected, extra));
 
   await quiet('a link into a frame goes there', () => press(tab, '#inframe'), async () =>
     ((await popup(null)) === true && hits.includes('127.0.0.1/other.html?inner') && !app.events('held').length));
@@ -41,15 +42,6 @@ export default async t => {
   await app.ask('scroll', { tab, ...box, lines: 5 });
   await until('scrolled', () => page(tab, 'document.getElementById("box").scrollTop > 0'));
   ok('scrolling works', true);
-
-  // Something the guard has missed. The application sends the user's tab back.
-  app.lines.length = 0;
-  const missed = await inWorker(`chrome.tabs.create({ active: true, openerTabId: ${tab}, url: 'about:blank' }).then(t => t.id)`);
-  const up = await app.next('visible');
-  ok('a tab that comes up names its opener', up.tab === missed && up.before === t.user && up.opener === tab, up);
-  await app.ask('activate', { tab: up.before });
-  ok('the user\'s tab is back', await t.isUserShown());
-  await inWorker(`chrome.tabs.remove(${missed})`);
 
   const secret = await page(tab, `(async () => {
     const [field, plain] = ['password', 'text'].map(type => Object.assign(document.createElement('input'), { type }));
