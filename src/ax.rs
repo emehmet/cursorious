@@ -1811,8 +1811,7 @@ pub fn means_bar(pid: i32, name: &str) -> bool {
 pub fn page_areas(pid: i32, pages: Pages, closed: bool) -> Result<Areas, String> {
     let window = application(pid).and_then(|app| front_window(&app));
     let window = window.ok_or_else(|| no_window(pid))?;
-    let until = Instant::now() + Duration::from_millis(1500);
-    Areas::of(window, pages, closed, until)
+    Areas::of(window, pages, closed, Duration::from_millis(1500))
 }
 
 /// Reads the front window of one application without bringing it forward. `pages`:

@@ -631,24 +631,22 @@ pub struct Areas {
 pub struct Closed {
     role: String,
     place: Rect,
-    /// It holds as much text as fits there, which the title of a frame seldom does.
-    is_text: bool,
 }
 impl Closed {
     /// Every one takes a moment, and a page has many icons and short labels. So those are
     /// left out where hardly more than a few words fit, whatever their shape is.
     const SMALL: f64 = 4000.0;
-    /// Letters of 26 points need as much each.
-    const LETTER: f64 = 400.0;
     fn of<N: Node>(node: &N, role: &str) -> Option<Self> {
         let place = node.place()?;
-        let size = place.w * place.h;
-        let fills = |text: String| text.trim().chars().count() as f64 * Self::LETTER >= size;
-        (size > Self::SMALL).then(|| Closed {
+        (place.w * place.h > Self::SMALL).then(|| Closed {
             role: role.into(),
             place,
-            is_text: role == "AXStaticText" && fills(node.text()),
         })
+    }
+    /// Why there is no picture with it.
+    fn undecided(&self) -> String {
+        let (role, Rect { w, h, .. }) = (self.role.trim_start_matches("AX"), self.place);
+        format!("Something in the page could not be told from a frame of another site, as a point in its middle reached something else: {role}, {w:.0} x {h:.0} points. So no picture was made.")
     }
 }
 /// Looks into those by a point, before and after a picture shows them. `at`: what the
@@ -671,8 +669,8 @@ fn look_into(
                 false => Err(FRAME_IN_PICTURE.to_string()),
             }
         };
-        // Between two lines or on a link a point reaches something else than the text.
-        if closed.is_text {
+        // The middle of a text is often a gap between two lines or a link in it.
+        if closed.role == "AXStaticText" {
             look()?;
             continue;
         }
@@ -682,7 +680,7 @@ fn look_into(
             if Instant::now() >= until {
                 break;
             }
-            let now = look()?.ok_or(UNDECIDED)?;
+            let now = look()?.ok_or_else(|| closed.undecided())?;
             is_firm = last.as_ref() == Some(&now);
             last = Some(now);
             if is_firm {
@@ -696,7 +694,7 @@ fn look_into(
             is_same && l.is_whole && !l.around.is_empty()
         });
         if !is_firm || !is_itself {
-            return Err(UNDECIDED.into());
+            return Err(closed.undecided());
         }
     }
     Ok(())
@@ -742,13 +740,16 @@ pub fn picture<T>(
 
 impl Areas {
     /// Looks through a window. It reads nothing else, so it gets further in a large page
-    /// than a whole reading. `closed`: also for those.
+    /// than a whole reading. `closed`: also for those. `most`: the time for it, and once
+    /// more for the places of the texts, which are most of a page.
     pub fn of<N: Node>(
         window: N,
         pages: Pages,
         closed: bool,
-        until: Instant,
+        most: Duration,
     ) -> Result<Self, String> {
+        let until = Instant::now() + most;
+        let mut texts = Vec::new();
         let mut filter = Filter::new(pages);
         let mut queue = std::collections::VecDeque::from([(window, false)]);
         let mut areas = Areas {
@@ -759,7 +760,7 @@ impl Areas {
         let mut visited = 0;
         while let Some((node, in_page)) = queue.pop_front() {
             visited += 1;
-            if visited > 20_000 || Instant::now() > until {
+            if visited > 20_000 || Instant::now() >= until {
                 areas.is_all = false;
                 break;
             }
@@ -767,7 +768,8 @@ impl Areas {
             let Ok((node, in_page)) = filter.enter(node, &role, in_page) else {
                 continue;
             };
-            if role == "AXStaticText" && areas.closed.is_none() {
+            if role == "AXStaticText" {
+                texts.extend(in_page.then_some(node));
                 continue;
             }
             let inner = node.inner();
@@ -779,6 +781,16 @@ impl Areas {
                 closed.extend(Closed::of(&node, &role));
             }
             queue.extend(inner.into_iter().map(|n| (n, in_page)));
+        }
+        if let Some(closed) = &mut areas.closed {
+            let until = Instant::now() + most;
+            for text in texts {
+                if Instant::now() >= until {
+                    areas.is_all = false;
+                    break;
+                }
+                closed.extend(Closed::of(&text, "AXStaticText"));
+            }
         }
         if let Some(problem) = filter.problem() {
             return Err(problem);
@@ -1708,6 +1720,10 @@ mod tests {
         inner: Vec<Fake>,
         outer: Option<Box<Fake>>,
     }
+    thread_local! {
+        /// Whose children and place were asked for.
+        static ASKED: RefCell<Vec<(&'static str, &'static str)>> = const { RefCell::new(vec![]) };
+    }
     impl Node for Fake {
         fn role(&self) -> String {
             self.role.into()
@@ -1722,9 +1738,12 @@ mod tests {
             self.address.map(String::from)
         }
         fn inner(&self) -> Vec<Self> {
+            ASKED.with_borrow_mut(|a| a.push((self.role, "inner")));
             self.inner.clone()
         }
         fn place(&self) -> Option<Rect> {
+            ASKED.with_borrow_mut(|a| a.push((self.role, "place")));
+            sleep(Duration::from_millis(30 * u64::from(self.name == "slow")));
             self.place
         }
         fn name(&self) -> String {
@@ -2197,8 +2216,8 @@ mod tests {
     fn sight(inside: Vec<Fake>) -> Result<Sight, String> {
         let page = at(0.0, 300.0, 900.0, 500.0, page(SHOP, inside));
         let whole = rect(0.0, 0.0, 900.0, 800.0);
-        let until = Instant::now() + Duration::from_secs(5);
-        let areas = Areas::of(window(vec![page]), &only_shop, true, until)?;
+        let most = Duration::from_secs(5);
+        let areas = Areas::of(window(vec![page]), &only_shop, true, most)?;
         Sight::of(&areas, false, whole)
     }
     type At<'a> = &'a dyn Fn((f64, f64)) -> Option<Element>;
@@ -2219,6 +2238,7 @@ mod tests {
         assert_eq!(taken, Ok(1));
         assert!(points.borrow().iter().all(|p| *p == (212.0, 382.0)));
         let refused = |at: At| photo(&inside, at).unwrap_err();
+        let undecided = sight(inside.to_vec()).unwrap().closed[0].0.undecided();
         assert_eq!(refused(&|_| Some(foreign.clone())), FRAME_IN_PICTURE);
         // The first answer may be from before the page was asked. In the second round
         // the frame has gone to another site while the picture was made.
@@ -2255,16 +2275,17 @@ mod tests {
             ..itself.clone()
         };
         for other in [label, same_kind, same_place, outside, partly] {
-            assert_eq!(refused(&|_| Some(other.clone())), UNDECIDED, "{other:?}");
+            assert_eq!(refused(&|_| Some(other.clone())), undecided, "{other:?}");
         }
-        assert_eq!(refused(&|_| None), UNDECIDED, "another window");
+        assert_eq!(refused(&|_| None), undecided, "another window");
         let changing = |_| {
             Some(Element {
                 name: turn.replace(turn.get() + 1).to_string(),
                 ..itself.clone()
             })
         };
-        assert_eq!(refused(&changing), UNDECIDED);
+        assert_eq!(refused(&changing), undecided);
+        assert!(undecided.contains("Button, 404 x 124 points"));
         // More of them than there is time for.
         let closed = sight(inside.to_vec()).unwrap().closed;
         let late = look_into(
@@ -2293,30 +2314,43 @@ mod tests {
         }
         // A frame in it is found as one.
         let frame = at(10.0, 320.0, 404.0, 124.0, page(BANK, vec![]));
-        for role in ["AXStaticText", "AXGroup"] {
-            let error = sight(vec![node(role, "", vec![frame.clone()])]).unwrap_err();
-            assert_eq!(error, FRAME_IN_PICTURE, "{role}");
-        }
+        let error = sight(vec![node("AXGroup", "", vec![frame])]).unwrap_err();
+        assert_eq!(error, FRAME_IN_PICTURE);
+    }
+
+    #[test]
+    fn the_texts_of_a_page_take_no_time_from_looking_through_it() {
+        // Most of a page are texts, and every question about one takes a moment.
+        let row = |y| {
+            let text = at(10.0, y, 404.0, 30.0, node("AXStaticText", "", vec![]));
+            node("AXGroup", "", vec![text, node("AXButton", "", vec![])])
+        };
+        ASKED.take();
+        assert_eq!(sight(vec![row(320.0), row(360.0)]).unwrap().closed.len(), 2);
+        let asked = ASKED.take();
+        let is_text = |(role, _): &&(&str, &str)| *role == "AXStaticText";
+        // Only for their place, and only once everything else is known.
+        let of_texts: Vec<_> = asked.iter().filter(is_text).map(|a| a.1).collect();
+        assert_eq!(of_texts, ["place"; 2]);
+        let first = asked.iter().position(|a| is_text(&a)).unwrap();
+        assert!(asked[first..].iter().all(|(_, what)| *what != "inner"));
     }
 
     #[test]
     fn a_text_need_not_be_reached_itself_to_be_in_a_picture() {
-        let text = |text| Fake {
-            text,
-            ..at(10.0, 320.0, 404.0, 124.0, node("AXStaticText", "", vec![]))
-        };
+        // Such as a few words between two links that go on in the next line, so that their
+        // place is as wide as the whole paragraph. Its middle is a gap or a link.
+        let words = [Fake {
+            text: "and then",
+            ..at(10.0, 320.0, 804.0, 48.0, node("AXStaticText", "", vec![]))
+        }];
         let link = Some(control("AXLink", "more", &[SHOP]));
-        let long = "A paragraph as they are on most pages, whose lines have gaps between them, \
-                    and links in the middle that a point may reach instead of it.";
-        assert_eq!(photo(&[text(long)], &|_| link.clone()), Ok(1));
-        assert_eq!(photo(&[text(long)], &|_| None), Ok(1));
+        assert_eq!(photo(&words, &|_| link.clone()), Ok(1));
+        assert_eq!(photo(&words, &|_| None), Ok(1));
         // It may be the title of a frame all the same.
         let foreign = Some(control("AXStaticText", "B", &[BANK, SHOP]));
-        let error = photo(&[text(long)], &|_| foreign.clone()).unwrap_err();
+        let error = photo(&words, &|_| foreign.clone()).unwrap_err();
         assert_eq!(error, FRAME_IN_PICTURE);
-        // Too little for that place.
-        let error = photo(&[text("Harmless")], &|_| link.clone()).unwrap_err();
-        assert_eq!(error, UNDECIDED);
     }
 
     #[test]
@@ -2345,13 +2379,17 @@ mod tests {
 
     #[test]
     fn a_look_that_takes_too_long_is_not_complete() {
+        let slow = node("AXStaticText", "slow", vec![]);
+        let texts = window(vec![page(SHOP, vec![slow.clone(), slow])]);
+        let most = Duration::from_millis(25);
+        assert!(!Areas::of(texts, &only_shop, true, most).unwrap().is_all);
         let page = || window(vec![page_below()]);
-        let look = |until| Areas::of(page(), &only_shop, false, until).unwrap();
-        assert!(look(Instant::now() + Duration::from_secs(5)).is_all);
-        let late = look(Instant::now());
+        let look = |most| Areas::of(page(), &only_shop, false, most).unwrap();
+        assert!(look(Duration::from_secs(5)).is_all);
+        let late = look(Duration::ZERO);
         assert!(!late.is_all);
         // Nor is it enough for a picture without a look for what may be a frame.
-        let quick = look(Instant::now() + Duration::from_secs(5));
+        let quick = look(Duration::from_secs(5));
         let whole = rect(0.0, 0.0, 900.0, 800.0);
         assert_eq!(Sight::of(&quick, false, whole).unwrap_err(), UNDECIDED);
     }
