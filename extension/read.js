@@ -15,16 +15,19 @@ const LONGEST_NAME = 300;
 const SHOWN_NAME = 160;
 const LONGEST_TEXT = 4100;
 const LONGEST_ADDRESS = 8000;
-/** More secret fields than this in one frame, and it is not read. */
+/** More secret fields than this in one frame, and nothing is read. */
 const MOST_SECRETS = 500;
 const TOO_MANY = 'Too many secret fields.';
 /**
  * Nothing else runs while secrets are taken out of all texts, not even a stop.
- * Measured: with these limits that is over within half a second.
+ * So there is a limit for what the secrets hold together and for what is looked
+ * through, and above it nothing is read. The time depends on these two only.
+ * Measured just below both: a quarter of a second at worst.
  */
-const MOST_STRINGS = 1000;
-const MOST_CHARACTERS = 100_000;
-const MOST_WORK = 3e8;
+const MOST_CHARACTERS = 50_000;
+const MOST_WORK = 2_500_000;
+/** So much more of a text is looked through than can be shown. */
+const SPARE = 1000;
 /** A shorter secret is part of too many words. */
 const SHORTEST_SECRET = 4;
 const MASK = '-webkit-text-security';
@@ -70,7 +73,7 @@ function valueOf(node, role) {
 
 const isTyped = (tag, type) =>
   /^textarea$/i.test(tag) ||
-  (/^input$/i.test(tag) && !/^(checkbox|radio|button|submit|reset|image|file|range|color)$/i.test(type));
+  (/^input$/i.test(tag) && !/^(checkbox|radio|button|submit|reset|image|file|range|color|hidden)$/i.test(type));
 
 /** The guard knows these as well, but it runs in the page and can be hindered. */
 const SECRET_KIND = /(^|\s)(current-password|new-password|one-time-code|cc-\S+)(\s|$)/i;
@@ -116,30 +119,87 @@ export function boxesOf({ documents, strings }, frame, place, ratio, marked) {
   return boxes;
 }
 
-const isTooMuch = secrets =>
-  secrets.size > MOST_STRINGS || [...secrets].reduce((sum, secret) => sum + secret.length, 0) > MOST_CHARACTERS;
-
-/** What the secret fields of one frame contain, as it may be written elsewhere. */
+/** What the secret fields of one frame contain. */
 function secretsOf(nodes, boxes) {
   const secrets = new Set();
-  const add = content => {
-    const whole = text(content).toWellFormed();
-    if (whole.length > MOST_CHARACTERS) throw new Error(TOO_MANY);
-    for (const part of [whole, ...whole.split('\n')]) {
-      const plain = part.trim().replace(/\s+/g, ' ');
-      if ([...plain].length >= SHORTEST_SECRET) secrets.add(part).add(plain);
-    }
-    if (secrets.size > MOST_STRINGS) throw new Error(TOO_MANY);
-  };
+  const add = content => secrets.add(text(content).toWellFormed());
   for (const { secret, contents } of boxes.values()) if (secret) contents.forEach(add);
   // It may have been typed since the snapshot.
   for (const node of nodes) if (boxes.get(node.backendDOMNodeId)?.secret) add(node.value?.value);
-  if (isTooMuch(secrets)) throw new Error(TOO_MANY);
   return secrets;
+}
+const allSecrets = (ax, boxes) =>
+  [...ax].reduce((all, [frame, nodes]) => all.union(secretsOf(nodes, boxes.get(frame))), new Set());
+
+/** How a secret may be written elsewhere, apart from the encodings of an address. */
+function formsOf(secret) {
+  const forms = [];
+  for (const part of new Set([secret, secret.replaceAll('\n', '\r\n'), ...secret.split('\n')])) {
+    const plain = part.trim().replace(/\s+/g, ' ');
+    if ([...plain].length >= SHORTEST_SECRET) forms.push(part, plain);
+  }
+  return forms;
+}
+
+/**
+ * Finds all of many words in one pass (Aho and Corasick), so that neither their
+ * number nor their length nor what they have in common makes it slower.
+ */
+function finder(words) {
+  // Every node stands for the beginning of a word, by its length in `depth`.
+  const [depth, longest, back] = [[0], [0], [0]];
+  const next = new Map();
+  const key = (node, unit) => node * 65536 + unit;
+  const levels = [];
+  for (const word of words) {
+    let node = 0;
+    for (let i = 0; i < word.length; i++) {
+      const unit = word.charCodeAt(i);
+      let to = next.get(key(node, unit));
+      if (to === undefined) {
+        to = depth.push(i + 1) - 1;
+        longest.push(0);
+        back.push(0);
+        next.set(key(node, unit), to);
+        (levels[i] ??= []).push([node, unit, to]);
+      }
+      node = to;
+    }
+    longest[node] = word.length;
+  }
+  const step = (from, unit) => {
+    for (let node = from; ; node = back[node]) {
+      const to = next.get(key(node, unit));
+      if (to !== undefined) return to;
+      if (!node) return 0;
+    }
+  };
+  // `back` leads to the longest other beginning a node ends with.
+  for (const [node, unit, to] of levels.slice(1).flat()) {
+    back[to] = step(back[node], unit);
+    longest[to] ||= longest[back[to]];
+  }
+  /** Calls `found` with every place that is part of a word. `isCut`: one may go on behind the end. */
+  return (string, isCut, found) => {
+    const starts = new Array(string.length);
+    let node = 0;
+    for (let i = 0; i < string.length; i++) {
+      node = step(node, string.charCodeAt(i));
+      starts[i] = i + 1 - longest[node];
+    }
+    if (isCut && string.length) starts[string.length - 1] = string.length - Math.max(depth[node], longest[node]);
+    // From the end, so that every place is looked at once, however long the words are.
+    let from = Infinity;
+    for (let i = string.length - 1; i >= 0; i--) {
+      from = Math.min(from, starts[i]);
+      if (from <= i) found(i);
+    }
+  };
 }
 
 /** One character of an address, however it is written, or any single one. */
 const WRITTEN = /%[0-7][\da-f]|%[cd][\da-f]%[89ab][\da-f]|%e[\da-f](?:%[89ab][\da-f]){2}|%f[0-7](?:%[89ab][\da-f]){3}|[^]/gi;
+const LONGEST_WRITTEN = 12;
 function decode(written) {
   try {
     return written.length > 1 ? decodeURIComponent(written) : written;
@@ -147,42 +207,62 @@ function decode(written) {
     return written;
   }
 }
-/** `plus` is what a plus stands for. In a form it is a space. */
-function hideEncoded(string, secrets, plus) {
-  const parts = string.match(WRITTEN) ?? [];
-  const at = [];
+/** The first characters of an address, and where each of them is written. `plus` is what a plus stands for. */
+function readAddress(string, length, plus) {
+  const [begins, ends] = [[], []];
   let plain = '';
-  parts.forEach((part, i) => {
+  let at = 0;
+  for (const part of string.slice(0, length + LONGEST_WRITTEN).match(WRITTEN) ?? []) {
+    if (at >= length) break;
     const one = part === '+' ? plus : decode(part);
-    for (let unit = 0; unit < one.length; unit++) at.push(i);
-    plain += one;
-  });
-  for (const secret of secrets) {
-    for (let i = plain.indexOf(secret); i >= 0; i = plain.indexOf(secret, i + secret.length)) {
-      parts.fill('', at[i], at[i + secret.length - 1] + 1);
-      parts[at[i]] = HIDDEN;
+    for (let unit = 0; unit < one.length; unit++) {
+      begins.push(at);
+      ends.push(at + part.length);
     }
+    plain += one;
+    at += part.length;
   }
-  return parts.join('');
+  return { plain, begins, ends };
 }
 
-/** A single character at first, or the word itself could be taken for a secret. */
-const HIDDEN = '\0';
-/** Takes the secrets out of any other text. `cost` says about how much work that is. */
+/**
+ * Gives `hide(string, longest)`, which takes the secrets out and then cuts. All
+ * places are found in the text as it is before any is replaced, or the rest of a
+ * secret that contains another one would stay.
+ */
 function hiding(secrets) {
-  // One may contain another.
-  const all = [...secrets].sort((a, b) => b.length - a.length);
-  const hide = string => {
-    if (!all.length) return string;
-    let left = all.reduce((rest, secret) => rest.replaceAll(secret, HIDDEN), string);
-    if (/[%+]/.test(left)) left = hideEncoded(hideEncoded(left, all, ' '), all, '+');
-    return left.replaceAll(HIDDEN, '[hidden]');
+  let sum = 0;
+  for (const secret of secrets) sum += secret.length;
+  if (sum > MOST_CHARACTERS) throw new Error(TOO_MANY);
+  const words = [...secrets].flatMap(formsOf);
+  if (!words.length) return cut;
+  const find = finder(words);
+  let work = 0;
+  return (string, longest) => {
+    // What is hidden makes room for what follows, but not without end.
+    const length = Math.min(string.length, longest + SPARE);
+    const isCut = length < string.length;
+    const isHidden = new Uint8Array(length + LONGEST_WRITTEN);
+    const seen = string.slice(0, length);
+    const spend = () => {
+      work += length;
+      if (work > MOST_WORK) throw new Error(TOO_MANY);
+    };
+    spend();
+    find(seen, isCut, i => (isHidden[i] = 1));
+    for (const plus of /[%+]/.test(seen) ? [' ', '+'] : []) {
+      spend();
+      const { plain, begins, ends } = readAddress(string, length, plus);
+      find(plain, isCut, i => isHidden.fill(1, begins[i], ends[i]));
+    }
+    let left = '';
+    for (let from = 0, to; from < length; from = to) {
+      for (to = from; to < length && isHidden[to] === isHidden[from]; to++);
+      left += isHidden[from] ? '[hidden]' : seen.slice(from, to);
+    }
+    return cut(left, longest);
   };
-  return { hide, cost: string => (all.length ? string.length * (all.length + 50) : 0) };
 }
-
-const allSecrets = (ax, boxes) =>
-  [...ax].reduce((all, [frame, nodes]) => all.union(secretsOf(nodes, boxes.get(frame))), new Set());
 
 const isIn = ([x, y, width, height], [left, top, w, h]) =>
   width > 0 && height > 0 && x < left + w && y < top + h && x + width > left && y + height > top;
@@ -192,7 +272,7 @@ const isIn = ([x, y, width, height], [left, top, w, h]) =>
  * `boxesOf` and `view` what can be seen in the page's view, each by frame.
  * What is in view comes first.
  */
-export function compact(ax, boxes, view, limits, secrets = allSecrets(ax, boxes)) {
+export function compact(ax, boxes, view, limits, hide = hiding(allSecrets(ax, boxes))) {
   const found = { controls: [], texts: [], areas: [] };
   for (const [frame, nodes] of ax) {
     const known = boxes.get(frame);
@@ -222,7 +302,7 @@ export function compact(ax, boxes, view, limits, secrets = allSecrets(ax, boxes)
           around = item;
         } else if (!box.secret && name) {
           if (item.role === 'StaticText') {
-            const said = [inside?.name.slice(0, SHOWN_NAME), inside?.value];
+            const said = [inside?.name, inside?.value].map(one => one?.slice(0, SHOWN_NAME));
             if (!said.some(one => one?.includes(name))) add(found.texts);
           } else if (AREAS.has(item.role)) add(found.areas);
         }
@@ -236,22 +316,16 @@ export function compact(ax, boxes, view, limits, secrets = allSecrets(ax, boxes)
     }
   }
 
-  const { hide, cost } = hiding(secrets);
   let leftOut = 0;
-  let work = 0;
   const take = (list, most, characters = Infinity) => {
     const taken = [];
     let room = characters;
     for (const { item } of [...list.filter(one => one.isSeen), ...list.filter(one => !one.isSeen)]) {
       if (taken.length >= most) break;
-      // Only a page with endless names has so much to look through.
-      const more = cost(item.name) + cost(item.value ?? '');
-      if (work + more > MOST_WORK) continue;
-      work += more;
-      const name = cut(hide(item.name), item.role === 'StaticText' ? LONGEST_TEXT : LONGEST_NAME);
+      const name = hide(item.name, item.role === 'StaticText' ? LONGEST_TEXT : LONGEST_NAME);
       room -= name.length;
       if (room < 0) break;
-      taken.push({ ...item, name, value: item.value === null ? null : cut(hide(item.value), LONGEST_NAME) });
+      taken.push({ ...item, name, value: item.value === null ? null : hide(item.value, LONGEST_NAME) });
     }
     leftOut += list.length - taken.length;
     return taken;
@@ -375,8 +449,8 @@ export async function read({ tab, sites, stop }) {
     title: cut(title, LONGEST_NAME), url: addressOf(url), size: [0, 0], controls: [], texts: [],
     areas: [], frames: [{ site: (main ? siteOfFrame(main) : siteOf(url)) ?? 'unknown', read: false }], left_out: 0,
   };
-  // What is secret there is not known, so the title may still repeat it.
-  const noAnswer = { ...notRead, url: addressOf(withoutQuery(url)) };
+  // What is secret there is not known, and the title may repeat it or be the address.
+  const noAnswer = { ...notRead, title: siteOf(url) ?? '', url: addressOf(withoutQuery(url)) };
   if (!main) return noAnswer;
   if (!isAllowed(main)) return notRead;
 
@@ -403,7 +477,12 @@ export async function read({ tab, sites, stop }) {
   const page = isAlive && (await Promise.race([reading.get(main), late]));
   if (!page) return noAnswer;
   const soon = wait(FRAMES);
-  const rest = await Promise.all(others.map(frame => Promise.race([reading.get(frame)?.catch(() => null), soon])));
+  // Without what is secret in a frame it could stay readable elsewhere.
+  const orNull = error => {
+    if (error.message === TOO_MANY) throw error;
+    return null;
+  };
+  const rest = await Promise.all(others.map(frame => Promise.race([reading.get(frame)?.catch(orNull), soon])));
 
   // Another page may have come into a frame meanwhile, from another site too.
   const after = await Promise.race([frames(tab), wait(FRAMES)]);
@@ -412,24 +491,17 @@ export async function read({ tab, sites, stop }) {
   const isSame = ({ frame, loader, origin }) =>
     after.some(now => now.frame === frame && now.loader === loader && now.origin === origin);
   if (!isSame(main)) throw new Error('The page changed while it was read. Look again.');
-  const parts = [];
-  let secrets = new Set();
-  for (const part of [page, ...rest.filter(part => part && isSame(part.frame))]) {
-    const more = secrets.union(part.secrets);
-    // One frame may have few enough and all of them too many.
-    if (isTooMuch(more)) continue;
-    secrets = more;
-    parts.push(part);
-  }
+  const known = [page, ...rest.filter(Boolean)];
+  const hide = hiding(known.reduce((all, part) => all.union(part.secrets), new Set()));
+  const parts = known.filter(part => isSame(part.frame));
 
   const by = key => new Map(parts.map(part => [part.frame.frame, part[key]]));
-  const { hide } = hiding(secrets);
   return {
     ...notRead,
-    title: cut(hide(title), LONGEST_NAME),
-    url: cut(hide(addressOf(url)), LONGEST_ADDRESS),
+    title: hide(title, LONGEST_NAME),
+    url: hide(addressOf(url), LONGEST_ADDRESS),
     size: (await view).size,
-    ...compact(by('nodes'), by('boxes'), by('seen'), LIMITS, secrets),
+    ...compact(by('nodes'), by('boxes'), by('seen'), LIMITS, hide),
     frames: others.map(frame => ({
       site: siteOfFrame(frame) ?? 'unknown', read: parts.some(part => part.frame === frame),
     })),

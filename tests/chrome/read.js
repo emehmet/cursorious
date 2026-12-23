@@ -117,6 +117,22 @@ export default async t => {
     return __cursorious.secrets().includes(field);
   })()`));
 
+  // Pages with an `Event` of their own, before the guard comes and after it.
+  const own = async (what, isKnown) => {
+    const { controls } = await read(site);
+    const [name, password] = ['Name', 'Password'].map(wanted => controls.find(c => c.name === wanted));
+    ok(what, password.secret && (isKnown ? name.value === 'Ada' : name.secret), controls);
+  };
+  await load(tab, `${site}/own.html`);
+  await own('a page may have an Event of its own', true);
+  await app.ask('release', { tab });
+  await page(tab, 'location.reload()').catch(() => {});
+  await sleep(300);
+  await app.ask('attach', { tab });
+  await own('also when it was there first', true);
+  await load(tab, `${site}/own.html?broken`);
+  await own('where the guard cannot find out, text fields are secret', false);
+
   // Nothing of ours runs in this frame, but the page can change it.
   await load(tab, `${site}/sandboxed.html`);
   await page(tab, 'document.getElementById("quiet").contentDocument.getElementById("field").type = "text"');

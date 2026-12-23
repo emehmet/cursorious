@@ -217,9 +217,16 @@ function guard() {
    */
   const marked = () => {
     let isHeard = false;
-    const probe = new EventTarget();
-    probe.addEventListener('probe', () => (isHeard = true));
-    probe.dispatchEvent(new Event('probe'));
+    try {
+      // Pages often have an `Event` of their own.
+      const probe = document.createEvent('Event');
+      probe.initEvent('cursorious', false, false);
+      const target = document.createElement('i');
+      target.addEventListener('cursorious', () => (isHeard = true));
+      target.dispatchEvent(probe);
+    } catch {
+      // Then it cannot tell either.
+    }
     if (!isHeard) return null;
     all = all.filter(field => field.deref());
     return all.map(field => field.deref()).filter(Boolean);

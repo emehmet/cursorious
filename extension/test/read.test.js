@@ -219,28 +219,110 @@ test('secrets do not change what hides another one', () => {
 });
 
 test('where the guard cannot tell, every text field is secret', () => {
-  const tags = [['INPUT', {}], ['INPUT', { type: 'email' }], ['TEXTAREA', {}], ['INPUT', { type: 'checkbox' }], ['BUTTON', {}]];
+  const tags = [['INPUT', {}], ['INPUT', { type: 'email' }], ['TEXTAREA', {}], ['INPUT', { type: 'checkbox' }], ['BUTTON', {}], ['INPUT', { type: 'hidden' }]];
   const nodes = tags.map(([tag, attributes], id) => ({ id, tag, attributes, bounds: [0, 0, 9, 9] }));
   const { controls } = short(nodes, tree(...nodes.map(({ id }) => ['textbox', 'F', id, { value: 'v' }])), { marked: null });
-  assert.deepEqual(controls.map(c => c.secret), [true, true, true, false, false]);
+  assert.deepEqual(controls.map(c => c.secret), [true, true, true, false, false, false]);
+});
+
+/** What becomes of these texts beside fields with these contents. */
+const beside = (secrets, texts, role = 'button') => {
+  const nodes = [
+    ...secrets.map((area, id) => ({ id, area, attributes: { autocomplete: 'one-time-code' } })),
+    ...texts.map((_, i) => ({ id: 1000 + i })),
+  ];
+  return short(nodes, tree(...texts.map((name, i) => [role, name, 1000 + i])));
+};
+
+test('no part of a secret that contains another one is left', () => {
+  const left = (secrets, ...texts) => names(beside(secrets, texts).controls);
+  assert.deepEqual(left(['1234 5678', '1234'], '?q=1234%205678&r', '?q=1234+5678', '1234 5678.'), ['?q=[hidden]&r', '?q=[hidden]', '[hidden].']);
+  assert.deepEqual(left(['pass!word', 'pass'], 'a pass%21word b', 'pass%2'), ['a [hidden] b', '[hidden]%2']);
+  assert.deepEqual(left(['pässword', 'sswo'], 'p%C3%A4ssword', 'p%c3%a4ssword', 'pässword'), ['[hidden]', '[hidden]', '[hidden]']);
+  assert.deepEqual(left(['abcd\nef\ngh!'], 'abcd ef gh!', 'abcd%0Aef%0Agh%21', 'abcd%0D%0Aef%0D%0Agh!'), ['[hidden]', '[hidden]', '[hidden]']);
+  // Those that overlap or touch are one.
+  assert.deepEqual(left(['abcdef', 'defghi', 'jklm'], 'xabcdefghijklmx', 'abcd'), ['x[hidden]x', 'abcd']);
+});
+
+test('no secret is left in any encoding', () => {
+  let seed = 7;
+  const random = n => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  const units = ['a', 'b', '1', ' ', '+', '%', '&', '!', 'ä', 'ş', '😀', "'", '\n', '%41', '\\'];
+  const word = length => Array.from({ length }, () => units[random(units.length)]).join('');
+  const encode = [
+    s => s, encodeURIComponent, s => String(new URLSearchParams({ q: s })).slice(2),
+    s => encodeURIComponent(s).toLowerCase().replace(/%[\da-f]{2}/g, hex => hex.toLowerCase()),
+    s => String(new URLSearchParams({ q: s })).replace(/%../g, hex => hex.toLowerCase()).slice(2),
+  ];
+  const decoded = s => [s, ...[s, s.replaceAll('+', ' ')].map(one => {
+    try {
+      return decodeURIComponent(one);
+    } catch {
+      return '';
+    }
+  })];
+  let checked = 0;
+  for (let round = 0; round < 3000; round++) {
+    const long = word(4 + random(8));
+    const from = random(4);
+    // A part of it, one that overlaps its end, or another one.
+    const other = [long.slice(from, from + 5), long.slice(-3) + word(3), word(5)][round % 3].toWellFormed();
+    const secrets = [long, other].filter(s => [...s.trim().replace(/\s+/g, ' ')].length >= 4);
+    const whole = long + (round % 3 === 1 ? other.slice(3) : '');
+    for (const way of encode) {
+      for (const text of [`x=${way(long)}#y`, way(whole), `${way(other)}${way(long)}`]) {
+        const [item] = beside(secrets, [text]).controls;
+        // Nor any part of the longer one.
+        if (text.endsWith('#y') && secrets.includes(long)) assert.equal(item.name, 'x=[hidden]#y', JSON.stringify({ secrets, text }));
+        for (const one of decoded(item.name)) {
+          for (const secret of secrets) {
+            assert.ok(!one.includes(secret), JSON.stringify({ secrets, text, left: item.name }));
+            checked++;
+          }
+        }
+      }
+    }
+  }
+  assert.ok(checked > 50_000);
+});
+
+test('a secret at the place where a text is cut leaves no part', () => {
+  for (const secret of ['hunter-one', 'pass wörd 1', 'z'.repeat(5000)]) {
+    for (const written of [secret, encodeURIComponent(secret), secret.repeat(3)]) {
+      for (let before = 0; before < 1400; before += before > 280 && before < 1310 ? 1 : 97) {
+        const [{ name }] = beside([secret], [`${'-'.repeat(before)}${written} end`]).controls;
+        assert.ok(/^-*(\[hidden\]?|\[?h?i?d?d?e?n?)( e?n?d?)?$/.test(name), `${before}: ${name}`);
+      }
+    }
+  }
 });
 
 test('taking out secrets does not take long', () => {
-  const lines = Array.from({ length: 20_000 }, (_, i) => `secret line ${i}`).join('\n');
-  const long = [{ id: 1, area: lines, attributes: { autocomplete: 'current-password' } }, { id: 2 }];
-  const ax = tree(['StaticText', 'Text', 2]);
-  let started = Date.now();
-  assert.throws(() => short(long, ax), /Too many/);
-  assert.throws(() => short([{ ...long[0], area: 'x'.repeat(1e6) }], ax), /Too many/);
-  assert.ok(Date.now() - started < 300);
-  // Few enough secrets, but endless names to look through. Those are left out.
-  const nodes = Array.from({ length: 1000 }, (_, id) => ({ id, ...(id < 400 && { input: `aaaa ${id}`, attributes: { type: 'password' } }) }));
-  const names = tree(...nodes.slice(400).map(({ id }) => ['button', id % 2 ? 'a'.repeat(20_000) : `Short ${id}`, id]));
-  started = Date.now();
-  const page = short(nodes, names);
-  assert.ok(Date.now() - started < 1000, `${Date.now() - started} ms`);
-  assert.ok(page.left_out > 0 && page.controls[0].name === 'Short 400');
-  assert.equal(page.controls.length + page.left_out, 600);
+  const within = (ms, secrets, texts, role) => {
+    const started = Date.now();
+    try {
+      return beside(secrets, texts, role);
+    } catch (error) {
+      assert.equal(error.message, 'Too many secret fields.');
+      return null;
+    } finally {
+      assert.ok(Date.now() - started < ms, `${Date.now() - started} ms for ${secrets[0].slice(0, 20)}`);
+    }
+  };
+  const lines = count => Array.from({ length: count }, (_, i) => `secret line ${i}`).join('\n');
+  assert.equal(within(100, [lines(20_000)], ['Text']), null);
+  assert.equal(within(100, ['x'.repeat(1e6)], ['Text']), null);
+  // Many lines are no more than what they hold.
+  assert.ok(within(500, [lines(2500)], ['Text']));
+  const a = count => 'a'.repeat(count);
+  for (const secret of [a(40_000), `b${a(40_000)}`, `${a(40_000)}b`, `${a(20_000)}b${a(20_000)}`]) {
+    for (const one of [a(1e6), '%61'.repeat(3e5), `${a(299)}b`.repeat(3000)]) {
+      within(1000, [secret, 'aaaa'], [one]);
+      within(1000, [secret, 'aaaa'], Array(600).fill(one));
+      within(1000, [secret, 'aaaa'], Array(2000).fill(one), 'StaticText');
+    }
+  }
+  assert.equal(within(1000, ['aaaa'], Array(2000).fill(a(1e6)), 'StaticText'), null);
 });
 
 // --- The command, with a Chrome that answers for three frames
@@ -387,21 +469,26 @@ test('without an answer about the marks nothing is read', async () => {
   assert.deepEqual((await read(A, B)).frames, [{ site: C, read: false }, { site: B, read: false }]);
 });
 
-test('a frame with too many secrets is named, and the rest is read', async () => {
-  // Each of these alone would do.
-  for (const [frames, wanted] of [[['far'], [true, false]], [['near', 'far'], [true, false]]]) {
+test('too many secrets fail the whole read, in one frame or in all together', async () => {
+  const full = (count, what) => Array.from({ length: count }, (_, i) => `${what} secret ${i}`).join('\n');
+  for (const [main, near, far] of [[0, 0, 9000], [0, 9000, 0], [9000, 0, 0], [2000, 1500, 1500]]) {
     await open();
     answers['DOMSnapshot.captureSnapshot'] = (_, tab, session) => {
-      const nodes = [{ id: 1 }, { id: 2, bounds: [20, 40, 40, 20] }, { id: 3 }];
-      const count = frames.length > 1 ? 600 : 1200;
-      const lines = Array.from({ length: count }, (_, i) => `line ${i} of ${session ?? 'page'}`).join('\n');
-      const full = [...nodes, { id: 4, area: lines, attributes: { autocomplete: 'one-time-code' } }];
-      return snapshot(session ? { far: { nodes: full } } : { main: { nodes }, near: { nodes: frames.includes('near') ? full : nodes } });
+      const nodes = count => ({
+        nodes: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4, area: full(count, 'some'), attributes: { autocomplete: 'one-time-code' } }],
+      });
+      return snapshot(session ? { far: nodes(far) } : { main: nodes(main), near: nodes(near) });
     };
-    const page = await read(A, B, C);
-    assert.deepEqual(page.frames.map(f => f.read), wanted);
-    assert.equal(page.controls[0].name, 'In main');
+    tabs[7] = { title: 'some secret 5', url: `${A}/x?q=some+secret+7` };
+    assert.deepEqual(await ask('read', { tab: 7, sites: [A, B, C] }), { error: 'Too many secret fields.' });
   }
+  await open();
+  answers['DOMSnapshot.captureSnapshot'] = (_, tab, session) => {
+    const fields = Array.from({ length: session ? 501 : 0 }, (_, i) => ({ id: 10 + i, attributes: { type: 'password' } }));
+    const nodes = [{ id: 1 }, { id: 2 }, { id: 3 }, ...fields];
+    return snapshot(session ? { far: { nodes } } : { main: { nodes }, near: { nodes } });
+  };
+  assert.deepEqual(await ask('read', { tab: 7, sites: [A, B] }), { error: 'Too many secret fields.' });
 });
 
 test('a frame that does not answer is named, and the rest is read', async () => {
@@ -423,7 +510,8 @@ test('a page that does not answer is named as well', async () => {
   assert.ok(Date.now() - started < 2000);
   assert.deepEqual([page.frames, page.controls], [[{ site: A, read: false }], []]);
   // What is secret there is not known, and an address with a query may repeat it.
-  assert.equal(page.url, `${A}/page`);
+  // Chrome also takes the address for a title.
+  assert.deepEqual([page.url, page.title], [`${A}/page`, A]);
 });
 
 test('what has changed its page meanwhile is not given', async () => {

@@ -1,0 +1,9 @@
+<!doctype html><title>Own</title>
+<script>
+  // Old libraries replace what the browser has under these names.
+  class Event { constructor(title) { this.title = title; } }
+  window.EventTarget = function () { throw new Error('of the page'); };
+  if (location.search) document.createEvent = () => { throw new Error('of the page'); };
+</script>
+<label>Name <input value="Ada"></label>
+<label>Password <input type="password" value="hunter-one"></label>
