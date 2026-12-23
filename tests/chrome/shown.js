@@ -26,6 +26,18 @@ export default async ({ agent, ok, page, site, inWorker, until }) => {
   }
   ok(`${names.length} things of every day are pressed without a question`, !asking.length, asking);
 
+  const fields = await js('Object.entries(FIELDS).map(([name, [, text, then]]) => [name, text, then])');
+  const wrong = [];
+  for (const [name, text, then] of fields) {
+    // A code editor puts the keyboard there itself.
+    await js(`fieldOf(${JSON.stringify(name)}).focus()`);
+    const { asked, error } = await run({ type: text });
+    const value = `(e => e.value ?? e.innerText)(fieldOf(${JSON.stringify(name)}))`;
+    const isThen = await until(name, async () => (await js(value)) === then, 500).catch(() => false);
+    if (error || asked || !isThen) wrong.push([name, error ?? asked, await js(value)]);
+  }
+  ok(`${fields.length} fields that change what is typed take it without a question`, !wrong.length, wrong);
+
   for (const name of await js('Object.keys(ASKED)')) {
     await js('void (pressed.length = 0)');
     const { asked, error } = await click(name);

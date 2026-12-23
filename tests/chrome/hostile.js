@@ -30,6 +30,17 @@ export default async t0 => {
   }
   await fresh(covering(`${otherSite}/field.html`, 'iframe', 'visibility:hidden'));
   isOk('one that is not shown is not in the way', (await press(await center('#cover'))).sure);
+  // One on top that lets presses through is not asked for, but gets none, also when it takes them suddenly.
+  await fresh(covering(`${otherSite}/field.html`, 'iframe', 'z-index:1;pointer-events:none'), `window.count = 0; at("cover").onclick = () => count++;
+    afterLook(0.4, () => at("frame").style.pointerEvents = "")`);
+  await js('looks = 5');
+  let answer = await press(await center('#cover'));
+  isOk('one on top that lets presses through is not in the way', answer.sure && (await js('count')) === 1, answer);
+  answer = await often(10, async () => {
+    await js('at("frame").style.pointerEvents = "none"; looks = 0; got.length = 0');
+    return [await press(await center('#cover')), await sleep(25), await js('got')];
+  });
+  isOk('and it gets nothing when it takes them after the look', isNever(answer, /down|up|click/), answer);
 
   // The same with frames of the page's own process, and one that comes only now.
   const [near, nearer] = [`http://a.localhost:${port}`, `http://x.a.localhost:${port}`];
@@ -96,7 +107,7 @@ export default async t0 => {
 
   const City = '<label>City <input id="city"></label>';
   await fresh(City + PASSWORD, 'at("city").addEventListener("beforeinput", () => at("password").focus())');
-  let answer = await fill('City', 'geheim');
+  answer = await fill('City', 'geheim');
   isOk('a field that sends the keyboard on gets nothing into a password', (await secret()) === '' && answer.value !== 'geheim', answer);
   await fresh(City, 'at("city").addEventListener("input", () => (at("city").type = "password"))');
   answer = await fill('City', 'y'.repeat(450));

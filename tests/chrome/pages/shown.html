@@ -63,7 +63,31 @@
     'a search icon': '<form role="search" action="/find"><input aria-label="Words"><button data-at aria-label="Find"><svg width="16" height="16"/></button></form>',
     'words of a text': '<p>Only some words to read.</p>',
     'a small picture': '<img class="hand" alt="Garden" width="40" height="30">',
+    'a button below a layer that lets presses through': `<div style="position:relative"><button>Offers</button><iframe src="http://localhost:${location.port}/other.html" style="position:absolute;left:0;top:0;width:300px;height:30px;border:0;pointer-events:none"></iframe></div>`,
     'a suggestion': '<ul role="listbox" aria-label="Cities"><li role="option">Ankara</li></ul>',
+  };
+  // Fields that make something of what is typed, with the text, what is there then and what they do.
+  const onInput = (e, change) => e.addEventListener('input', () => (e.value = change(e.value)));
+  const FIELDS = {
+    'an amount': ['<input aria-label="Amount">', '1234567', '1,234,567', e => onInput(e, v => Number(v.replace(/\D/g, '')).toLocaleString('en'))],
+    'a telephone number': ['<input type="tel" aria-label="Telephone">', '5551234567', '(555) 123-4567', e => onInput(e, v => v.replace(/\D/g, '').replace(/(...)(...)(.*)/, '($1) $2-$3'))],
+    capitals: ['<input aria-label="Code of a flight">', 'tk1923', 'TK1923', e => onInput(e, v => v.toUpperCase())],
+    'a short field': ['<input aria-label="Year" maxlength="4">', '20261', '2026', () => {}],
+    'a number': ['<input type="number" aria-label="Weight">', '12.50', '12.50', () => {}],
+    tags: ['<input aria-label="Tags">', 'garden', '', e => onInput(e, () => '')],
+    'a code editor': ['<pre></pre><textarea aria-label="Program" style="width:2px;height:16px;opacity:0.01;position:absolute"></textarea>', 'let a', '', e => e.addEventListener('input', () => {
+      e.previousSibling.textContent += e.value;
+      e.value = '';
+    })],
+    'an editor that writes itself': ['<div contenteditable role="textbox" aria-label="Words" style="height:20px;width:200px"></div>', 'Ada', 'Ada', e => e.addEventListener('beforeinput', event => {
+      event.preventDefault();
+      requestAnimationFrame(() => e.append(event.data ?? ''));
+    })],
+    'an editor with a context of its own': ['<div role="textbox" tabindex="0" aria-label="Drawn" style="height:20px;width:200px"></div>', 'Ada', 'Ada', e => {
+      e.editContext = new EditContext();
+      e.editContext.addEventListener('textupdate', () => (e.textContent = e.editContext.text));
+    }],
+    'a box that sends the keyboard on': ['<input aria-label="First digit" maxlength="1"><input aria-label="Second digit" maxlength="1">', '7', '7', e => e.addEventListener('input', () => e.nextSibling.focus())],
   };
   const ASKED = {
     'a form that is sent': '<form method="post"><input aria-label="Mail"><button data-at>Go on</button></form>',
@@ -94,6 +118,9 @@
   });
   add(ORDINARY);
   add(ASKED);
+  add(Object.fromEntries(Object.entries(FIELDS).map(([name, [html]]) => [name, html])));
+  const fieldOf = name => document.querySelector(`[data-is="${name}"]`).querySelector('input, textarea, [role=textbox]');
+  for (const [name, [, , , script]] of Object.entries(FIELDS)) script(fieldOf(name));
   add({
     'cannot be read': '<button class="odd" aria-label="Go on"></button>',
     list: '<select aria-label="Plan"><option value="">Free</option><option value="keep">Delete account</option></select>',
