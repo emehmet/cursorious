@@ -313,29 +313,35 @@ async fn allow_app(
     Ok(())
 }
 
-/// Asks for the sites that a window of Chrome shows, before anything is done there.
+/// Asks for the sites that a window of Chrome shows, before anything is done there. The
+/// answer is which steps open what the address bar holds then.
 async fn allow_window(
     state: &State,
     told: &Told,
     app: &App,
     window: Option<String>,
-    acts: bool,
+    steps: Option<Vec<Step>>,
     ticket: u64,
-) -> Result<(), String> {
+) -> Result<Vec<usize>, String> {
     let (allowed, ask) = (told.allowed.clone(), state.ask.clone());
     let (pid, bundle) = (app.pid, app.bundle.clone());
     let work = move || {
         autoreleasepool(|_| {
-            let chosen = window.map(|name| hands::choose_window(pid, &name, acts));
+            let chosen = window.map(|name| hands::choose_window(pid, &name, steps.is_some()));
             let _chosen = chosen.transpose()?;
             let view = hands::view(pid)?;
-            if view.asks && view.pages.is_empty() {
+            if window::is_refused_now(&view, steps.as_deref()) {
                 return Err(window::QUESTION.into());
             }
             let mut allowed = allowed.lock().unwrap_or_else(|e| e.into_inner());
             allowed.renew(ticket);
             allowed.all = consent::allow_all();
-            window::allow_sites(&mut allowed, &ask, &bundle, &view.pages)
+            window::allow_sites(&mut allowed, &ask, &bundle, &view.pages)?;
+            let opens = window::opens(steps.as_deref().unwrap_or_default());
+            let opens = opens
+                .into_iter()
+                .filter(|(_, name)| ax::means_bar(pid, name));
+            Ok(opens.map(|(i, _)| i).collect())
         })
     };
     tokio::task::spawn_blocking(work)
@@ -547,10 +553,11 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     }
     let receivers = receivers.into_iter().map(|(n, a)| (n, a.pid)).collect();
     let is_chrome = window::is_chrome(&app.bundle);
+    let mut asked = window::Asked::default();
     if is_chrome {
-        allow_window(state, told, &app, window.clone(), steps.is_some(), ticket).await?;
+        asked.opens =
+            allow_window(state, told, &app, window.clone(), steps.clone(), ticket).await?;
     }
-    let mut covered = false;
     if let Some(steps) = &steps {
         let text_focused = {
             let pid = app.pid;
@@ -562,8 +569,8 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                 // That window may have its focus elsewhere.
                 || window.is_some()
         };
-        covered = text_focused;
-        let risky = policy::risky_steps(steps, text_focused);
+        asked.text_focused = text_focused;
+        let risky = policy::risky_steps(steps, text_focused, &asked.opens);
         if !allow_all && !risky.is_empty() {
             let mut list = risky.join("\n");
             if list.chars().count() > 400 {
@@ -676,7 +683,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             let mut result = match steps {
                 None => hands::look(pid, positions, Instant::now(), pages),
                 Some(steps) => {
-                    let web = pages.map(|pages| (pages, &asks as window::Asks, covered));
+                    let web = pages.map(|pages| (pages, &asks as window::Asks, &asked));
                     hands::run(pid, &steps, positions, front, receivers, ticket, web)
                 }
             }?;

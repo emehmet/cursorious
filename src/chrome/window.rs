@@ -929,7 +929,7 @@ pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result
                 // may have been left in the bar: not measured that the keys which
                 // `Web::fill_bar` sends against that arrive there.
                 let may_differ = *behind || text.trim().contains(char::is_whitespace);
-                if !may_differ || !allowed.may(&site) {
+                if !allowed.may(&site) {
                     let plain = ask.clone();
                     let ask: Ask = Arc::new(move |header, message, ticket| match may_differ {
                         true => {
@@ -942,10 +942,13 @@ pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result
                     let mut dialogs = Dialogs { ask, ticket };
                     return allowed.site(&site, || dialogs.site(&site, Some(url.as_str())));
                 }
-                (
-                    with_keyword(address_question(url.as_str(), turkish()), true, turkish()),
-                    "The user did not allow this address.",
-                )
+                // The question before the steps leaves this one out, see `opens`.
+                let question = address_question(url.as_str(), turkish());
+                let question = match may_differ {
+                    true => with_keyword(question, true, turkish()),
+                    false => question,
+                };
+                (question, "The user did not allow this address.")
             }
             Typed::Search(words) => (
                 with_keyword(search_question(&words, turkish()), false, turkish()),
@@ -979,6 +982,51 @@ fn with_keyword(question: (String, String), is_address: bool, turkish: bool) -> 
     (header, format!("{message}\n\n{more}"))
 }
 
+/// What the user was asked about the steps before they began.
+#[derive(Default)]
+pub struct Asked {
+    /// A text had the focus then.
+    pub text_focused: bool,
+    /// The steps that were left out, see `opens`.
+    pub opens: Vec<usize>,
+}
+/// Every Return that comes right behind the filling of one field, and the name of that.
+/// If it is the address bar, the user is only asked when the Return comes, with the
+/// address or the words.
+pub fn opens(steps: &[Step]) -> Vec<(usize, &str)> {
+    let (mut found, mut filled) = (Vec::new(), None);
+    for (i, step) in steps.iter().enumerate() {
+        match step {
+            Step::Fill(fields) => {
+                filled = match &fields.0[..] {
+                    [(name, _)] => Some(&**name),
+                    _ => None,
+                }
+            }
+            // As in `Web::before`.
+            Step::WaitText(_) | Step::WaitMs(_) => {}
+            Step::Key(k) if keys::parse(k).is_ok_and(|k| k == [Named::Return]) => {
+                found.extend(filled.take().map(|name| (i, name)));
+            }
+            _ => filled = None,
+        }
+    }
+    found
+}
+/// Whether a name surely means the address bar. `fields`: the names of those that are in
+/// no page, and whether it is that one.
+pub fn means_bar(fields: &[(String, bool)], name: &str) -> bool {
+    let names: Vec<&str> = fields.iter().map(|(name, _)| &**name).collect();
+    pick_index(&names, name).is_ok_and(|i| fields[i].1)
+}
+/// While a question is open, steps can only wait for the answer. Anything else is refused
+/// before the user is asked about it.
+pub fn is_refused_now(view: &View, steps: Option<&[Step]>) -> bool {
+    let waits = |step: &Step| matches!(step, Step::WaitText(_) | Step::WaitMs(_));
+    let first = steps.and_then(<[Step]>::first);
+    view.asks && (view.pages.is_empty() || first.is_some_and(|step| !waits(step)))
+}
+
 /// What this call has filled into the address bar, as long as nothing else was done.
 #[derive(Default)]
 pub struct Filled {
@@ -1006,6 +1054,8 @@ pub struct Web<'a> {
     pub behind: bool,
     /// Something was typed, or a text had the focus from the beginning.
     pub typed: Cell<bool>,
+    /// The question before the steps has left out the one that is running.
+    pub unasked: Cell<bool>,
     pub filled: Filled,
     /// The focus may still be moving.
     pub moves: Cell<bool>,
@@ -1287,6 +1337,12 @@ impl Web<'_> {
             }
             let behind = self.behind;
             Some(Wish::Open { text, behind })
+        } else if self.unasked.get() && key.does == Does::Return {
+            // It was taken for one in the address bar, so nobody was asked about it.
+            Some(match element.text {
+                Some(_) => Wish::Return(name),
+                None => Wish::Press(name),
+            })
         } else if element.text.is_some() {
             let is_covered = match key.covered {
                 Covered::Always => true,
@@ -1418,6 +1474,7 @@ mod tests {
                 areas: &|_| Ok(areas.clone()),
                 behind: false,
                 typed: Cell::new(false),
+                unasked: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
             })
@@ -1750,6 +1807,7 @@ mod tests {
             areas: &|_| Ok(all()),
             behind: false,
             typed: Cell::new(false),
+            unasked: Cell::new(false),
             filled: Filled::default(),
             moves: Cell::new(true),
         };
@@ -2042,6 +2100,7 @@ mod tests {
                 areas: &areas,
                 behind: true,
                 typed: Cell::new(false),
+                unasked: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
             })
@@ -2477,7 +2536,9 @@ mod tests {
             "{asked:?}"
         );
         assert!(user.may(Some(BANK)));
-        assert_eq!(go("bank.example/other").1.len(), 0, "it is allowed now");
+        // It is allowed now, but the question before the steps has left this out.
+        let (_, asked) = go("bank.example/other");
+        assert!(asked.len() == 1 && asked[0].contains("https://bank.example/other"));
         let (result, asked) = go("my secret words");
         result.unwrap();
         assert!(
@@ -2583,6 +2644,7 @@ mod tests {
                 areas: &|_| Ok(areas.clone()),
                 behind: false,
                 typed: Cell::new(false),
+                unasked: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
             };
@@ -2763,18 +2825,22 @@ mod tests {
     #[test]
     fn words_that_may_follow_a_keyword_are_always_asked_for() {
         let user = User::that_may(SHOP);
-        for (text, questions) in [
-            ("shop.example/a", 0),
-            ("shop.example/a b", 1),
-            ("video shop.example", 1),
-            ("words", 1),
+        let hint = "keyword of a site";
+        let hint = if turkish() { "anahtar kelime" } else { hint };
+        for (text, is_told) in [
+            ("shop.example/a", false),
+            ("shop.example/a b", true),
+            ("video shop.example", true),
+            ("words", true),
         ] {
             let before = user.asked().len();
             user.with(&showing(SHOP), &bar(text), |web| {
                 fill(web, text);
                 send(web, key("return")).unwrap();
             });
-            assert_eq!(user.asked().len() - before, questions, "{text}");
+            let asked = user.asked().split_off(before);
+            assert_eq!(asked.len(), 1, "{text}");
+            assert_eq!(asked[0].contains(hint), is_told, "{text}");
         }
         for is_address in [false, true] {
             let more = |turkish| with_keyword(Default::default(), is_address, turkish).1;
@@ -2798,6 +2864,7 @@ mod tests {
                 areas: &|_| Ok(all()),
                 behind,
                 typed: Cell::new(false),
+                unasked: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
             };
@@ -2806,11 +2873,10 @@ mod tests {
             (result, user.asked().split_off(before))
         };
         let user = User::that_may(SHOP);
-        assert_eq!(
-            opens(false, &user, "shop.example/a"),
-            (Ok(()), vec![]),
-            "in front"
-        );
+        // Nothing can have been left in the bar there that is not seen.
+        let (result, asked) = opens(false, &user, "shop.example/a");
+        result.unwrap();
+        assert!(asked.len() == 1 && asked[0].contains("https://shop.example/a"));
         let (result, asked) = opens(true, &user, "shop.example/a");
         result.unwrap();
         let more = with_keyword(Default::default(), true, turkish()).1;
@@ -2828,6 +2894,7 @@ mod tests {
             assert!(asked[0].contains(&format!("“https://{host}”")), "{text}");
             assert!(asked[0].contains(more.trim()), "{text}");
         }
+        assert!(!opens(false, &user, "shop.example/a").1[0].contains(more.trim()));
         let (_, asked) = opens(false, &user, "plain.example");
         assert!(asked.len() == 1 && !asked[0].contains(more.trim()));
         // With everything allowed nothing is asked.
@@ -3285,7 +3352,7 @@ mod tests {
         let steps =
             json!([{"click": "Message"}, {"key": "return"}, {"type": "a"}, {"key": "return"}]);
         let steps: Vec<Step> = serde_json::from_value(steps).unwrap();
-        assert_eq!(policy::risky_steps(&steps, false).len(), 1);
+        assert_eq!(policy::risky_steps(&steps, false, &[]).len(), 1);
         user.with(&showing(SHOP), &field, |web| {
             for (step, wishes) in steps.iter().zip([None, Some(true), None, Some(false)]) {
                 web.before(step).unwrap();
@@ -3296,6 +3363,111 @@ mod tests {
         });
         user.grant(&Wish::Return("Message".into())).unwrap();
         assert!(user.asked()[0].contains("“Message”"));
+    }
+
+    fn steps(value: serde_json::Value) -> Vec<Step> {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn return_in_the_address_bar_is_left_out_of_the_question_before() {
+        let bar = "Address and search bar";
+        let fill = || json!({"fill": {bar: "shop.example"}});
+        let enter = || json!({"key": "return"});
+        let left_out = |value| {
+            let steps = steps(value);
+            let found = opens(&steps).into_iter();
+            found.map(|(i, n)| (i, n.to_string())).collect::<Vec<_>>()
+        };
+        assert_eq!(left_out(json!([fill(), enter()])), [(1, bar.into())]);
+        let waits = json!([fill(), {"wait_ms": 5}, {"wait_text": "a"}, enter(), enter()]);
+        assert_eq!(left_out(waits), [(3, bar.into())]);
+        for other in [
+            json!([enter(), fill()]),
+            json!([fill(), {"press": "Go"}, enter()]),
+            json!([fill(), {"type": "a"}, enter()]),
+            json!([fill(), {"key": "tab"}, enter()]),
+            json!([fill(), {"key": "cmd+return"}]),
+            json!([fill(), {"type": "\n"}]),
+            json!([{"fill": {bar: "a", "Message": "b"}}, enter()]),
+        ] {
+            assert_eq!(left_out(other.clone()), [], "{other}");
+        }
+
+        // Only that one, and only once it is known to be the address bar.
+        let all = json!([fill(), enter(), {"press": "Send"}, {"type": "a"}, enter()]);
+        let all = steps(all);
+        assert_eq!(policy::risky_steps(&all, true, &[]).len(), 3);
+        let rest = policy::risky_steps(&all, true, &[1]);
+        assert_eq!(rest, ["press “Send”", "press return"]);
+        let field = |name: &str, is_bar| (name.to_string(), is_bar);
+        assert!(means_bar(&[field(bar, true)], bar));
+        assert!(means_bar(&[field("Find", false), field(bar, true)], bar));
+        for fields in [
+            vec![],
+            vec![field(bar, false)],
+            vec![field(bar, true), field(bar, false)],
+            vec![field("Adres", true)],
+        ] {
+            assert!(!means_bar(&fields, bar), "{fields:?}");
+        }
+    }
+
+    #[test]
+    fn a_return_that_was_left_out_is_asked_for_wherever_it_goes() {
+        let user = User::that_may(SHOP);
+        let field = Element {
+            text: Some("a".into()),
+            ..control("AXTextField", "Address and search bar", &[SHOP])
+        };
+        let button = control("AXButton", "More", &[SHOP]);
+        let page = control("AXWebArea", "Cart", &[SHOP]);
+        let wish = |focus: &Element, unasked| {
+            user.with(&showing(SHOP), focus, |web| {
+                web.typed.set(true);
+                web.unasked.set(unasked);
+                web.judge(key("return")).unwrap().1
+            })
+        };
+        let name = || "Address and search bar".to_string();
+        assert_eq!(wish(&field, true), Some(Wish::Return(name())));
+        assert_eq!(wish(&button, true), Some(Wish::Press("More".into())));
+        assert_eq!(wish(&page, true), Some(Wish::Press("Cart".into())));
+        for focus in [field, button, page] {
+            assert_eq!(wish(&focus, false), None);
+        }
+    }
+
+    #[test]
+    fn nobody_is_asked_about_steps_that_a_question_stops() {
+        let asks = View {
+            asks: true,
+            ..showing(SHOP)
+        };
+        let alone = View {
+            asks: true,
+            ..View::default()
+        };
+        let press = steps(json!([{"press": "Allow"}, {"wait_ms": 1}]));
+        let waits = steps(json!([{"wait_text": "Done"}, {"press": "Allow"}]));
+        for (view, steps, is_refused) in [
+            (&asks, Some(&press), true),
+            (&asks, Some(&waits), false),
+            (&asks, Some(&vec![]), false),
+            // It can still be looked at.
+            (&asks, None, false),
+            (&showing(SHOP), Some(&press), false),
+            // Nothing is known of the page behind it.
+            (&alone, None, true),
+            (&alone, Some(&waits), true),
+        ] {
+            let steps = steps.map(Vec::as_slice);
+            assert_eq!(
+                is_refused_now(view, steps),
+                is_refused,
+                "{view:?} {steps:?}"
+            );
+        }
     }
 
     #[test]

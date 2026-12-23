@@ -1777,6 +1777,26 @@ pub fn element_at(pid: i32, number: Option<u32>, x: f64, y: f64) -> Option<Eleme
     (window_around(&node) == number).then(|| describe(node, true))
 }
 
+/// Whether a name surely means the address bar of the window. It looks into no page.
+pub fn means_bar(pid: i32, name: &str) -> bool {
+    let window = application(pid).and_then(|app| front_window(&app));
+    let mut queue: VecDeque<Cf> = window.into_iter().collect();
+    let mut fields = Vec::new();
+    // As much as `page_view` looks through.
+    for _ in 0..600 {
+        let Some(node) = queue.pop_front() else {
+            return window::means_bar(&fields, name);
+        };
+        let role = node.role();
+        if window::is_field(&role) {
+            fields.push((node.name(), describe(node, false).is_address_bar()));
+        } else if !matches!(&*role, "AXWebArea" | "AXTabGroup" | "AXList") {
+            queue.extend(node.children());
+        }
+    }
+    false
+}
+
 /// What `page_areas` has found, for the next point.
 pub struct KeptAreas(Kept<Cf>);
 impl KeptAreas {

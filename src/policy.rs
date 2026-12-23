@@ -145,12 +145,14 @@ fn is_risky_key(combo: &str, text_focused: bool, typed_before: bool) -> bool {
     }
 }
 
-/// The steps that need a yes, worded for the user. Empty means routine.
-pub fn risky_steps(steps: &[Step], text_focused: bool) -> Vec<String> {
+/// The steps that need a yes, worded for the user. Empty means routine. `opens`: those
+/// that are asked for later with what they open, see `window::opens`.
+pub fn risky_steps(steps: &[Step], text_focused: bool, opens: &[usize]) -> Vec<String> {
     let mut typed = false;
     let mut found = Vec::new();
-    for step in steps {
+    for (i, step) in steps.iter().enumerate() {
         match step {
+            Step::Key(_) if opens.contains(&i) => {}
             Step::Press(names) => {
                 let names: &[String] = match names {
                     Names::One(n) => std::slice::from_ref(n),
@@ -1176,7 +1178,7 @@ mod tests {
     use serde_json::{json, Value};
     fn risky(v: Value, text_focused: bool) -> bool {
         let steps: Vec<Step> = serde_json::from_value(v).unwrap();
-        !risky_steps(&steps, text_focused).is_empty()
+        !risky_steps(&steps, text_focused, &[]).is_empty()
     }
 
     #[test]

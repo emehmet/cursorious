@@ -2805,9 +2805,9 @@ pub fn run(
     real: bool,
     receivers: HashMap<String, i32>,
     ticket: u64,
-    // Only for Chrome: which pages may be used, how to ask for more, and whether a text
-    // had the focus when the user was asked about the steps.
-    web: Option<(Pages, Asks, bool)>,
+    // Only for Chrome: which pages may be used, how to ask for more, and what the user
+    // was asked before.
+    web: Option<(Pages, Asks, &window::Asked)>,
 ) -> Result<Value, String> {
     let started = Instant::now();
     let pages = web.map(|(pages, ..)| pages);
@@ -2830,7 +2830,8 @@ pub fn run(
         kept.replace(Some(now));
         Ok(areas)
     };
-    let web = web.map(|(pages, asks, text_focused)| {
+    let opens = web.map_or(&[][..], |(_, _, asked)| &asked.opens);
+    let web = web.map(|(pages, asks, asked)| {
         Rc::new(Web {
             pages,
             asks,
@@ -2839,7 +2840,8 @@ pub fn run(
             at: &at,
             areas: &areas,
             behind: !real,
-            typed: Cell::new(text_focused),
+            typed: Cell::new(asked.text_focused),
+            unasked: Cell::new(false),
             filled: Filled::default(),
             moves: Cell::new(true),
         })
@@ -2898,6 +2900,9 @@ pub fn run(
         ax::renew_chosen(pid);
         if !real {
             ax::remember_windows(pid);
+        }
+        if let Some(web) = &hands.web {
+            web.unasked.set(opens.contains(&i));
         }
         let begun = hands.begin(step);
         let may_go = begun.is_ok();
@@ -3185,6 +3190,7 @@ mod tests {
             areas: &|_| Ok(areas.clone()),
             behind: false,
             typed: Cell::new(false),
+            unasked: Cell::new(false),
             filled: Filled::default(),
             moves: Cell::new(true),
         };
