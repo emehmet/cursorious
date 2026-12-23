@@ -16,6 +16,7 @@ const BUSY = 3000;
 const busy = site => `A part of the page${site ? ` from ${site}` : ''} does not answer, so nothing was sent to the page. Look again.`;
 /** Until a page that was about to be left is gone, or stays. */
 const LEAVES = 1000;
+const CRASHED = 'This part of the page has crashed.';
 const LONGEST_PAYLOAD = 64 * 1024;
 const LONGEST_TEXT = 10_000;
 const MOST_TOLD = 50;
@@ -89,12 +90,13 @@ const newState = tab => ({
 const say = (tab, session, method, params) =>
   chrome.debugger.sendCommand(session ? { tabId: tab, sessionId: session } : { tabId: tab }, method, params);
 /**
- * Measured: what was sent to a frame that goes meanwhile is never answered. So
- * it fails with the frame.
+ * Measured: what was sent to a frame that goes or crashes meanwhile is never
+ * answered. So it fails with the frame.
  */
 async function tell({ tab, sessions }, session, method, params) {
-  const waiting = sessions.get(session)?.waiting;
+  const { waiting, isCrashed } = sessions.get(session) ?? {};
   if (!waiting) throw new Error('The frame is gone.');
+  if (isCrashed) throw new Error(CRASHED);
   return new Promise((done, fail) => {
     waiting.add(fail);
     say(tab, session, method, params).then(done, fail).finally(() => waiting.delete(fail));
@@ -251,6 +253,8 @@ async function prepare(state, session, still) {
   const { turn } = state;
   if (state.isOn) await focus(state, session, true);
   still();
+  // It tells of a crash.
+  await say('Inspector.enable');
   await say('Page.enable');
   // A page that Chrome has loaded ahead would be there without a request.
   if (!session) await tell(state, null, 'Page.setPrerenderingAllowed', { isAllowed: false }).catch(() => {});
@@ -600,10 +604,10 @@ async function inContext(state, { session, context }, expression) {
   return result?.value;
 }
 
-/** One that waits for its guard cannot get any input yet. */
+/** One that waits for its guard cannot get any input yet, and one that has crashed never does. */
 const isRunning = (state, { session }) => {
-  const { isPrepared, isWaiting } = state.sessions.get(session) ?? {};
-  return isPrepared || !isWaiting;
+  const { isPrepared, isWaiting, isCrashed } = state.sessions.get(session) ?? {};
+  return !isCrashed && (isPrepared || !isWaiting);
 };
 /** Fails with the site of a frame that does not answer in time. */
 async function inTime(state, late, frames, work) {
@@ -684,6 +688,7 @@ async function shutOnce(state, kind, late) {
   try {
     // First for the documents that are still to come, so that none is left out.
     for (const session of state.sessions.keys()) {
+      if (state.sessions.get(session).isCrashed) continue;
       const script = tell(state, session, 'Page.addScriptToEvaluateOnNewDocument', { source: shutting, worldName: WORLD });
       scripts.push([session, script]);
     }
@@ -769,6 +774,21 @@ const on = {
     const mine = state.sessions.get(session);
     if (session && mine?.frame === frame.id) mine.url = frame.url;
     if (type === 'BackForwardCacheRestore') takeBack(state, session);
+  },
+  'Inspector.targetCrashed'(state, session) {
+    const mine = state.sessions.get(session);
+    if (!mine) return;
+    mine.isCrashed = true;
+    for (const fail of mine.waiting) fail(new Error(CRASHED));
+    on['Runtime.executionContextsCleared'](state, session);
+  },
+  'Inspector.targetReloadedAfterCrash'(state, session) {
+    const mine = state.sessions.get(session);
+    if (!mine) return;
+    mine.isCrashed = false;
+    // It has missed what was switched meanwhile.
+    if (state.isOn && mine.isPrepared) resume(state, session).catch(() => {});
+    takeBack(state, session);
   },
   'Page.javascriptDialogOpening'(state, session, { type, message }) {
     const text = cut(String(message), LONGEST_TEXT);

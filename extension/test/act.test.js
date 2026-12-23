@@ -370,6 +370,28 @@ test('a busy frame is waited for, and named if it takes too long', async () => {
   assert.ok(gates().some(([what, session]) => what === 'shut' && session === 's'));
 });
 
+test('a frame that has crashed is left out, and keeps nobody waiting', async () => {
+  await open();
+  frame('s');
+  await until('it is prepared', isRunning('s'));
+  const { ok } = await aim();
+  sessionAnswers(() => new Promise(() => {}));
+  const from = Date.now();
+  // While something waits for it, and before.
+  const pressed = ask('press', { tab: 7, aim: ok.token, count: 1 });
+  await new Promise(done => setTimeout(done, 20));
+  happens(7, 'Inspector.targetCrashed', {}, 's');
+  assert.deepEqual(await pressed, { ok: { sure: true } });
+  assert.deepEqual(await ask('press', { tab: 7, aim: ok.token, count: 1 }), { ok: { sure: true } });
+  await ask('idle', { tab: 7 });
+  assert.deepEqual(await ask('attach', { tab: 7 }), { ok: {} });
+  assert.ok(Date.now() - from < 1500, `${Date.now() - from}`);
+  // It is loaded again, and has missed the last attach.
+  calls.length = 0;
+  happens(7, 'Inspector.targetReloadedAfterCrash', {}, 's');
+  await until('it is watched again', () => calls.some(c => c.session === 's' && c.method === 'Fetch.enable'));
+});
+
 test('a page that comes back without a request gets its guard and its gate', async () => {
   await open();
   const { ok } = await aim();
