@@ -107,7 +107,7 @@ function guard() {
   };
   // A form gives its fields in place of its own properties.
   const { getAttribute, querySelectorAll } = Element.prototype;
-  const [parentOf, isIn] = ['parentNode', 'isConnected'].map(key => {
+  const [parentOf, isIn, typeOf] = ['parentNode', 'isConnected', 'nodeType'].map(key => {
     const { get } = Object.getOwnPropertyDescriptor(Node.prototype, key);
     return node => get.call(node);
   });
@@ -244,7 +244,8 @@ function guard() {
   /** The form around a field, also when it is in the shadow root of a component. */
   const formOf = field => {
     if (field.form) return field.form;
-    for (let node = field; node; node = node.assignedSlot ?? parentOf(node) ?? node.host) if (node instanceof HTMLFormElement) return node;
+    // A document gives a picture with the name of a property, and that would lead back.
+    for (let node = field; node && typeOf(node) !== 9; node = node.assignedSlot ?? parentOf(node) ?? node.host) if (node instanceof HTMLFormElement) return node;
     return null;
   };
   /** Whether a field is or was secret, and whether there is such a one beside it. */
