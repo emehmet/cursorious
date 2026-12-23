@@ -23,6 +23,7 @@ function snapshot(frames) {
       frameId: at(frame), scrollOffsetX: scroll[0], scrollOffsetY: scroll[1],
       nodes: {
         backendNodeId: nodes.map(n => n.id),
+        nodeName: nodes.map(n => at(n.tag ?? 'DIV')),
         nodeValue: nodes.map(n => (n.text === undefined ? -1 : at(n.text))),
         attributes: nodes.map(n => Object.entries(n.attributes ?? {}).flat().map(at)),
         inputValue: rare('input'), textValue: rare('area'),
@@ -55,7 +56,7 @@ function tree(...roots) {
 }
 const PLACE = { x: 0, y: 0, scale: [1, 1] };
 const short = (nodes, ax, { marked = [], limits = LIMITS, ratio = 1 } = {}) => {
-  const boxes = boxesOf(snapshot({ f: { nodes } }), 'f', PLACE, ratio, new Set(marked));
+  const boxes = boxesOf(snapshot({ f: { nodes } }), 'f', PLACE, ratio, marked && new Set(marked));
   return compact(new Map([['f', ax]]), new Map([['f', boxes]]), new Map([['f', VIEW]]), limits);
 };
 const names = list => list.map(item => item.name);
@@ -217,6 +218,31 @@ test('secrets do not change what hides another one', () => {
   assert.throws(() => short(many, []), /Too many/);
 });
 
+test('where the guard cannot tell, every text field is secret', () => {
+  const tags = [['INPUT', {}], ['INPUT', { type: 'email' }], ['TEXTAREA', {}], ['INPUT', { type: 'checkbox' }], ['BUTTON', {}]];
+  const nodes = tags.map(([tag, attributes], id) => ({ id, tag, attributes, bounds: [0, 0, 9, 9] }));
+  const { controls } = short(nodes, tree(...nodes.map(({ id }) => ['textbox', 'F', id, { value: 'v' }])), { marked: null });
+  assert.deepEqual(controls.map(c => c.secret), [true, true, true, false, false]);
+});
+
+test('taking out secrets does not take long', () => {
+  const lines = Array.from({ length: 20_000 }, (_, i) => `secret line ${i}`).join('\n');
+  const long = [{ id: 1, area: lines, attributes: { autocomplete: 'current-password' } }, { id: 2 }];
+  const ax = tree(['StaticText', 'Text', 2]);
+  let started = Date.now();
+  assert.throws(() => short(long, ax), /Too many/);
+  assert.throws(() => short([{ ...long[0], area: 'x'.repeat(1e6) }], ax), /Too many/);
+  assert.ok(Date.now() - started < 300);
+  // Few enough secrets, but endless names to look through. Those are left out.
+  const nodes = Array.from({ length: 1000 }, (_, id) => ({ id, ...(id < 400 && { input: `aaaa ${id}`, attributes: { type: 'password' } }) }));
+  const names = tree(...nodes.slice(400).map(({ id }) => ['button', id % 2 ? 'a'.repeat(20_000) : `Short ${id}`, id]));
+  started = Date.now();
+  const page = short(nodes, names);
+  assert.ok(Date.now() - started < 1000, `${Date.now() - started} ms`);
+  assert.ok(page.left_out > 0 && page.controls[0].name === 'Short 400');
+  assert.equal(page.controls.length + page.left_out, 600);
+});
+
 // --- The command, with a Chrome that answers for three frames
 
 const A = 'https://a.example';
@@ -321,12 +347,61 @@ test('a mark of the guard counts whatever the field is now', async () => {
   assert.ok(run.length && !run.some(e => e.includes(SECRET)));
 });
 
+test('a secret is taken out of an address in every form', async () => {
+  for (const secret of ['pass!word', 'my pass word', "it's(me)", 'a+b&c=d', 'şifre~1*', '100%25 sure']) {
+    await open({ marked: [3] });
+    const { 'DOMSnapshot.captureSnapshot': real } = answers;
+    answers['DOMSnapshot.captureSnapshot'] = (...args) =>
+      JSON.parse(JSON.stringify(real(...args)).replaceAll(JSON.stringify(SECRET), JSON.stringify(secret)));
+    const form = String(new URLSearchParams({ q: secret })).slice(2);
+    const all = [...new TextEncoder().encode(secret)].map(b => `%${b.toString(16).padStart(2, '0')}`).join('');
+    const forms = [
+      form, encodeURIComponent(secret), encodeURI(secret), all, all.toUpperCase(),
+      ...[form, encodeURIComponent(secret)].map(one => one.replace(/%../g, hex => hex.toLowerCase())),
+    ];
+    for (const one of forms) {
+      tabs[7] = { title: `At ${one}.`, url: `${A}/x?q=${one}&r=1+1` };
+      const { title, url } = await read(A);
+      assert.deepEqual([title, url], ['At [hidden].', `${A}/x?q=[hidden]&r=1+1`], one);
+    }
+  }
+});
+
+test('nothing is cut in the middle of a character', async () => {
+  await open();
+  tabs[7] = { title: `${'x'.repeat(299)}😀`, url: `${A}/?${'x'.repeat(9000)}😀` };
+  for (const sites of [[A], [B]]) {
+    const { title, url } = await read(...sites);
+    assert.ok(title.isWellFormed() && title.startsWith('xxx') && title.length <= 300);
+    assert.equal(url, `${A}/`);
+  }
+  const { controls } = short([{ id: 1 }], tree(['textbox', `${'x'.repeat(299)}😀`, 1, { value: `${'x'.repeat(299)}😀` }]));
+  assert.ok(controls[0].name.isWellFormed() && controls[0].value.isWellFormed());
+});
+
 test('without an answer about the marks nothing is read', async () => {
   await open();
   const { 'Runtime.evaluate': real } = answers;
   answers['Runtime.evaluate'] = (params, tab, session) =>
     session && /secrets/.test(params.expression) ? { exceptionDetails: {}, result: {} } : real(params);
   assert.deepEqual((await read(A, B)).frames, [{ site: C, read: false }, { site: B, read: false }]);
+});
+
+test('a frame with too many secrets is named, and the rest is read', async () => {
+  // Each of these alone would do.
+  for (const [frames, wanted] of [[['far'], [true, false]], [['near', 'far'], [true, false]]]) {
+    await open();
+    answers['DOMSnapshot.captureSnapshot'] = (_, tab, session) => {
+      const nodes = [{ id: 1 }, { id: 2, bounds: [20, 40, 40, 20] }, { id: 3 }];
+      const count = frames.length > 1 ? 600 : 1200;
+      const lines = Array.from({ length: count }, (_, i) => `line ${i} of ${session ?? 'page'}`).join('\n');
+      const full = [...nodes, { id: 4, area: lines, attributes: { autocomplete: 'one-time-code' } }];
+      return snapshot(session ? { far: { nodes: full } } : { main: { nodes }, near: { nodes: frames.includes('near') ? full : nodes } });
+    };
+    const page = await read(A, B, C);
+    assert.deepEqual(page.frames.map(f => f.read), wanted);
+    assert.equal(page.controls[0].name, 'In main');
+  }
 });
 
 test('a frame that does not answer is named, and the rest is read', async () => {
@@ -347,6 +422,8 @@ test('a page that does not answer is named as well', async () => {
   const page = await read(A);
   assert.ok(Date.now() - started < 2000);
   assert.deepEqual([page.frames, page.controls], [[{ site: A, read: false }], []]);
+  // What is secret there is not known, and an address with a query may repeat it.
+  assert.equal(page.url, `${A}/page`);
 });
 
 test('what has changed its page meanwhile is not given', async () => {

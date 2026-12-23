@@ -1,7 +1,7 @@
 // A page and its frames as a short list: what can be used, what is written
 // there and how it is divided. The full tree of a long page has many megabytes.
 import { SECRETS } from './guard.js';
-import { check } from './link.js';
+import { check, cut } from './link.js';
 import { command, contextOf, frames } from './tabs.js';
 
 /** Longest wait for a sign of life, for the page, and after that for its frames. */
@@ -18,6 +18,13 @@ const LONGEST_ADDRESS = 8000;
 /** More secret fields than this in one frame, and it is not read. */
 const MOST_SECRETS = 500;
 const TOO_MANY = 'Too many secret fields.';
+/**
+ * Nothing else runs while secrets are taken out of all texts, not even a stop.
+ * Measured: with these limits that is over within half a second.
+ */
+const MOST_STRINGS = 1000;
+const MOST_CHARACTERS = 100_000;
+const MOST_WORK = 3e8;
 /** A shorter secret is part of too many words. */
 const SHORTEST_SECRET = 4;
 const MASK = '-webkit-text-security';
@@ -61,6 +68,10 @@ function valueOf(node, role) {
   return { true: 'on', false: 'off' }[state] ?? String(state);
 }
 
+const isTyped = (tag, type) =>
+  /^textarea$/i.test(tag) ||
+  (/^input$/i.test(tag) && !/^(checkbox|radio|button|submit|reset|image|file|range|color)$/i.test(type));
+
 /** The guard knows these as well, but it runs in the page and can be hindered. */
 const SECRET_KIND = /(^|\s)(current-password|new-password|one-time-code|cc-\S+)(\s|$)/i;
 
@@ -68,7 +79,8 @@ const SECRET_KIND = /(^|\s)(current-password|new-password|one-time-code|cc-\S+)(
  * What the snapshot knows of the nodes of one frame, by `backendNodeId`: the
  * place in the page's view, and whether it is secret and with which contents.
  * Measured: places and scrolling are in pixels of the screen, from the top of
- * the document, and `ratio` of them make one of the page.
+ * the document, and `ratio` of them make one of the page. `marked` is null when
+ * the guard cannot tell, and then every field with text counts as secret.
  */
 export function boxesOf({ documents, strings }, frame, place, ratio, marked) {
   const boxes = new Map();
@@ -81,7 +93,7 @@ export function boxesOf({ documents, strings }, frame, place, ratio, marked) {
     for (let at = 0; at < list.length; at += 2) attributes[strings[list[at]].toLowerCase()] = strings[list[at + 1]];
     const box = {
       rect: [0, 0, 0, 0],
-      secret: marked.has(id) || /^\s*password\s*$/i.test(attributes.type) || SECRET_KIND.test(attributes.autocomplete),
+      secret: (marked ? marked.has(id) : isTyped(strings[nodes.nodeName[i]], attributes.type)) || /^\s*password\s*$/i.test(attributes.type) || SECRET_KIND.test(attributes.autocomplete),
       contents: [attributes.value, strings[nodes.nodeValue[i]]],
     };
     boxes.set(id, box);
@@ -104,28 +116,73 @@ export function boxesOf({ documents, strings }, frame, place, ratio, marked) {
   return boxes;
 }
 
-/** Takes what the secret fields contain out of any other text. */
-function hiding(ax, boxes) {
+const isTooMuch = secrets =>
+  secrets.size > MOST_STRINGS || [...secrets].reduce((sum, secret) => sum + secret.length, 0) > MOST_CHARACTERS;
+
+/** What the secret fields of one frame contain, as it may be written elsewhere. */
+function secretsOf(nodes, boxes) {
   const secrets = new Set();
   const add = content => {
     const whole = text(content).toWellFormed();
+    if (whole.length > MOST_CHARACTERS) throw new Error(TOO_MANY);
     for (const part of [whole, ...whole.split('\n')]) {
       const plain = part.trim().replace(/\s+/g, ' ');
-      if ([...plain].length < SHORTEST_SECRET) continue;
-      for (const form of [part, plain, encodeURIComponent(part)]) secrets.add(form);
+      if ([...plain].length >= SHORTEST_SECRET) secrets.add(part).add(plain);
     }
+    if (secrets.size > MOST_STRINGS) throw new Error(TOO_MANY);
   };
-  for (const [frame, nodes] of ax) {
-    const known = boxes.get(frame);
-    for (const { secret, contents } of known.values()) if (secret) contents.forEach(add);
-    // It may have been typed since the snapshot.
-    for (const node of nodes) if (known.get(node.backendDOMNodeId)?.secret) add(node.value?.value);
+  for (const { secret, contents } of boxes.values()) if (secret) contents.forEach(add);
+  // It may have been typed since the snapshot.
+  for (const node of nodes) if (boxes.get(node.backendDOMNodeId)?.secret) add(node.value?.value);
+  if (isTooMuch(secrets)) throw new Error(TOO_MANY);
+  return secrets;
+}
+
+/** One character of an address, however it is written, or any single one. */
+const WRITTEN = /%[0-7][\da-f]|%[cd][\da-f]%[89ab][\da-f]|%e[\da-f](?:%[89ab][\da-f]){2}|%f[0-7](?:%[89ab][\da-f]){3}|[^]/gi;
+function decode(written) {
+  try {
+    return written.length > 1 ? decodeURIComponent(written) : written;
+  } catch {
+    return written;
   }
+}
+/** `plus` is what a plus stands for. In a form it is a space. */
+function hideEncoded(string, secrets, plus) {
+  const parts = string.match(WRITTEN) ?? [];
+  const at = [];
+  let plain = '';
+  parts.forEach((part, i) => {
+    const one = part === '+' ? plus : decode(part);
+    for (let unit = 0; unit < one.length; unit++) at.push(i);
+    plain += one;
+  });
+  for (const secret of secrets) {
+    for (let i = plain.indexOf(secret); i >= 0; i = plain.indexOf(secret, i + secret.length)) {
+      parts.fill('', at[i], at[i + secret.length - 1] + 1);
+      parts[at[i]] = HIDDEN;
+    }
+  }
+  return parts.join('');
+}
+
+/** A single character at first, or the word itself could be taken for a secret. */
+const HIDDEN = '\0';
+/** Takes the secrets out of any other text. `cost` says about how much work that is. */
+function hiding(secrets) {
   // One may contain another.
   const all = [...secrets].sort((a, b) => b.length - a.length);
-  // A single character at first, or the word itself could be taken for a secret.
-  return string => all.reduce((left, secret) => left.replaceAll(secret, '\0'), string).replaceAll('\0', '[hidden]');
+  const hide = string => {
+    if (!all.length) return string;
+    let left = all.reduce((rest, secret) => rest.replaceAll(secret, HIDDEN), string);
+    if (/[%+]/.test(left)) left = hideEncoded(hideEncoded(left, all, ' '), all, '+');
+    return left.replaceAll(HIDDEN, '[hidden]');
+  };
+  return { hide, cost: string => (all.length ? string.length * (all.length + 50) : 0) };
 }
+
+const allSecrets = (ax, boxes) =>
+  [...ax].reduce((all, [frame, nodes]) => all.union(secretsOf(nodes, boxes.get(frame))), new Set());
 
 const isIn = ([x, y, width, height], [left, top, w, h]) =>
   width > 0 && height > 0 && x < left + w && y < top + h && x + width > left && y + height > top;
@@ -135,7 +192,7 @@ const isIn = ([x, y, width, height], [left, top, w, h]) =>
  * `boxesOf` and `view` what can be seen in the page's view, each by frame.
  * What is in view comes first.
  */
-export function compact(ax, boxes, view, limits) {
+export function compact(ax, boxes, view, limits, secrets = allSecrets(ax, boxes)) {
   const found = { controls: [], texts: [], areas: [] };
   for (const [frame, nodes] of ax) {
     const known = boxes.get(frame);
@@ -179,18 +236,22 @@ export function compact(ax, boxes, view, limits) {
     }
   }
 
-  const hide = hiding(ax, boxes);
-  const cut = (string, longest) => hide(string).slice(0, longest).toWellFormed();
+  const { hide, cost } = hiding(secrets);
   let leftOut = 0;
+  let work = 0;
   const take = (list, most, characters = Infinity) => {
     const taken = [];
     let room = characters;
     for (const { item } of [...list.filter(one => one.isSeen), ...list.filter(one => !one.isSeen)]) {
       if (taken.length >= most) break;
-      const name = cut(item.name, item.role === 'StaticText' ? LONGEST_TEXT : LONGEST_NAME);
+      // Only a page with endless names has so much to look through.
+      const more = cost(item.name) + cost(item.value ?? '');
+      if (work + more > MOST_WORK) continue;
+      work += more;
+      const name = cut(hide(item.name), item.role === 'StaticText' ? LONGEST_TEXT : LONGEST_NAME);
       room -= name.length;
       if (room < 0) break;
-      taken.push({ ...item, name, value: item.value === null ? null : cut(item.value, LONGEST_NAME) });
+      taken.push({ ...item, name, value: item.value === null ? null : cut(hide(item.value), LONGEST_NAME) });
     }
     leftOut += list.length - taken.length;
     return taken;
@@ -220,15 +281,15 @@ const siteOfFrame = ({ origin, url }) => siteOf(origin) ?? siteOf(url);
 
 /** Frames share a session, and releasing a group must not take another frame's objects. */
 let groups = 0;
-/** Fields the guard has seen as secret, whatever they are now. */
+/** Fields the guard has seen as secret, whatever they are now. Null if it cannot tell. */
 async function marksOf(tab, frame) {
   const uniqueContextId = contextOf(tab, frame);
-  // No script runs in it, so nothing has been marked or changed.
-  if (!uniqueContextId) return new Set();
+  if (!uniqueContextId) return null;
   const objectGroup = `${WORLD} ${++groups}`;
   const params = { expression: SECRETS, uniqueContextId, objectGroup };
   const { result, exceptionDetails } = await command(tab, frame, 'Runtime.evaluate', params);
-  if (exceptionDetails || !result?.objectId) throw new Error('The guard does not answer.');
+  if (exceptionDetails || !result) throw new Error('The guard does not answer.');
+  if (!result.objectId) return null;
   try {
     const list = await command(tab, frame, 'Runtime.getProperties', { objectId: result.objectId, ownProperties: true });
     const fields = list.result.filter(one => one.value?.subtype === 'node');
@@ -248,6 +309,11 @@ async function measure(tab, main) {
   const [width, height, ratio] = (await command(tab, main, 'Runtime.evaluate', params)).result.value;
   return { size: [width, height], ratio };
 }
+
+const withoutQuery = url => url.split(/[?#]/)[0];
+/** An endless one loses its end as a whole. Cut inside, a part of a secret could stay. */
+const addressOf = url =>
+  cut([url, withoutQuery(url), siteOf(url) ?? ''].find(one => one.length <= LONGEST_ADDRESS) ?? '', LONGEST_ADDRESS);
 
 /** Asks every session and every frame only once. */
 const once = get => {
@@ -306,10 +372,13 @@ export async function read({ tab, sites, stop }) {
   check(stop);
   const [main, ...others] = all ?? [];
   const notRead = {
-    title: title.slice(0, LONGEST_NAME), url: url.slice(0, LONGEST_ADDRESS), size: [0, 0], controls: [], texts: [],
+    title: cut(title, LONGEST_NAME), url: addressOf(url), size: [0, 0], controls: [], texts: [],
     areas: [], frames: [{ site: (main ? siteOfFrame(main) : siteOf(url)) ?? 'unknown', read: false }], left_out: 0,
   };
-  if (!main || !isAllowed(main)) return notRead;
+  // What is secret there is not known, so the title may still repeat it.
+  const noAnswer = { ...notRead, url: addressOf(withoutQuery(url)) };
+  if (!main) return noAnswer;
+  if (!isAllowed(main)) return notRead;
 
   const view = measure(tab, main);
   const place = placing(tab, all, view);
@@ -325,35 +394,42 @@ export async function read({ tab, sites, stop }) {
     ]);
     // After the rest, so that a field that was shown in between is marked.
     const boxes = boxesOf(shot, frame.frame, at, ratio, await marksOf(tab, frame));
-    return { frame, nodes, boxes, seen: at?.seen };
+    return { frame, nodes, boxes, seen: at?.seen, secrets: secretsOf(nodes, boxes) };
   };
   const reading = new Map([main, ...others.filter(isAllowed)].map(frame => [frame, readFrame(frame)]));
   for (const work of reading.values()) work.catch(() => {});
 
   const isAlive = await Promise.race([view, silent]);
   const page = isAlive && (await Promise.race([reading.get(main), late]));
-  if (!page) return notRead;
+  if (!page) return noAnswer;
   const soon = wait(FRAMES);
   const rest = await Promise.all(others.map(frame => Promise.race([reading.get(frame)?.catch(() => null), soon])));
 
   // Another page may have come into a frame meanwhile, from another site too.
   const after = await Promise.race([frames(tab), wait(FRAMES)]);
   check(stop);
-  if (!after) return notRead;
+  if (!after) return noAnswer;
   const isSame = ({ frame, loader, origin }) =>
     after.some(now => now.frame === frame && now.loader === loader && now.origin === origin);
   if (!isSame(main)) throw new Error('The page changed while it was read. Look again.');
-  const parts = [page, ...rest.filter(part => part && isSame(part.frame))];
+  const parts = [];
+  let secrets = new Set();
+  for (const part of [page, ...rest.filter(part => part && isSame(part.frame))]) {
+    const more = secrets.union(part.secrets);
+    // One frame may have few enough and all of them too many.
+    if (isTooMuch(more)) continue;
+    secrets = more;
+    parts.push(part);
+  }
 
   const by = key => new Map(parts.map(part => [part.frame.frame, part[key]]));
-  const [ax, boxes] = [by('nodes'), by('boxes')];
-  const hide = hiding(ax, boxes);
+  const { hide } = hiding(secrets);
   return {
     ...notRead,
-    title: hide(title).slice(0, LONGEST_NAME),
-    url: hide(url).slice(0, LONGEST_ADDRESS),
+    title: cut(hide(title), LONGEST_NAME),
+    url: cut(hide(addressOf(url)), LONGEST_ADDRESS),
     size: (await view).size,
-    ...compact(ax, boxes, by('seen'), LIMITS),
+    ...compact(by('nodes'), by('boxes'), by('seen'), LIMITS, secrets),
     frames: others.map(frame => ({
       site: siteOfFrame(frame) ?? 'unknown', read: parts.some(part => part.frame === frame),
     })),

@@ -58,6 +58,30 @@ export default async t => {
   ok('a frame inside a frame has its place too', second[0] - first[0] === 153 && second[1] - first[1] === 93 &&
     second[2] === first[2], first, second);
 
+  // Browser zoom, on a scrolled page.
+  await load(tab, `${site}/read.html?localhost`);
+  const zoom = factor => t.inWorker(`chrome.tabs.setZoom(${tab}, ${factor})`);
+  await zoom(1.5);
+  await until('it is larger', () => page(tab, 'devicePixelRatio === 3'));
+  await page(tab, 'scrollTo(0, 1500)');
+  await press(pays(await loaded([site, otherSite], 1))[0]);
+  await page(tab, 'document.getElementById("low").scrollIntoView({ block: "center" })');
+  await press((await read(site)).controls.find(c => c.name === 'Low'));
+  const zoomed = await read(site, otherSite);
+  ok('with a browser zoom of 150 % a press hits the button, in a frame too', has(zoomed.texts, 'pressed true') &&
+    has(zoomed.texts, 'paid localhost true'), zoomed.texts);
+  await zoom(1);
+
+  // Names Chrome computes from what is inside, in one process and in two.
+  for (const [host, inner] of [['a.localhost', 'x.a.localhost'], ['127.0.0.1', 'localhost']]) {
+    const [outside, inside] = [host, inner].map(name => `http://${name}:${port}`);
+    await load(tab, `${outside}/named.html?${inner}`);
+    await loaded([outside, inside], 9);
+    const named = await read(outside);
+    ok(`no name repeats the text of a frame that is not allowed, ${host}`, !/Öde|Total/.test(JSON.stringify(named)) &&
+      has(named.controls, 'Around'), named.controls);
+  }
+
   // Origins that are no site.
   await load(tab, `${site}/origins.html`);
   const origins = await loaded([site], 1);
@@ -87,6 +111,18 @@ export default async t => {
   await app.ask('release', { tab });
   await app.ask('attach', { tab });
   await check('nor after release and a new attach');
+  ok('the guard still knows a field that has just been removed', await page(tab, `(() => {
+    const field = document.getElementById('password');
+    field.remove();
+    return __cursorious.secrets().includes(field);
+  })()`));
+
+  // Nothing of ours runs in this frame, but the page can change it.
+  await load(tab, `${site}/sandboxed.html`);
+  await page(tab, 'document.getElementById("quiet").contentDocument.getElementById("field").type = "text"');
+  const quiet = await read(site);
+  ok('nor in a frame without scripts', quiet.controls.find(c => c.name === 'Quiet')?.secret && has(quiet.texts, 'Beside') &&
+    !/quiet-value/.test(JSON.stringify(quiet)), quiet);
 
   await load(tab, `${site}/large.html`);
   let started = Date.now();

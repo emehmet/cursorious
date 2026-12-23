@@ -1,6 +1,6 @@
 // The tabs the debugger is attached to.
 import { AHEAD, BINDING, GUARD, OFF, ON, WOULD_ASK } from './guard.js';
-import { check, send } from './link.js';
+import { check, cut, send } from './link.js';
 import { begun, isShown } from './windows.js';
 
 const DEBUGGER = '1.3';
@@ -564,7 +564,7 @@ const on = {
     if (session && mine?.frame === frame.id) mine.url = frame.url;
   },
   'Page.javascriptDialogOpening'(state, session, { type, message }) {
-    const text = String(message).slice(0, LONGEST_TEXT);
+    const text = cut(String(message), LONGEST_TEXT);
     const dialog = { session, number: ++numbers, kind: type, text, isOfUser: false };
     state.dialog = dialog;
     state.dialogAt = Date.now();

@@ -18,6 +18,12 @@ export function check(stop) {
   if (isStale(stop)) throw new Error('stopped');
 }
 
+/**
+ * For every text of a page that is shortened. The application refuses a line
+ * with half a character, and then nobody gets an answer.
+ */
+export const cut = (text, longest) => text.slice(0, longest).toWellFormed();
+
 /** An event for the application. Without a port nobody wants to know. */
 export const send = message => post(port, message);
 function post(to, message) {

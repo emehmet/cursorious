@@ -211,10 +211,18 @@ function guard() {
   // The observer does not see into shadow roots, but whoever types goes there.
   window.addEventListener('focusin', event => mark(event.composedPath()[0]), true);
   const isMarked = field => secrets.has(field);
-  /** Those that are on the page now. */
+  /**
+   * Also those that have just been removed. Null where a sandbox lets no script
+   * run: there nothing has told the guard what the page around it has changed.
+   */
   const marked = () => {
+    let isHeard = false;
+    const probe = new EventTarget();
+    probe.addEventListener('probe', () => (isHeard = true));
+    probe.dispatchEvent(new Event('probe'));
+    if (!isHeard) return null;
     all = all.filter(field => field.deref());
-    return all.map(field => field.deref()).filter(field => field?.isConnected);
+    return all.map(field => field.deref()).filter(Boolean);
   };
   Object.defineProperties(state, { isSecret: { value: isMarked }, secrets: { value: marked } });
 
@@ -226,6 +234,6 @@ export const GUARD = `(${guard})()`;
 export const AHEAD = 3000;
 export const ON = `if (window.__cursorious) __cursorious.until = Date.now() + ${AHEAD}`;
 export const OFF = 'if (window.__cursorious) __cursorious.until = 0';
-/** Empty also where a guard from before an update of the extension runs. */
-export const SECRETS = 'window.__cursorious?.secrets?.() ?? []';
+/** Null also where no guard runs or one from before an update of the extension. */
+export const SECRETS = 'window.__cursorious?.secrets?.() ?? null';
 export const WOULD_ASK = '!!window.__cursorious?.wouldAsk()';

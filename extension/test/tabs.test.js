@@ -512,6 +512,14 @@ test('idle does not leave the page waiting for an open dialog', async () => {
   assert.deepEqual(answered(), [false]);
 });
 
+test('the text of a dialog is never cut in the middle of a character', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  happens(7, 'Page.javascriptDialogOpening', { type: 'alert', message: `${'x'.repeat(9999)}😀` });
+  const { text } = eventsSent('dialog')[0];
+  assert.ok(text.isWellFormed() && text.length === 10_000);
+});
+
 test('the number of an earlier dialog does nothing', async () => {
   await start();
   await ask('attach', { tab: 7 });

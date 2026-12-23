@@ -149,11 +149,11 @@ pub fn describe(page: &Page, tab: u32, positions: bool, started: Instant) -> Val
         .map(|i| entry(clean(&i.name, LONGEST_TEXT), i))
         .collect();
     let areas = page.areas.iter().map(|i| {
-        let mut entry = entry(shorten(&i.name), i);
-        if let (Some(list), Some(_)) = (entry.as_array_mut(), i.center()) {
-            list.extend([json!(i.rect[2] as i64), json!(i.rect[3] as i64)]);
+        let name = shorten(&i.name);
+        match (positions, i.center()) {
+            (true, Some([x, y])) => json!([name, x, y, i.rect[2] as i64, i.rect[3] as i64]),
+            _ => json!(name),
         }
-        entry
     });
     let mut result = json!({
         "tab": tab,
@@ -195,6 +195,8 @@ mod tests {
         closed["enabled"] = json!(false);
         let mut hidden = item(4, "Link", "More", None);
         hidden["rect"] = json!([0.0, 0.0, 0.0, 0.0]);
+        let mut away = item(9, "region", "Away", None);
+        away["rect"] = hidden["rect"].clone();
         json!({
             "title": "Shop", "url": "https://a.example/cart", "size": [900, 600],
             "controls": [
@@ -202,7 +204,7 @@ mod tests {
                 item(5, "Button", "", None), item(6, "TextField", "", Some("Izmir")),
             ],
             "texts": [item(7, "StaticText", "Total 12.50", None)],
-            "areas": [item(8, "navigation", "Main menu", None)],
+            "areas": [item(8, "navigation", "Main menu", None), away],
             "frames": [], "left_out": 0,
         })
     }
@@ -221,7 +223,7 @@ mod tests {
         assert_eq!(
             seen,
             json!({
-                "tab": 12, "title": "Shop", "size": [900, 600], "areas": ["Main menu"],
+                "tab": 12, "title": "Shop", "size": [900, 600], "areas": ["Main menu", "Away"],
                 "controls": [
                     "Save", "Name [TextField] = \"Ada\"", "Closed (disabled)", "More [Link]",
                     "[TextField] = \"Izmir\"",
@@ -235,6 +237,8 @@ mod tests {
         assert_eq!(seen["controls"][4], json!(["[Button]", 60, 36]));
         assert_eq!(seen["texts"][0], json!(["Total 12.50", 60, 36]));
         assert_eq!(seen["areas"][0], json!(["Main menu", 60, 36, 100, 30]));
+        // As in windows, one without a place is only its name.
+        assert_eq!(seen["areas"][1], "Away");
     }
 
     #[test]
