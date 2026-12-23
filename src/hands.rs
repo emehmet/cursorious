@@ -734,7 +734,7 @@ pub fn view(pid: i32) -> Result<View, String> {
     }
     ax::ask_for_page(pid, true);
     let is_away = ax::is_out_of_sight(pid);
-    let glimpse = (!is_away && ax::is_covered(pid)).then(|| ax::glimpse(pid));
+    let glimpse = (!is_away && ax::is_covered(pid)).then(|| ax::glimpse(pid, false));
     let until = Instant::now() + ms(2500);
     while is_silent(&view) && Instant::now() < until {
         sleep(ms(60));
@@ -786,7 +786,7 @@ fn read(pid: i32, pages: Option<Pages>) -> Result<Window, String> {
     if silent(&window) && is_chromium(pid) && ax::is_covered(pid) {
         ax::ask_for_page(pid, browser);
         let until = Instant::now() + ms(2500);
-        let glimpse = ax::glimpse(pid);
+        let glimpse = ax::glimpse(pid, false);
         while glimpse.is_some() && silent(&window) && Instant::now() < until {
             sleep(ms(60));
             window = ax::read_window(pid, READ_LIMIT, None)?;
@@ -1700,7 +1700,7 @@ impl<'a> Hands<'a> {
         if self.real || !is_chromium(self.pid) || !ax::is_covered(self.pid) {
             return Ok(None);
         }
-        let glimpse = ax::glimpse(self.pid);
+        let glimpse = ax::glimpse(self.pid, self.web.is_some());
         if glimpse.is_some() {
             self.pause(ms(250))?;
         }

@@ -1377,8 +1377,9 @@ pub fn is_covered(pid: i32) -> bool {
     false
 }
 
-/// Points of the screens that no window covers, well apart from each other.
-fn free_points() -> Vec<(f64, f64)> {
+/// Points of the screens that no window covers, well apart from each other, and the
+/// screen of each.
+fn free_points() -> Vec<((f64, f64), Rect)> {
     const STEP: f64 = 24.0;
     let mut displays = [0u32; 8];
     let mut count = 0;
@@ -1393,10 +1394,16 @@ fn free_points() -> Vec<(f64, f64)> {
             .iter()
             .any(|[l, t, w, h]| x >= *l && y >= *t && x < l + w && y < t + h)
     };
-    let mut points: Vec<(f64, f64)> = Vec::new();
+    let mut points: Vec<((f64, f64), Rect)> = Vec::new();
     for display in &displays[..count as usize] {
         let CGRect { origin, size } = objc2_core_graphics::CGDisplayBounds(*display);
         let (left, top, width, height) = (origin.x, origin.y, size.width, size.height);
+        let screen = Rect {
+            x: left,
+            y: top,
+            w: width,
+            h: height,
+        };
         // Below the menu bar.
         for row in 2..(height / STEP) as u32 {
             for column in 1..(width / STEP) as u32 {
@@ -1404,13 +1411,30 @@ fn free_points() -> Vec<(f64, f64)> {
                 let y = top + STEP * f64::from(row);
                 let room = free(x, y) && free(x + STEP / 2.0, y + STEP / 2.0);
                 let apart = |(a, b): &(f64, f64)| (a - x).abs().max((b - y).abs()) > 300.0;
-                if room && points.iter().all(apart) {
-                    points.push((x, y));
+                if room && points.iter().all(|(p, _)| apart(p)) {
+                    points.push(((x, y), screen));
                 }
             }
         }
     }
     points
+}
+
+/// Where a window has to stand to show one of its corners at a point, with as much as
+/// possible of the rest on the screen.
+fn showing_at((x, y): (f64, f64), window: &Rect, screen: &Rect) -> (f64, f64) {
+    let start = |at: f64, size: f64, from: f64, all: f64| {
+        let (after, before) = (at - 12.0, at + 18.0 - size);
+        let seen = |start: f64| (start + size).min(from + all) - start.max(from);
+        match seen(before) > seen(after) {
+            true => before,
+            false => after,
+        }
+    };
+    (
+        start(x, window.w, screen.x, screen.w),
+        start(y, window.h, screen.y, screen.h),
+    )
 }
 
 /// A window that was moved goes back when this is dropped.
@@ -1430,15 +1454,21 @@ impl Drop for Glimpse {
 
 /// Chromium puts a page to sleep while other windows cover it completely. This
 /// moves the window to where a bit of it shows between the windows of the user.
-/// Their order does not change. `None` when there is no such place.
-pub fn glimpse(pid: i32) -> Option<Glimpse> {
+/// Their order does not change. `None` when there is no such place. `whole`: as much of
+/// it as possible stays on the screen, as no application tells what is at a point
+/// outside of that.
+pub fn glimpse(pid: i32, whole: bool) -> Option<Glimpse> {
     let window = front_window(&application(pid)?)?;
-    let home = window.rect()?;
-    let home = (home.x, home.y);
+    let rect = window.rect()?;
+    let home = (rect.x, rect.y);
     let now = home;
     let mut glimpse = Glimpse { window, home, now };
-    for (x, y) in free_points().into_iter().take(4) {
-        if !glimpse.window.move_to(x - 12.0, y - 12.0) {
+    for ((x, y), screen) in free_points().into_iter().take(4) {
+        let (x, y) = match whole {
+            true => showing_at((x, y), &rect, &screen),
+            false => (x - 12.0, y - 12.0),
+        };
+        if !glimpse.window.move_to(x, y) {
             return None;
         }
         std::thread::sleep(Duration::from_millis(60));
@@ -2016,6 +2046,29 @@ mod tests {
         assert_eq!(latest(&[1, 2], &[1, 2, 9], &[]), Some(2));
         // 9 is of the user.
         assert_eq!(latest(&[3], &[9], &[]), None);
+    }
+    #[test]
+    fn a_covered_window_stays_on_the_screen_while_a_bit_of_it_shows() {
+        let rect = |x, y, w, h| Rect { x, y, w, h };
+        let (window, screen) = (
+            rect(60.0, 120.0, 900.0, 650.0),
+            rect(0.0, 0.0, 1496.0, 967.0),
+        );
+        // Measured: free was a strip at the lower end, where most of the page was below the
+        // screen and no point in it could be checked.
+        for free in [(24.0, 848.0), (1450.0, 848.0), (24.0, 48.0), (1450.0, 48.0)] {
+            let (x, y) = showing_at(free, &window, &screen);
+            let now = rect(x, y, window.w, window.h);
+            assert!(now.contains(free), "{free:?}");
+            assert_eq!(now.common(&screen), Some(now), "{free:?}");
+        }
+        // As before where there is room, also on a screen left of the first one.
+        assert_eq!(showing_at((24.0, 48.0), &window, &screen), (12.0, 36.0));
+        let left = rect(-1920.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(showing_at((-1896.0, 48.0), &window, &left), (-1908.0, 36.0));
+        // One that is larger than the screen shows as much as it can.
+        let large = rect(0.0, 0.0, 1600.0, 900.0);
+        assert_eq!(showing_at((24.0, 48.0), &large, &screen), (12.0, 36.0));
     }
     #[test]
     fn own_process_is_never_read() {
