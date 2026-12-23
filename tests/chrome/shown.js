@@ -66,6 +66,12 @@ export default async ({ agent, ok, page, site, inWorker, until }) => {
   }
   const all = Object.entries(told);
   ok('a secret that the page shows in another field is not told', all.every(([, one]) => /holds “Yours: \[hidden\]”/.test(one) && !one.includes('hunter')), told);
+  await js(`void document.body.insertAdjacentHTML('beforeend', '<p><button id="copy" disabled>Copy hunter22secret</button> <button id="wipe">Delete hunter22secret</button>')`);
+  const at = id => js(`(() => { const r = ${id}.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+  const disabled = await run({ click: await at('copy') });
+  ok('nor in the name of what is disabled', disabled.error?.includes('"Copy [hidden]" is disabled.') && !disabled.error.includes('hunter'), disabled);
+  const wiped = await run({ click: await at('wipe') });
+  ok('nor in a question', wiped.asked.includes('press “Delete [hidden]”') && !wiped.asked.includes('hunter'), wiped);
   await js('void (shows = text => text.toUpperCase(), mail.value = "", mail.focus())');
   const changed = await call({ type: 'Ankara' });
   ok('and what is none is', changed.page_said?.includes('“Mail” holds “ANKARA” now.'), changed);
