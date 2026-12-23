@@ -161,7 +161,7 @@ fn needed(bundle: &str, addresses: &[Option<String>]) -> Result<Vec<Site>, Strin
     Ok(sites)
 }
 /// Asks for the sites of a window. `allowed` has to be renewed for this call.
-pub fn allow_sites(
+fn allow_sites(
     allowed: &mut Allowed,
     ask: &Ask,
     bundle: &str,
@@ -1108,7 +1108,7 @@ pub struct Asked {
 /// Every Return that comes right behind the filling of one field, and the name of that.
 /// If it is the address bar, the user is only asked when the Return comes, with the
 /// address or the words.
-pub fn opens(steps: &[Step]) -> Vec<(usize, &str)> {
+fn opens(steps: &[Step]) -> Vec<(usize, &str)> {
     let (mut found, mut filled) = (Vec::new(), None);
     for (i, step) in steps.iter().enumerate() {
         match step {
@@ -1136,10 +1136,29 @@ pub fn means_bar(fields: &[(String, bool)], name: &str) -> bool {
 }
 /// While a question is open, steps can only wait for the answer. Anything else is refused
 /// before the user is asked about it.
-pub fn is_refused_now(view: &View, steps: Option<&[Step]>) -> bool {
+fn is_refused_now(view: &View, steps: Option<&[Step]>) -> bool {
     let waits = |step: &Step| matches!(step, Step::WaitText(_) | Step::WaitMs(_));
     let first = steps.and_then(<[Step]>::first);
     view.asks && (view.pages.is_empty() || first.is_some_and(|step| !waits(step)))
+}
+/// Comes before anything is done in a window, and before the question about the steps.
+/// The answer is which of them that leaves out. `is_bar`: whether a name surely means the
+/// address bar.
+pub fn allow(
+    allowed: &mut Allowed,
+    ask: &Ask,
+    bundle: &str,
+    view: &View,
+    steps: Option<&[Step]>,
+    is_bar: impl Fn(&str) -> bool,
+) -> Result<Vec<usize>, String> {
+    if is_refused_now(view, steps) {
+        return Err(QUESTION.into());
+    }
+    allow_sites(allowed, ask, bundle, &view.pages)?;
+    let opens = opens(steps.unwrap_or_default()).into_iter();
+    let opens = opens.filter(|(_, name)| is_bar(name));
+    Ok(opens.map(|(i, _)| i).collect())
 }
 
 /// What this call has filled into the address bar, as long as nothing else was done.
@@ -3720,7 +3739,34 @@ mod tests {
                 is_refused,
                 "{view:?} {steps:?}"
             );
+            // Not even about the site.
+            let user = User::new(|| true);
+            let mut allowed = user.allowed.borrow_mut();
+            let result = allow(&mut allowed, &user.ask, CHROME, view, steps, |_| true);
+            assert_eq!(result.is_err(), is_refused);
+            assert_eq!(user.asked().len(), usize::from(!is_refused));
         }
+    }
+
+    #[test]
+    fn only_a_return_in_the_address_bar_is_left_out() {
+        let steps = steps(json!([
+            {"fill": {"Message": "a"}}, {"key": "return"},
+            {"fill": {"Address and search bar": "a"}}, {"key": "return"}
+        ]));
+        let left_out = |steps| {
+            let user = User::that_may(SHOP);
+            let mut allowed = user.allowed.borrow_mut();
+            let is_bar = |name: &str| name == "Address and search bar";
+            let view = showing(SHOP);
+            allow(&mut allowed, &user.ask, CHROME, &view, steps, is_bar)
+        };
+        assert_eq!(left_out(Some(&steps)), Ok(vec![3]));
+        assert_eq!(left_out(None), Ok(vec![]));
+        let user = User::new(|| false);
+        let mut allowed = user.allowed.borrow_mut();
+        let view = showing(SHOP);
+        assert!(allow(&mut allowed, &user.ask, CHROME, &view, None, |_| true).is_err());
     }
 
     #[test]

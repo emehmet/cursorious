@@ -330,18 +330,11 @@ async fn allow_window(
             let chosen = window.map(|name| hands::choose_window(pid, &name, steps.is_some()));
             let _chosen = chosen.transpose()?;
             let view = hands::view(pid)?;
-            if window::is_refused_now(&view, steps.as_deref()) {
-                return Err(window::QUESTION.into());
-            }
             let mut allowed = allowed.lock().unwrap_or_else(|e| e.into_inner());
             allowed.renew(ticket);
             allowed.all = consent::allow_all();
-            window::allow_sites(&mut allowed, &ask, &bundle, &view.pages)?;
-            let opens = window::opens(steps.as_deref().unwrap_or_default());
-            let opens = opens
-                .into_iter()
-                .filter(|(_, name)| ax::means_bar(pid, name));
-            Ok(opens.map(|(i, _)| i).collect())
+            let is_bar = |name: &str| ax::means_bar(pid, name);
+            window::allow(&mut allowed, &ask, &bundle, &view, steps.as_deref(), is_bar)
         })
     };
     tokio::task::spawn_blocking(work)
