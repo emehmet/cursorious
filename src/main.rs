@@ -3,6 +3,7 @@
 compile_error!("Cursorious runs on macOS only.");
 
 mod ax;
+mod chrome;
 mod consent;
 mod cover;
 mod cursor;
@@ -111,6 +112,7 @@ fn watch_escape() {
 
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some(arg) if chrome::bridge::is_ours(arg) => std::process::exit(chrome::bridge::run()),
         Some("--mcp") => std::process::exit(server::bridge()),
         Some("--version") => return println!("cursorious {}", env!("CARGO_PKG_VERSION")),
         _ => {}

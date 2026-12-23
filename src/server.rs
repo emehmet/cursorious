@@ -520,6 +520,11 @@ async fn client(state: Arc<State>, stream: UnixStream, owner: u32) {
 }
 
 pub fn folder() -> Option<PathBuf> {
+    // Tests stay away from the installed application.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("CURSORIOUS_FOLDER") {
+        return Some(dir.into());
+    }
     Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/Cursorious"))
 }
 

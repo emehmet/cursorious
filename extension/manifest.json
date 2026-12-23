@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Cursorious",
+  "version": "1.2.0",
+  "minimum_chrome_version": "125",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAshZXhSNEa38AzFwRjIYCXM5xMcQOlia3GF6xbqrZ54rcufaGaMXSb2IigjyokqE7fuy3Ulhs2BXcIQcVikscP+tfBaAMqnGiZ+ZrYGLenXO8lWLcC6e9cwIdZk2Kptm620SOL9Walb22FcBcGaWF9iDADXm1rU51w1I6CqGhpTSJZKWf0cE888zN3vkWUTW+iU3m8025vx5xck3X5ZKM74SKl58aD8AK0cqdJkUHZHCZ6sN6+Xw9VQw2v+MeQF0n51/OM1QoTnf7DA81rFW2cMg6CwIfseL+V6vE83t9rrZzKCQa6azKY6sbO5PsDwvpAvuqyB0gdqUzxWBoxgexHQIDAQAB",
+  "permissions": ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms"],
+  "background": { "service_worker": "background.js", "type": "module" }
+}
