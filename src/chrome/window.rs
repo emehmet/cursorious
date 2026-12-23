@@ -282,13 +282,15 @@ pub fn is_question(node: &impl Node, role: &str) -> bool {
 }
 
 /// What may hold the infobars, such as the one that an extension is debugging the
-/// browser. They wait for no answer. Measured: a group of Chrome with nothing but alert
-/// dialogs in it, which no question stands in. See also `are_above`.
+/// browser. They wait for no answer. Measured: a group of Chrome with nothing in it but
+/// alert dialogs and, for the shadow below them, an empty group. No question stands in
+/// one. See also `are_above`.
 fn is_infobars<N: Node>(node: &N, role: &str) -> bool {
     let is_bar = |n: &N| n.role() == "AXGroup" && n.subrole() == ALERT;
+    let is_shadow = |n: &N| n.role() == "AXGroup" && n.subrole().is_empty() && n.inner().is_empty();
     role == "AXGroup" && node.subrole() == "AXApplicationGroup" && {
         let inner = node.inner();
-        !inner.is_empty() && inner.iter().all(is_bar)
+        inner.iter().any(is_bar) && inner.iter().all(|n| is_bar(n) || is_shadow(n))
     }
 }
 /// Infobars are as wide as a page and end where it begins. Questions lie over it.
@@ -2030,7 +2032,11 @@ mod tests {
         let all = node(
             "AXGroup",
             "Bilgiler",
-            vec![at(60.0, 241.0, 900.0, 56.0, bar)],
+            // The second one is the shadow it throws on the page.
+            vec![
+                at(60.0, 241.0, 900.0, 56.0, bar),
+                at(60.0, 297.0, 900.0, 14.0, node("AXGroup", "", vec![])),
+            ],
         );
         at(60.0, 241.0, 900.0, 56.0, of("AXApplicationGroup", all))
     }
@@ -2102,6 +2108,15 @@ mod tests {
             // Not only infobars, or none that Chrome calls one.
             mixed(dialog(DIALOG)),
             mixed(node("AXGroup", "", vec![dialog(ALERT)])),
+            mixed(node("AXGroup", "", vec![node("AXButton", "OK", vec![])])),
+            mixed(node("AXButton", "OK", vec![])),
+            mixed(of("AXApplicationGroup", node("AXGroup", "", vec![]))),
+            at(60.0, 241.0, 900.0, 56.0, {
+                let mut bars = infobars();
+                bars.inner.remove(0);
+                bars.inner.push(dialog(DIALOG));
+                bars
+            }),
             Fake {
                 subrole: "",
                 ..infobars()
