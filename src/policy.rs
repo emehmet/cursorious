@@ -612,6 +612,11 @@ fn address_word(url: &Url) -> Option<&'static str> {
 const PAGE_WORDS: &[&str] = &["confirm", "onaylıyorum", "tamamla"];
 /// Refusing a request is never the risky answer.
 const HARMLESS: &[&str] = &["don't allow", "izin verme"];
+/// Names that only look like two words.
+const BRANDS: &[&str] = &["PayPal", "SharePoint"];
+/// More than this, in bytes and in number, is not read but asked for.
+const MOST_TEXT: usize = 100_000;
+const MOST_PARTS: usize = 100;
 const BIN: &[char] = &['🗑', '🚮'];
 /// Say enough without a word. A cross does not, as it closes or deletes.
 const SIGNS: &str = "‹›«»<>←→↑↓⟨⟩❮❯…⋯⋮☰≡▾▸▴◂▼▶▲◀";
@@ -682,6 +687,12 @@ impl Risky {
 /// there is to say about it.
 fn risky_part(parts: &[&str]) -> Option<(String, Option<String>)> {
     let says = |word: &str| format!("it says “{word}”");
+    // A page could keep the application busy.
+    if parts.len() > MOST_PARTS || parts.iter().map(|part| part.len()).sum::<usize>() > MOST_TEXT {
+        let mut shown = parts.iter().take(2).map(|part| shown(part));
+        let part = shown.find(|part| !part.is_empty()).unwrap_or_default();
+        return Some((part, Some("too much is written there to check it".into())));
+    }
     for part in parts {
         let Some(risk) = risk(part) else { continue };
         let part = shown(part);
@@ -697,7 +708,8 @@ fn risky_part(parts: &[&str]) -> Option<(String, Option<String>)> {
     let count = parts.len();
     let beside = (2..count).map(|i| (i - 1, i));
     let pairs = (0..count.min(2)).flat_map(|i| (i + 1..count).map(move |j| (i, j)));
-    for (one, other) in pairs.chain(beside) {
+    let differ = pairs.chain(beside).filter(|(i, j)| parts[*i] != parts[*j]);
+    for (one, other) in differ {
         for (a, b) in [(one, other), (other, one)] {
             if RISKY.find_across(&words[a], &words[b]).is_some() {
                 return Some((shown(&format!("{} {}", parts[a], parts[b])), None));
@@ -722,8 +734,8 @@ fn risk(text: &str) -> Option<Risk> {
     if text.contains(BIN) {
         return Some(Risk::Word("🗑"));
     }
-    if mixes_alphabets(text) {
-        return Some(Risk::Odd("it mixes alphabets"));
+    if has_false_letters(text) {
+        return Some(Risk::Odd("its letters may not be what they look like"));
     }
     // Something invisible may divide a word as well as join two.
     [false, true].into_iter().find_map(|apart| {
@@ -765,7 +777,8 @@ fn is_invisible(c: char) -> bool {
 
 /// The words of a text, written so that what looks the same is the same: small
 /// letters without accents, i, l and 1 as one, other alphabets as the letters
-/// they look like. `apart` divides words at digits and at what is invisible.
+/// they look like. `apart` divides words at digits, at what is invisible and
+/// before a capital letter: "DeleteAccount".
 fn fold(text: &str, apart: bool) -> Vec<String> {
     let is_sign = |c: char| c.is_ascii_digit() || "|@$".contains(c);
     let mut words = Vec::new();
@@ -786,11 +799,20 @@ fn fold(text: &str, apart: bool) -> Vec<String> {
 
 /// Small letters without accents, in their usual form.
 fn plain(text: &str, apart: bool) -> String {
-    let seen = text.chars().filter_map(|c| match is_invisible(c) {
-        true => apart.then_some(' '),
-        false => Some(c),
-    });
-    let seen: String = seen.collect();
+    let whole = |text: String, brand: &&str| text.replace(brand, &brand.to_lowercase());
+    let text = BRANDS.iter().fold(text.to_string(), whole);
+    let mut seen = String::with_capacity(text.len());
+    let mut was_small = false;
+    for c in text.chars() {
+        let is_seen = !is_invisible(c);
+        if apart && (!is_seen || (was_small && c.is_uppercase())) {
+            seen.push(' ');
+        }
+        if is_seen {
+            seen.push(c);
+        }
+        was_small = c.is_lowercase();
+    }
     let usual = autoreleasepool(|_| {
         let text = NSString::from_str(&seen);
         text.decomposedStringWithCompatibilityMapping().to_string()
@@ -840,14 +862,15 @@ fn looks_like(c: char) -> char {
     }
 }
 
-/// A word with Latin letters and with others that look like them.
-fn mixes_alphabets(text: &str) -> bool {
+/// A word with Latin letters and with others that look like them, or in one of
+/// two alphabets that hardly any page uses for anything else.
+fn has_false_letters(text: &str) -> bool {
+    let is_rare = |c: char| matches!(c, '\u{13a0}'..='\u{13ff}' | '\u{ab70}'..='\u{abbf}' | '\u{a4d0}'..='\u{a4ff}');
     let is_other = |c: char| match c {
         // Units: 5 μm, 10 kΩ.
         'μ' | 'ω' => false,
-        '\u{370}'..='\u{58f}' | '\u{10a0}'..='\u{10ff}' | '\u{13a0}'..='\u{13ff}' => true,
-        '\u{1c80}'..='\u{1c8f}' | '\u{2c80}'..='\u{2cff}' | '\u{a4d0}'..='\u{a4ff}' => true,
-        '\u{a640}'..='\u{a69f}' | '\u{ab70}'..='\u{abbf}' => true,
+        '\u{370}'..='\u{58f}' | '\u{10a0}'..='\u{10ff}' => true,
+        '\u{1c80}'..='\u{1c8f}' | '\u{2c80}'..='\u{2cff}' | '\u{a640}'..='\u{a69f}' => true,
         // Rare forms of Latin letters.
         '\u{180}'..='\u{2af}' | '\u{1d00}'..='\u{1dbf}' | '\u{2c60}'..='\u{2c7f}' => {
             !looks_like(c).is_ascii()
@@ -855,9 +878,10 @@ fn mixes_alphabets(text: &str) -> bool {
         '\u{a720}'..='\u{a7ff}' | '\u{ab30}'..='\u{ab6f}' => !looks_like(c).is_ascii(),
         _ => false,
     };
-    plain(text, false)
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|word| word.contains(|c: char| c.is_ascii_alphabetic()) && word.contains(is_other))
+    let text = plain(text, false);
+    let is_mixed =
+        |word: &str| word.contains(|c: char| c.is_ascii_alphabetic()) && word.contains(is_other);
+    text.contains(is_rare) || text.split(|c: char| !c.is_alphanumeric()).any(is_mixed)
 }
 
 #[cfg(test)]
@@ -1085,6 +1109,8 @@ mod tests {
             "Silhouette",
             "Year’s end",
             "PayPal",
+            "SharePoint",
+            "YouTube",
             "Postage",
             "A B C D E",
             "iPhone'da",
@@ -1112,6 +1138,12 @@ mod tests {
             (link("https://other.example/a/b?page=2#part"), Press, Go),
             (link("https://example.com/how-to-delete-files"), Press, Go),
             (link("https://example.com/#comments"), Key("return"), Go),
+            // The same text twice, whose end and beginning would make "logout".
+            (
+                json!({"name": "Out of log", "text": "Out of log"}),
+                Press,
+                Go,
+            ),
             // The only name there is.
             (json!({"text": "Bold"}), Press, Go),
             (
@@ -1378,8 +1410,8 @@ mod tests {
 
     #[test]
     fn a_page_cannot_hide_a_risky_name() {
-        let long = format!("{} Delete account", "Welcome to the page ".repeat(5000));
-        let long_first = format!("Delete account {}", "and go on ".repeat(5000));
+        let long = format!("{} Delete account", "Welcome to the page ".repeat(1000));
+        let long_first = format!("Delete account {}", "and go on ".repeat(2000));
         let names = [
             "",
             "  \n",
@@ -1420,6 +1452,9 @@ mod tests {
             "Çıkış\u{a0}yap",
             "Satın  al",
             "Delete3",
+            "DeleteAccount",
+            "ᎠᎬᏞᎬᎢᎬ",
+            "ꓓꓰꓡꓰꓔꓰ",
             "Home|Delete",
             "🅳🅴🅻🅴🆃🅴",
             "Nехt",
@@ -1460,6 +1495,13 @@ mod tests {
                 Ask,
             ),
             (json!({"name": "Don’t allow", "text": "Delete"}), Press, Ask),
+            // Too much to look through.
+            (button(&"and go on ".repeat(50_000)), Press, Ask),
+            (
+                json!({"name": "Bold", "around": vec![("Label", "a"); 200]}),
+                Press,
+                Ask,
+            ),
         ]);
     }
 
