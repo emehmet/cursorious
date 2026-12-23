@@ -33,7 +33,7 @@ pub async fn call(told: &Told, args: Args, ticket: u64, ask: Ask) -> Result<Valu
         let mut allowed = allowed.lock().unwrap_or_else(|e| e.into_inner());
         allowed.renew(ticket);
         allowed.all = consent::allow_all();
-        let mut questions = Dialogs { ask, ticket };
+        let mut questions = Dialogs::new(ask, ticket);
         autoreleasepool(|_| run::call(&mut allowed, &mut questions, &client, &args))
     };
     tokio::task::spawn_blocking(work)

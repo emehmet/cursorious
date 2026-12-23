@@ -172,7 +172,7 @@ fn allow_sites(
     let ticket = allowed.ticket;
     for site in needed(bundle, addresses)? {
         let ask = ask.clone();
-        allowed.site(&site, || Dialogs { ask, ticket }.site(&site, None))?;
+        allowed.site(&site, || Dialogs::new(ask, ticket).site(&site, None))?;
     }
     Ok(())
 }
@@ -1070,15 +1070,16 @@ pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result
                 let may_differ = *behind || text.trim().contains(char::is_whitespace);
                 if !allowed.may(&site) {
                     let plain = ask.clone();
-                    let ask: Ask = Arc::new(move |header, message, ticket| match may_differ {
-                        true => {
-                            let (header, message) =
-                                with_keyword((header.into(), message.into()), true, turkish());
-                            plain(&header, &message, ticket)
-                        }
-                        false => plain(header, message, ticket),
-                    });
-                    let mut dialogs = Dialogs { ask, ticket };
+                    let ask: Ask =
+                        Arc::new(move |header, message, ticket, is_over| match may_differ {
+                            true => {
+                                let (header, message) =
+                                    with_keyword((header.into(), message.into()), true, turkish());
+                                plain(&header, &message, ticket, is_over)
+                            }
+                            false => plain(header, message, ticket, is_over),
+                        });
+                    let mut dialogs = Dialogs::new(ask, ticket);
                     return allowed.site(&site, || dialogs.site(&site, Some(url.as_str())));
                 }
                 // The question before the steps leaves this one out, see `Step::Open`.
@@ -1103,7 +1104,7 @@ pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result
             "The user did not allow this action.",
         ),
     };
-    if allowed.all || allowed.hears(|| ask(&header, &message, ticket))? {
+    if allowed.all || allowed.hears(|| ask(&header, &message, ticket, &|| false))? {
         return Ok(());
     }
     Err(refused.into())
@@ -1598,7 +1599,7 @@ mod tests {
             allowed.renew(stop::count());
             User {
                 allowed: RefCell::new(allowed),
-                ask: Arc::new(move |header, message, _| {
+                ask: Arc::new(move |header, message, _, _| {
                     heard.lock().unwrap().push(format!("{header} {message}"));
                     says()
                 }),

@@ -227,7 +227,7 @@ pub fn answers() -> Option<PathBuf> {
 /// It holds `[[part of the question, answer, milliseconds until then], …]`. A
 /// question that is not in it is a no. All of them are noted beside it.
 #[cfg(debug_assertions)]
-fn answer_from(file: &Path, question: &str) -> bool {
+fn answer_from(file: &Path, question: &str, ticket: u64, is_over: &dyn Fn() -> bool) -> bool {
     use std::io::Write;
     let asked = std::fs::OpenOptions::new()
         .create(true)
@@ -240,25 +240,32 @@ fn answer_from(file: &Path, question: &str) -> bool {
     let Some((_, answer, after)) = found else {
         return false;
     };
-    std::thread::sleep(Duration::from_millis(*after));
+    let until = Instant::now() + Duration::from_millis(*after);
+    while Instant::now() < until {
+        if stop::count() != ticket || is_over() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     *answer
 }
 
-fn show_question(header: &str, message: &str, ticket: u64) -> bool {
+fn show_question(header: &str, message: &str, ticket: u64, is_over: &dyn Fn() -> bool) -> bool {
     #[cfg(debug_assertions)]
     if let Some(file) = answers() {
-        return answer_from(&file, &format!("{header}\n{message}"));
+        let question = format!("{header}\n{message}");
+        return answer_from(&file, &question, ticket, is_over);
     }
     let (allow, deny) = if turkish() {
         ("İzin ver", "İzin verme")
     } else {
         ("Allow", "Don’t Allow")
     };
-    consent::ask(header, message, allow, deny, ticket)
+    consent::ask(header, message, allow, deny, ticket, is_over)
 }
 async fn ask(state: &State, header: String, message: String, ticket: u64) -> bool {
     let ask = state.ask.clone();
-    tokio::task::spawn_blocking(move || ask(&header, &message, ticket))
+    tokio::task::spawn_blocking(move || ask(&header, &message, ticket, &|| false))
         .await
         .unwrap_or(false)
 }
@@ -944,7 +951,7 @@ mod tests {
         fn new(says: bool) -> Self {
             let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
             let heard = asked.clone();
-            let ask = move |header: &str, message: &str, _ticket: u64| {
+            let ask = move |header: &str, message: &str, _: u64, _: &dyn Fn() -> bool| {
                 heard.lock().unwrap().push(format!("{header} {message}"));
                 says
             };

@@ -75,7 +75,7 @@ pub fn toggle_allow_all() {
     };
     // The answer takes a while and the main thread has to stay free for Escape.
     std::thread::spawn(move || {
-        if ask(header, message, allow, deny, stop::count()) {
+        if ask(header, message, allow, deny, stop::count(), &|| false) {
             set_allow_all(true);
         }
     });
@@ -84,15 +84,30 @@ pub fn toggle_allow_all() {
 const ALTERNATE: usize = 1;
 const WAIT: Duration = Duration::from_secs(45);
 
-/// Blocks until the user answers, 45 seconds pass or the user stops everything.
+/// Blocks until the user answers, 45 seconds pass, the user stops everything or
+/// `is_over` says that there is nothing left to ask about.
 /// Return presses the default button, which refuses. macOS ignores Escape in
 /// this dialog, so it is watched here: one press refuses and closes it.
-pub fn ask(header: &str, message: &str, allow: &str, deny: &str, ticket: u64) -> bool {
-    answer(header, message, allow, deny, ticket) == Some(true)
+pub fn ask(
+    header: &str,
+    message: &str,
+    allow: &str,
+    deny: &str,
+    ticket: u64,
+    is_over: &dyn Fn() -> bool,
+) -> bool {
+    answer(header, message, allow, deny, ticket, is_over) == Some(true)
 }
 
 /// The same for a question with two good answers: `None` when there was none.
-pub fn answer(header: &str, message: &str, allow: &str, deny: &str, ticket: u64) -> Option<bool> {
+pub fn answer(
+    header: &str,
+    message: &str,
+    allow: &str,
+    deny: &str,
+    ticket: u64,
+    is_over: &dyn Fn() -> bool,
+) -> Option<bool> {
     // Nobody could click the answer.
     crate::lock::release();
     let escapes = stop::escapes();
@@ -149,7 +164,8 @@ pub fn answer(header: &str, message: &str, allow: &str, deny: &str, ticket: u64)
                 };
                 break;
             }
-            if stop::escapes() != escapes || stop::count() != ticket || Instant::now() > until {
+            let is_stopped = stop::escapes() != escapes || stop::count() != ticket;
+            if is_stopped || is_over() || Instant::now() > until {
                 CFUserNotificationCancel(dialog);
                 break;
             }

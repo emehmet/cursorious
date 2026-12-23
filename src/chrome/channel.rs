@@ -34,6 +34,8 @@ const PROTOCOL: u64 = 1;
 /// A stop wakes a request without taking its lock, so it can come too early to
 /// be noticed. Then it is noticed this much later.
 const LOOK: Duration = Duration::from_millis(50);
+/// So many events wait at most, and only the newest stay. A call ends at fewer.
+const MOST_WAITING: usize = 200;
 /// A tab that comes up this soon after a click was brought up by the user.
 const SWITCH: Duration = Duration::from_secs(1);
 
@@ -62,7 +64,6 @@ impl fmt::Display for Failure {
 }
 
 /// What happens in Chrome without being asked for.
-#[allow(dead_code)] // Task 9
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
 pub enum Event {
@@ -73,6 +74,16 @@ pub enum Event {
         text: String,
         /// The extension has answered it between two calls.
         answered: bool,
+        /// Of its frame, if that has one.
+        site: Option<String>,
+        /// The document, for `hide`. The same in the others.
+        page: Option<String>,
+    },
+    /// The user has answered this dialog in the tab.
+    Closed {
+        tab: i64,
+        dialog: u64,
+        accepted: bool,
     },
     Held {
         /// Goes back to the extension as it came.
@@ -80,21 +91,59 @@ pub enum Event {
         tab: i64,
         url: String,
         unsaved: bool,
+        /// The site of the page that is there now.
+        from: Option<String>,
     },
     Popup {
         tab: i64,
         url: String,
         sized: bool,
         post: bool,
+        page: Option<String>,
     },
     Download {
         tab: i64,
-        url: String,
+        site: Option<String>,
+        name: String,
+        page: Option<String>,
+        /// It has begun between two calls.
+        late: bool,
+    },
+    /// The page wanted the user to choose some.
+    Files {
+        tab: i64,
+    },
+    /// So much of what has come between two calls is not told.
+    More {
+        tab: i64,
+        count: u64,
     },
     Detached {
         tab: i64,
-        reason: String,
     },
+}
+impl Event {
+    pub fn tab(&self) -> i64 {
+        match self {
+            Event::Dialog { tab, .. }
+            | Event::Closed { tab, .. }
+            | Event::Held { tab, .. }
+            | Event::Popup { tab, .. }
+            | Event::Download { tab, .. }
+            | Event::Files { tab }
+            | Event::More { tab, .. }
+            | Event::Detached { tab } => *tab,
+        }
+    }
+    /// It is from between two calls, and meant for the next one with this tab.
+    fn is_kept(&self) -> bool {
+        matches!(
+            self,
+            Event::Dialog { answered: true, .. }
+                | Event::Download { late: true, .. }
+                | Event::More { .. }
+        )
+    }
 }
 
 /// Held only to copy, add or remove an entry.
@@ -169,6 +218,8 @@ struct State {
     waiting: HashMap<u64, Option<Answer>>,
     /// Those not handled yet, with the value of the stop counter when they came.
     events: VecDeque<(u64, Event)>,
+    /// What is told only to the next call with that tab.
+    kept: VecDeque<Event>,
     /// How many events have come in all.
     came: u64,
     /// The active tab of the window that has the focus.
@@ -223,6 +274,25 @@ impl Channel {
     /// The process of Chrome.
     pub fn pid(&self) -> i32 {
         self.pid
+    }
+
+    pub fn is_gone(&self) -> bool {
+        lock(&self.state).gone
+    }
+    /// Looks through the events that nobody has handled yet, as nobody can while a
+    /// question is open.
+    pub fn find<T>(&self, ticket: u64, wanted: impl FnMut(&Event) -> Option<T>) -> Option<T> {
+        let state = lock(&self.state);
+        let now = state.events.iter().filter(|(stops, _)| *stops >= ticket);
+        now.map(|(_, event)| event).find_map(wanted)
+    }
+    /// What has come between two calls in this tab.
+    pub fn take_kept(&self, chrome_tab: i64) -> Vec<Event> {
+        let kept = &mut lock(&self.state).kept;
+        let all = std::mem::take(kept).into_iter();
+        let (its, others) = all.partition(|event| event.tab() == chrome_tab);
+        *kept = others;
+        Vec::from(its)
     }
 
     /// Whether this is the active tab of the Chrome window that has the focus.
@@ -373,11 +443,20 @@ impl Channel {
             eprintln!("Stopped with Cancel in Chrome.");
             return stop::stop();
         }
-        match serde_json::from_value(message) {
+        match serde_json::from_value::<Event>(message) {
             Ok(event) => {
                 let mut state = lock(&self.state);
-                state.came += 1;
-                state.events.push_back((stop::count(), event));
+                if event.is_kept() {
+                    state.kept.push_back(event);
+                } else {
+                    state.came += 1;
+                    state.events.push_back((stop::count(), event));
+                }
+                // The first ones count as handled.
+                let more = state.events.len().saturating_sub(MOST_WAITING);
+                state.events.drain(..more);
+                let more = state.kept.len().saturating_sub(MOST_WAITING);
+                state.kept.drain(..more);
                 drop(state);
                 self.news.notify_all();
             }
@@ -641,7 +720,8 @@ pub mod tests {
         }
         /// The next command, if one comes soon.
         pub fn poll(&mut self) -> Option<Value> {
-            self.write.set_read_timeout(Some(ms(5))).unwrap();
+            // Not possible any more after `close`.
+            self.write.set_read_timeout(Some(ms(5))).ok()?;
             self.read.read_until(b'\n', &mut self.part).ok()?;
             let line = std::mem::take(&mut self.part);
             serde_json::from_slice(&line).ok()
@@ -658,6 +738,10 @@ pub mod tests {
         }
         pub fn answer(&mut self, command: &Value, ok: Value) {
             self.send(json!({"id": command["id"], "ok": ok}));
+        }
+        /// The bridge ends.
+        pub fn close(&self) {
+            self.write.shutdown(std::net::Shutdown::Both).unwrap();
         }
         pub fn shows(&mut self, tab: i64, before: i64) {
             self.send(json!({"event": "visible", "tab": tab, "before": before, "focused": true}));
@@ -781,6 +865,8 @@ pub mod tests {
                 kind: "confirm".into(),
                 text: "Sure?".into(),
                 answered: false,
+                site: None,
+                page: None,
             };
             assert_eq!(events, [dialog]);
         });
