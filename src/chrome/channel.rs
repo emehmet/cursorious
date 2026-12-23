@@ -45,8 +45,10 @@ pub enum Failure {
     Unknown,
     /// The connection has ended.
     Gone,
-    /// By the extension, by the handler of the events or before sending.
+    /// By the extension, or by the handler of the events.
     Refused(String),
+    /// The same, but before anything was sent.
+    Unsent(String),
 }
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -54,7 +56,7 @@ impl fmt::Display for Failure {
             Failure::Stopped => "Stopped by the user.",
             Failure::Unknown => "Chrome did not answer in time. It is not known whether this took effect. Look again before you repeat it.",
             Failure::Gone => "The connection to Chrome has ended. It is not known whether the last step took effect. Look again before you repeat it.",
-            Failure::Refused(why) => why,
+            Failure::Refused(why) | Failure::Unsent(why) => why,
         })
     }
 }
@@ -250,11 +252,11 @@ impl Channel {
         on_event: &mut dyn FnMut(Event) -> Result<(), String>,
     ) -> Result<Value, Failure> {
         if let Some(why) = &self.refused {
-            return Err(Failure::Refused(why.clone()));
+            return Err(Failure::Unsent(why.clone()));
         }
         let (id, line) = self.command(ticket, cmd, args);
         if line.len() > MAX_TO_CHROME {
-            return Err(Failure::Refused(
+            return Err(Failure::Unsent(
                 "This is too long for Chrome. Nothing was sent.".into(),
             ));
         }
@@ -266,7 +268,10 @@ impl Channel {
             let Some(event) = lock(&self.state).next_event(ticket, before) else {
                 break;
             };
-            handle(event, ticket, on_event)?;
+            handle(event, ticket, on_event).map_err(|e| match e {
+                Failure::Refused(why) => Failure::Unsent(why),
+                e => e,
+            })?;
         }
         lock(&self.state).waiting.insert(id, None);
         // After the end of the channel nobody takes it, and `gone` is set.
@@ -1084,7 +1089,7 @@ pub mod tests {
         let answer = chrome
             .channel
             .request(stop::count(), "insert", args, ms(100), &mut no_event);
-        assert!(matches!(answer, Err(Failure::Refused(_))), "{answer:?}");
+        assert!(matches!(answer, Err(Failure::Unsent(_))), "{answer:?}");
         assert!(chrome.hears_nothing());
     }
 
