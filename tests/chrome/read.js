@@ -66,6 +66,8 @@ export default async t => {
   await zoom(1.5);
   await until('it is larger', () => page(tab, 'devicePixelRatio === 3'));
   await page(tab, 'scrollTo(0, 1500)');
+  // Out of view the frame has not taken over the zoom, and until then its places are the old ones.
+  await sleep(300);
   await press(pays(await loaded([site, otherSite], 1))[0]);
   await page(tab, 'document.getElementById("low").scrollIntoView({ block: "center" })');
   await press((await read(site)).controls.find(c => c.name === 'Low'));
@@ -87,9 +89,11 @@ export default async t => {
   // Origins that are no site.
   await load(tab, `${site}/origins.html`);
   const origins = await loaded([site], 1);
+  // Chrome gives them in any order.
+  const kinds = origins.frames.map(f => `${f.site} ${f.read}`).sort();
   ok('what a page has written into a frame is its own, what has no origin is not read', has(origins.controls, 'Of the page') &&
     !has(origins.controls, 'In a sandbox') && !has(origins.controls, 'Of nobody') &&
-    `${origins.frames.map(f => [f.site, f.read])}` === `${[[site, true], ['unknown', false], ['unknown', false], [site, true]]}`,
+    `${kinds}` === `${[`${site} true`, `${site} true`, 'unknown false', 'unknown false']}`,
   origins.frames, origins.controls);
 
   // Secret fields, also after "show".
