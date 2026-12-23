@@ -645,6 +645,10 @@ pub mod tests {
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
     }
+    /// While nobody waits for a command, for example during a question.
+    pub fn hears(channel: &Channel, event: Value) {
+        channel.receive(event.to_string().as_bytes());
+    }
     pub fn wait_for(what: &str, mut is_there: impl FnMut() -> bool) {
         let end = Instant::now() + LONG;
         while !is_there() {

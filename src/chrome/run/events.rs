@@ -4,6 +4,7 @@ use super::*;
 
 /// A page can cause events without end. This many in one call.
 const MOST_EVENTS: usize = 50;
+const TOO_MUCH: &str = "The page does not come to rest: too much happens in it.";
 /// So much is told of a page. The rest is counted.
 const MOST_SAID: usize = 20;
 /// Of one text.
@@ -46,61 +47,74 @@ struct Quote {
     after: String,
 }
 
-impl Run<'_> {
-    pub fn on_event(&mut self, event: Event) -> Result<(), String> {
-        let (started, away) = (Instant::now(), self.away);
-        let kept = self.keep(event);
-        let result = kept.and(self.handle_all());
-        // Some of it may have been counted on the way.
-        self.away = away + started.elapsed();
-        self.is_refused |= result.is_err();
-        result
-    }
-    fn keep(&mut self, event: Event) -> Result<(), String> {
-        self.wants.events += 1;
-        self.wants.later.push_back(event);
-        match self.is_flooded() {
-            true => Err("The page does not come to rest: too much happens in it.".into()),
-            false => Ok(()),
-        }
+impl Wants {
+    fn keep(&mut self, event: Event) {
+        self.events += 1;
+        self.later.push_back(event);
     }
     /// From now on what the page wants is only refused.
     fn is_flooded(&self) -> bool {
-        self.wants.events > MOST_EVENTS
+        self.events > MOST_EVENTS
+    }
+}
+
+impl Run<'_> {
+    pub fn on_event(&mut self, event: Event) -> Result<(), String> {
+        self.wants.keep(event);
+        let result = self.handle_all();
+        self.is_refused |= result.is_err();
+        result
     }
     /// Until nothing is left. What is told of a page is asked for while it is there.
     pub(super) fn handle_all(&mut self) -> Result<(), String> {
+        let (started, away) = (Instant::now(), self.away);
         let result = loop {
-            match self.handle_each() {
-                Ok(true) => {}
-                Ok(false) => break Ok(()),
-                Err(e) => break Err(e),
+            if self.wants.is_flooded() {
+                self.refuse_waiting();
+                break Err(TOO_MUCH.into());
             }
-        };
-        // Also what was one too many gets an answer.
-        while result.is_err() && self.is_flooded() {
             match self.wants.later.pop_front().map(|event| self.handle(event)) {
                 Some(Ok(())) => {}
-                _ => break,
+                Some(Err(e)) => break Err(e),
+                None if self.free_quotes() => {}
+                None => break Ok(()),
             }
+        };
+        if result.is_err() {
+            self.free_quotes();
         }
+        // Some of it may have been counted on the way.
+        self.away = away + started.elapsed();
         result
     }
-    /// Says whether there may be more.
-    fn handle_each(&mut self) -> Result<bool, String> {
-        while let Some(event) = self.wants.later.pop_front() {
-            let result = self.handle(event);
-            if result.is_err() {
-                let _ = self.free_quotes();
+    /// What has come by now.
+    fn take_waiting(&mut self) {
+        let (channel, wants) = (self.tab.channel.clone(), &mut self.wants);
+        let mut keep = |event| {
+            wants.keep(event);
+            Ok(())
+        };
+        let _ = channel.listen(self.ticket, Duration::ZERO, &mut keep);
+    }
+    /// All of it gets its answer. More may come of that without end.
+    fn refuse_waiting(&mut self) {
+        self.take_waiting();
+        let until = Instant::now() + QUICK;
+        let waiting: Vec<Event> = self.wants.later.drain(..).collect();
+        for event in waiting {
+            // One may be over already.
+            if self.handle(event).is_err() && (self.sure().is_err() || Instant::now() > until) {
+                return;
             }
-            result?;
         }
-        self.free_quotes()
     }
     /// Runs inside another request, so events are kept until it is over.
     fn ask_inside(&mut self, cmd: &str, args: Value, limit: Duration) -> Result<Value, String> {
         let (channel, ticket) = (self.tab.channel.clone(), self.ticket);
-        let mut keep = |event| self.keep(event);
+        let mut keep = |event| {
+            self.wants.keep(event);
+            Ok(())
+        };
         let answer = channel.request(ticket, cmd, args, limit, &mut keep);
         answer.map_err(|e| e.to_string())
     }
@@ -117,14 +131,14 @@ impl Run<'_> {
             return Ok(());
         }
         match event {
-            Event::Held { hold, .. } if self.is_flooded() => self.decide(hold, false),
+            Event::Held { hold, .. } if self.wants.is_flooded() => self.decide(hold, false),
             Event::Dialog {
                 dialog,
                 kind,
                 answered: false,
                 ..
-            } if self.is_flooded() => self.answer(dialog, kind == "alert").map(|_| ()),
-            Event::Popup { .. } if self.is_flooded() => Ok(()),
+            } if self.wants.is_flooded() => self.answer(dialog, kind == "alert").map(|_| ()),
+            Event::Popup { .. } if self.wants.is_flooded() => Ok(()),
             Event::Held {
                 hold,
                 url,
@@ -136,9 +150,8 @@ impl Run<'_> {
                     let _ = self.decide(hold, false);
                     return Err(why);
                 }
-                let result = self.free_quotes();
-                self.decide(hold, result.is_ok())?;
-                result.map(|_| ())
+                self.free_quotes();
+                self.decide(hold, true)
             }
             Event::Dialog { .. } => self.on_dialog(event),
             Event::Popup { .. } => self.on_popup(event),
@@ -195,7 +208,9 @@ impl Run<'_> {
     fn answer(&mut self, dialog: u64, accept: bool) -> Result<bool, String> {
         let args = json!({"tab": self.tab.chrome_tab, "dialog": dialog, "accept": accept});
         let answer = self.ask_inside("dialog", args, QUICK)?;
-        Ok(answer["accepted"].as_bool().unwrap_or(accept))
+        // Chrome may show the next one already. Then it has told of this one before.
+        let accepted = answer["accepted"].as_bool();
+        Ok(accepted.or_else(|| self.closed(dialog)).unwrap_or(accept))
     }
     fn decide(&mut self, hold: Value, allow: bool) -> Result<(), String> {
         let args = json!({"hold": hold, "allow": allow});
@@ -222,6 +237,17 @@ impl Run<'_> {
     fn find<T>(&self, wanted: impl Fn(&Event) -> Option<T>) -> Option<T> {
         let kept = self.wants.later.iter().find_map(&wanted);
         kept.or_else(|| self.tab.channel.find(self.ticket, wanted))
+    }
+    /// How the user has closed this dialog in the tab, if so.
+    fn closed(&self, dialog: u64) -> Option<bool> {
+        self.find(|event| match event {
+            Event::Closed {
+                dialog: closed,
+                accepted,
+                ..
+            } if *closed == dialog => Some(*accepted),
+            _ => None,
+        })
     }
     /// A no that comes because the tab is gone is none of the user.
     pub(super) fn is_there(&self) -> Result<(), String> {
@@ -250,15 +276,7 @@ impl Run<'_> {
             return Ok(false);
         }
         self.is_there()?;
-        let closed = |event: &Event| match event {
-            Event::Closed {
-                dialog: closed,
-                accepted,
-                ..
-            } if Some(*closed) == dialog => Some(*accepted),
-            _ => None,
-        };
-        let yes = match self.find(closed) {
+        let yes = match dialog.and_then(|dialog| self.closed(dialog)) {
             Some(accepted) => accepted,
             None => {
                 self.watch(dialog);
@@ -266,7 +284,7 @@ impl Run<'_> {
                 self.watch(None);
                 let yes = yes?;
                 self.is_there()?;
-                self.find(closed).unwrap_or(yes)
+                dialog.and_then(|dialog| self.closed(dialog)).unwrap_or(yes)
             }
         };
         if !yes {
@@ -443,7 +461,12 @@ impl Run<'_> {
     /// why the page is not there.
     pub(super) fn open_tab(&mut self, url: &Url) -> Result<(u32, Option<String>), String> {
         // While the page is still what it was.
-        self.free_quotes()?;
+        self.free_quotes();
+        // The user may have thought about it for long.
+        self.take_waiting();
+        if self.wants.is_flooded() {
+            return Err(TOO_MUCH.into());
+        }
         let answer = self.ask_inside("open", json!({"group": self.client}), QUICK)?;
         let chrome_tab = opened(&answer)?;
         let channel = self.tab.channel.clone();
@@ -517,12 +540,11 @@ impl Run<'_> {
         }
     }
     /// Takes out of the texts what `read` would hide. Says whether there were any.
-    fn free_quotes(&mut self) -> Result<bool, String> {
+    fn free_quotes(&mut self) -> bool {
         // They wait for the end of the attaching.
         if !self.is_attached || self.wants.quotes.is_empty() {
-            return Ok(false);
+            return false;
         }
-        let mut result = Ok(true);
         let mut quotes = std::mem::take(&mut self.wants.quotes);
         while let Some(page) = quotes.first().map(|quote| quote.page.clone()) {
             let (these, others) = quotes.into_iter().partition(|quote| quote.page == page);
@@ -535,20 +557,14 @@ impl Run<'_> {
             let sites: HashSet<String> = sites.map(Site::to_string).collect();
             let args =
                 json!({"tab": self.tab.chrome_tab, "sites": sites, "page": page, "texts": texts});
-            let answer = match self.ask_inside("hide", args, HIDE) {
-                Err(e) if self.is_flooded() => {
-                    result = Err(e);
-                    Value::Null
-                }
-                answer => answer.unwrap_or_default(),
-            };
+            let answer = self.ask_inside("hide", args, HIDE).unwrap_or_default();
             for (i, quote) in these.iter().enumerate() {
                 let text = answer[i].as_str().map(|text| quoted(text, LONGEST));
                 let text = text.map_or(quote.instead.clone(), |text| format!("“{text}”"));
                 let _ = self.note(&format!("{}{text}{}", quote.before, quote.after));
             }
         }
-        result
+        true
     }
     /// Everything the page has said in this call.
     pub(super) fn page_said(&self) -> Vec<String> {
@@ -574,7 +590,7 @@ fn from_site(site: &Option<Site>) -> String {
 mod tests {
     use super::*;
     use crate::chrome::{
-        channel::tests::{wait_for, Place},
+        channel::tests::{hears, wait_for, Place},
         run::tests::{held, *},
     };
 
@@ -1573,6 +1589,192 @@ mod tests {
         events.push(with(held(SHOP, true), "from", json!(null)));
         let error = do_while_all(&mut client, &mut chrome, events).unwrap_err();
         assert!(error.contains("has shown a message"), "{error}");
+    }
+
+    /// A file for a page of the shop, so that nothing has to be asked or answered.
+    fn file(n: usize) -> Value {
+        json!({"event": "download", "site": "https://shop.example", "name": format!("{n}"), "page": "L", "late": false})
+    }
+    /// These come all at once, in a tab of the agent, before the page is read.
+    fn all_at_once(
+        client: &mut Client,
+        chrome: &mut Browser,
+        mut events: Vec<Value>,
+    ) -> Result<Value, String> {
+        chrome.heard.clear();
+        client.allowed.tabs.insert(chrome.number(7));
+        let target = Target::Number(chrome.number(7));
+        client.call(chrome, target, Some(vec![]), |browser, command| {
+            if command["cmd"] == "read" {
+                events.drain(..).for_each(|e| browser.is_told(e));
+            }
+            false
+        })
+    }
+    fn tab7(event: Value) -> Value {
+        with(event, "tab", json!(7))
+    }
+
+    #[test]
+    fn what_waits_when_it_is_too_much_is_still_answered() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let mut client = client(|question| panic!("{question}"));
+        let mut all: Vec<Value> = (0..52).map(|n| tab7(file(n))).collect();
+        all.extend([dialog("confirm", "Sure?"), held(SHOP, false)]);
+        all.extend((52..56).map(|n| tab7(file(n))));
+        all.push(with(dialog("alert", "Saved"), "dialog", json!(4)));
+        let error = all_at_once(&mut client, &mut chrome, all).unwrap_err();
+        assert!(error.contains("too much happens"), "{error}");
+        assert_eq!(answers(&chrome), [false, true]);
+        assert_eq!(decisions(&chrome), [(json!(5), json!(false))]);
+    }
+
+    #[test]
+    fn a_yes_is_delivered_however_much_has_come_meanwhile() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        // No new tab, as nobody could go on in it.
+        for (event, expected) in [
+            (dialog("confirm", "Sure?"), vec![true]),
+            (held(NEWS, false), vec![true]),
+            (tab7(popup(NEWS)), vec![]),
+        ] {
+            let channel = chrome.fake.channel.clone();
+            let mut client = client(move |_| {
+                let is_last = |e: &Event| matches!(e, Event::Download { name, .. } if name == "59");
+                wait_for("the last one", || {
+                    let last = |e: &Event| is_last(e).then_some(());
+                    channel.find(stop::count(), last).is_some()
+                });
+                true
+            });
+            let mut all = vec![event];
+            all.extend((0..60).map(|n| tab7(file(n))));
+            let error = all_at_once(&mut client, &mut chrome, all).unwrap_err();
+            assert!(error.contains("too much happens"), "{error}");
+            assert_eq!(client.user.asked.len(), 1);
+            let loads = decisions(&chrome);
+            let mut given = answers(&chrome);
+            given.extend(loads.iter().map(|(_, allow)| *allow == true));
+            assert_eq!(given, expected);
+            assert_eq!(opens(&chrome), 0);
+        }
+    }
+
+    #[test]
+    fn a_yes_in_chrome_counts_also_when_the_next_dialog_is_there() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        for (kind, end) in [
+            ("confirm", "the user has said yes"),
+            ("beforeunload", "as the user has said yes"),
+        ] {
+            let mut client = client(|_| false);
+            let mut first = Some(dialog(kind, "First?"));
+            client.allowed.tabs.insert(chrome.number(7));
+            let target = Target::Number(chrome.number(7));
+            let page = client
+                .call(&mut chrome, target, Some(vec![]), |browser, command| {
+                    if let Some(event) = first.take_if(|_| command["cmd"] == "read") {
+                        browser.is_told(event);
+                    }
+                    let is_first = command["cmd"] == "dialog" && command["dialog"] == 3;
+                    if is_first {
+                        browser.is_told(
+                            json!({"event": "closed", "tab": 7, "dialog": 3, "accepted": true}),
+                        );
+                        browser.is_told(with(dialog("alert", "Next"), "dialog", json!(4)));
+                        browser.fake.answer(command, json!({"accepted": null}));
+                    }
+                    is_first
+                })
+                .unwrap();
+            assert!(said(&page)[0].contains(end), "{page}");
+        }
+    }
+
+    #[test]
+    fn what_comes_in_a_new_tab_counts_for_the_whole_call() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        // Before the new tab, in it and after it.
+        for (before, inside, after, is_fine) in [
+            (0, 60, 0, false),
+            (30, 25, 0, false),
+            (0, 30, 25, false),
+            (15, 15, 15, true),
+        ] {
+            chrome.heard.clear();
+            let mut client = client(|_| true);
+            let mut inside: Vec<Value> = (0..inside)
+                .map(|n| with(file(n), "tab", json!(NEW)))
+                .collect();
+            let mut after: Vec<Value> = (100..100 + after)
+                .map(|n| with(file(n), "tab", json!(50)))
+                .collect();
+            let mut events: Vec<Value> = (200..200 + before).map(file).collect();
+            events.push(popup("https://shop.example/a"));
+            let mut is_over = false;
+            let result = opening(&mut client, &mut chrome, events, |browser, command| {
+                if command["cmd"] == "go" && command["tab"] == NEW {
+                    inside.drain(..).for_each(|e| browser.is_told(e));
+                }
+                if is_over && command["cmd"] == "hide" {
+                    after.drain(..).for_each(|e| browser.is_told(e));
+                }
+                is_over |= command["cmd"] == "idle" && command["tab"] == NEW;
+                false
+            });
+            let case = (before, is_fine);
+            match result {
+                Ok(page) => assert!(is_fine, "{case:?} {page}"),
+                Err(e) => assert!(!is_fine && e.contains("too much happens"), "{case:?} {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_time_of_a_question_left_over_is_that_of_the_user() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let mut client = client(|_| {
+            std::thread::sleep(LONGEST_REST + ms(200));
+            true
+        });
+        client.allowed.tabs.insert(chrome.number(7));
+        let target = Target::Number(chrome.number(7));
+        // The load is refused without a question, and ends the request.
+        let without_site = with(held(SHOP, true), "from", json!(null));
+        let mut all = vec![without_site, dialog("confirm", "Sure?")];
+        let key = steps(json!([{"key": "tab"}]));
+        let result = client.call(&mut chrome, target, key, |browser, command| {
+            if command["cmd"] == "key" {
+                all.drain(..).for_each(|e| browser.is_told(e));
+            }
+            false
+        });
+        assert!(result.is_err());
+        assert_eq!(client.user.asked.len(), 1);
+        let reads = chrome.commands().iter().filter(|c| **c == "read").count();
+        assert!(reads > 1, "one look does not show that the page rests");
+    }
+
+    #[test]
+    fn after_a_new_tab_a_question_ends_with_the_first_tab_again() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let channel = chrome.fake.channel.clone();
+        let gone = json!({"event": "detached", "tab": 50, "reason": "target_closed"});
+        let mut client = client(move |_| {
+            hears(&channel, gone.clone());
+            false
+        });
+        client.user.waits = true;
+        let events = vec![popup("https://shop.example/a"), held(NEWS, false)];
+        let error = opening(&mut client, &mut chrome, events, |_, _| false).unwrap_err();
+        assert_eq!(client.user.asked.len(), 1);
+        assert!(error.contains(LET_GO), "{error}");
     }
 
     #[test]
