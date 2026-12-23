@@ -110,6 +110,17 @@ pub fn all() -> Vec<Arc<Channel>> {
     lock(&CHANNELS).clone()
 }
 
+/// Where a new tab belongs: the profile whose window the user had in front last,
+/// or the first one. One that cannot be asked only if there is no other, so that
+/// its answer says why.
+pub fn for_new_tab() -> Option<Arc<Channel>> {
+    let all = all();
+    // Of equal ones this finds the last, so the first has to come last.
+    let usable = all.iter().rev().filter(|c| c.refused.is_none());
+    let best = usable.max_by_key(|c| lock(&c.state).last_front);
+    best.or(all.first()).cloned()
+}
+
 /// Why `all` is empty, for the agent.
 pub fn why_none() -> &'static str {
     let chrome = ns_string!("com.google.Chrome");
@@ -160,6 +171,8 @@ struct State {
     came: u64,
     /// The active tab of the window that has the focus.
     shown: Option<i64>,
+    /// When a window of this profile last had the focus. Stays when it is lost.
+    last_front: Option<Instant>,
     /// Tabs a call works in, once for every `Working`.
     used: Vec<i64>,
     gone: bool,
@@ -389,6 +402,7 @@ impl Channel {
             let mut state = lock(&self.state);
             if message["focused"] == true {
                 state.shown = Some(tab);
+                state.last_front = Some(Instant::now());
             } else if state.shown == Some(tab) || (before.is_some() && state.shown == before) {
                 state.shown = None;
             }
@@ -626,7 +640,7 @@ pub mod tests {
         pub fn answer(&mut self, command: &Value, ok: Value) {
             self.send(json!({"id": command["id"], "ok": ok}));
         }
-        fn shows(&mut self, tab: i64, before: i64) {
+        pub fn shows(&mut self, tab: i64, before: i64) {
             self.send(json!({"event": "visible", "tab": tab, "before": before, "focused": true}));
             let channel = self.channel.clone();
             wait_for("the tab did not come up", || channel.is_shown(tab));

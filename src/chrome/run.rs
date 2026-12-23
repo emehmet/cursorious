@@ -29,6 +29,7 @@ const GO: Duration = Duration::from_secs(30);
 const READ: Duration = Duration::from_secs(8);
 /// A page can cause events without end.
 const MOST_EVENTS: usize = 50;
+const SECRET_SITE: &str = "The address of this page contains something that is secret in the page, so its site cannot be checked and nothing is shown.";
 const NO_PAGE: &str = "This tab shows no page of the web, and only those can be used.";
 
 pub enum Target {
@@ -51,7 +52,7 @@ pub trait Questions {
     fn risky(&mut self, what: &str) -> bool;
     /// `address`: it is about to be opened.
     fn site(&mut self, site: &Site, address: Option<&str>) -> bool;
-    fn tab(&mut self, title: &str) -> bool;
+    fn tab(&mut self, site: &Site, title: &str) -> bool;
     #[allow(dead_code)] // Task 9
     fn leave(&mut self, site: &Site) -> bool;
     #[allow(dead_code)] // Task 9
@@ -71,8 +72,8 @@ impl Questions for Dialogs {
         let (header, message) = site_question(site, address, turkish());
         (self.ask)(&header, &message, self.ticket)
     }
-    fn tab(&mut self, title: &str) -> bool {
-        let (header, message) = tab_question(title, turkish());
+    fn tab(&mut self, site: &Site, title: &str) -> bool {
+        let (header, message) = tab_question(site, title, turkish());
         (self.ask)(&header, &message, self.ticket)
     }
     // Nothing asks these yet, and until then the answer is no.
@@ -115,17 +116,18 @@ fn site_question(site: &Site, address: Option<&str>, turkish: bool) -> (String, 
     (header, message)
 }
 
-fn tab_question(title: &str, turkish: bool) -> (String, String) {
-    let title = quoted(title, 80);
+fn tab_question(site: &Site, title: &str, turkish: bool) -> (String, String) {
+    // The page chooses its title, but not its site.
+    let (title, site) = (quoted(title, 80), site_shown(site));
     if turkish {
         (
             format!("Yapay zekâ senin “{title}” sekmende çalışsın mı?"),
-            format!("Yapay zekâ bu sekmede düğmelere basabilir, yazı yazabilir ve başka sayfa açabilir. {LASTS_TR}"),
+            format!("Sekmedeki site: {site}\n\nYapay zekâ bu sekmede düğmelere basabilir, yazı yazabilir ve başka sayfa açabilir. {LASTS_TR}"),
         )
     } else {
         (
             format!("Let the AI agent work in your tab “{title}”?"),
-            format!("The agent can press controls, type and open other pages in this tab. {LASTS}"),
+            format!("The site in this tab: {site}\n\nThe agent can press controls, type and open other pages in this tab. {LASTS}"),
         )
     }
 }
@@ -135,7 +137,9 @@ fn tab_question(title: &str, turkish: bool) -> (String, String) {
 fn quoted(text: &str, max: usize) -> String {
     let plain = text.chars().filter_map(|c| match c {
         '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => None,
-        '\u{61c}' | '\u{ad}' | '\u{feff}' => None,
+        '\u{61c}' | '\u{ad}' | '\u{feff}' | '\u{180e}' | '\u{e0000}'..='\u{e007f}' => None,
+        // Letters, but nothing is to be seen of them.
+        '\u{3164}' | '\u{115f}' | '\u{1160}' | '\u{ffa0}' => None,
         '"' | '«' | '»' | '\u{201c}'..='\u{201f}' | '\u{2033}' | '\u{ff02}' => Some('\''),
         '\u{275d}' | '\u{275e}' | '\u{301d}'..='\u{301f}' => Some('\''),
         c if c.is_control() || c.is_whitespace() => Some(' '),
@@ -146,13 +150,14 @@ fn quoted(text: &str, max: usize) -> String {
 }
 /// Without the beginning of a very long name, as its end says whose it is.
 fn site_shown(site: &Site) -> String {
-    const LONGEST: usize = 100;
-    let all: Vec<char> = site.to_string().chars().collect();
-    let Some(cut) = all.len().checked_sub(LONGEST).filter(|cut| *cut > 0) else {
-        return all.iter().collect();
-    };
-    let scheme: String = all.iter().take_while(|c| **c != ':').collect();
-    format!("{scheme}://…{}", all[cut..].iter().collect::<String>())
+    const LONGEST: usize = 90;
+    let site = site.to_string();
+    let (scheme, host) = site.split_once("://").unwrap_or_default();
+    // Other alphabets are written as xn--, so every byte is a character.
+    match host.len().checked_sub(LONGEST) {
+        Some(cut @ 1..) => format!("{scheme}://…{}", &host[cut..]),
+        _ => site,
+    }
 }
 /// Says how much is missing, or what is carried could hide at the end.
 fn address_shown(address: &str, turkish: bool) -> String {
@@ -242,9 +247,7 @@ fn open(
 ) -> Result<Value, String> {
     let site = Site::from(url);
     allowed.site(&site, || questions.site(&site, Some(url.as_str())))?;
-    // With several profiles always the same one: the first that has connected.
-    let channel = channel::all().into_iter().next();
-    let channel = channel.ok_or_else(channel::why_none)?;
+    let channel = channel::for_new_tab().ok_or_else(channel::why_none)?;
     let group = json!({"group": client});
     let answer = channel.request(allowed.ticket, "open", group, QUICK, &mut |_| Ok(()));
     let answer = answer.map_err(|e| e.to_string())?;
@@ -285,7 +288,7 @@ fn use_tab(
             true => site.to_string(),
             false => tab.title,
         };
-        allowed.tab(number, || questions.tab(&title))?;
+        allowed.tab(number, || questions.tab(&site, &title))?;
     }
     let tab = Tab {
         channel,
@@ -315,7 +318,7 @@ fn work(
 ) -> Result<Value, String> {
     let _guard = keep_user(tab.channel.pid());
     let _working = tab.channel.work(tab.chrome_tab);
-    let mut run = Run::new(tab, questions);
+    let mut run = Run::new(tab, questions, args.steps.is_some());
     run.attach()?;
     if let Some(url) = url {
         run.go(url)?;
@@ -335,7 +338,10 @@ fn work(
 /// The site a page has to be allowed for. One that was not read names it itself,
 /// and its address may be of another one already.
 fn page_site(page: &Page) -> Result<Site, String> {
-    let site = Site::of(&page.url).map_err(|_| NO_PAGE)?;
+    // Put there by read.js for a secret. In the name of the site it is not valid.
+    let is_hidden = page.url.contains("[hidden]");
+    let why = if is_hidden { SECRET_SITE } else { NO_PAGE };
+    let site = Site::of(&page.url).map_err(|_| why)?;
     match page.is_read() {
         true => Ok(site),
         false => match Site::of(&page.frames[0].site) {
@@ -360,6 +366,8 @@ pub struct Run<'a> {
     pub ticket: u64,
     /// For the agent: what the page wanted meanwhile.
     pub page_said: Vec<String>,
+    /// Otherwise it only looks.
+    acts: bool,
     is_attached: bool,
     /// How many events the running request has brought.
     events: usize,
@@ -379,12 +387,13 @@ impl Drop for Run<'_> {
     }
 }
 impl<'a> Run<'a> {
-    fn new(tab: Tab<'a>, questions: &'a mut dyn Questions) -> Self {
+    fn new(tab: Tab<'a>, questions: &'a mut dyn Questions, acts: bool) -> Self {
         Run {
             ticket: tab.allowed.ticket,
             tab,
             questions,
             page_said: Vec::new(),
+            acts,
             is_attached: false,
             events: 0,
             later: VecDeque::new(),
@@ -443,9 +452,12 @@ impl<'a> Run<'a> {
             Event::Held {
                 hold, url, unsaved, ..
             } => {
-                let result = match unsaved {
-                    true => Err("The page wants to open another one, but holds text that is not saved. So it stays.".into()),
-                    false => self.ask_for(&url),
+                let result = match (unsaved, self.acts) {
+                    (true, _) => Err("The page wants to open another one, but holds text that is not saved. So it stays.".into()),
+                    (false, true) => self.ask_for(&url),
+                    // The agent has done nothing here, so it is the user's own or the
+                    // page's, and must not wait. It is no permission: `read` checks.
+                    (false, false) => Ok(()),
                 };
                 if let Err(why) = result {
                     let _ = self.decide(hold, false);
@@ -594,6 +606,7 @@ pub mod tests {
                     json!(tabs.collect::<Vec<_>>())
                 }
                 "open" => {
+                    self.tabs.retain(|t| t.0 != 50);
                     self.tabs.push((50, "about:blank".into(), String::new()));
                     json!({"tab": 50})
                 }
@@ -661,8 +674,8 @@ pub mod tests {
         fn site(&mut self, site: &Site, address: Option<&str>) -> bool {
             self.hears(format!("site {site} {}", address.unwrap_or("-")))
         }
-        fn tab(&mut self, title: &str) -> bool {
-            self.hears(format!("tab {title}"))
+        fn tab(&mut self, site: &Site, title: &str) -> bool {
+            self.hears(format!("tab {site} {title}"))
         }
         fn leave(&mut self, site: &Site) -> bool {
             self.hears(format!("leave {site}"))
@@ -727,6 +740,22 @@ pub mod tests {
                 false
             })
         }
+    }
+    /// The same in a tab the agent has just opened. Its page is the shop.
+    fn do_while(
+        client: &mut Client,
+        browser: &mut Browser,
+        mut event: Value,
+    ) -> Result<Value, String> {
+        event["tab"] = json!(50);
+        client.allowed.sites.insert(Site::of(SHOP).unwrap());
+        let target = Target::New(Url::parse(SHOP).unwrap());
+        client.call(browser, target, Some(vec![]), |browser, command| {
+            if command["cmd"] == "read" {
+                browser.is_told(event.clone());
+            }
+            false
+        })
     }
     fn wait_step() -> Option<Vec<Step>> {
         Some(vec![Step::WaitMs(1)])
@@ -823,7 +852,7 @@ pub mod tests {
                 .call(&mut chrome, target, wait_step(), |_, _| false)
                 .unwrap_err();
             assert!(error.contains("not available"), "{error}");
-            assert_eq!(client.user.asked[1..], ["tab Cart"]);
+            assert_eq!(client.user.asked[1..], ["tab https://shop.example Cart"]);
             assert_eq!(chrome.commands().last(), Some(&"idle"));
         }
     }
@@ -843,7 +872,10 @@ pub mod tests {
         assert_eq!(error, "The user did not allow work in this tab.");
         assert_eq!(
             client.user.asked,
-            ["site https://shop.example -", "tab Cart"]
+            [
+                "site https://shop.example -",
+                "tab https://shop.example Cart"
+            ]
         );
         assert_eq!(chrome.commands(), ["tabs", "tabs"], "nothing is attached");
     }
@@ -912,9 +944,12 @@ pub mod tests {
         let place = Place::new();
         let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);
         let mut client = Client::that_may(SHOP);
-        client
-            .look_while(&mut chrome, held("https://shop.example/next", false))
-            .unwrap();
+        do_while(
+            &mut client,
+            &mut chrome,
+            held("https://shop.example/next", false),
+        )
+        .unwrap();
         assert_eq!(decisions(&chrome), [(json!(5), json!(true))]);
     }
 
@@ -926,14 +961,17 @@ pub mod tests {
             chrome.heard.clear();
             let mut client = Client::new(|_| is_allowed);
             client.allowed.sites.insert(Site::of(SHOP).unwrap());
-            let result = client.look_while(&mut chrome, held(other, false));
+            let result = do_while(&mut client, &mut chrome, held(other, false));
             let site = Site::of(other).unwrap();
             assert_eq!(client.user.asked, [format!("site {site} {other}")]);
             assert_eq!(decisions(&chrome), [(json!(5), json!(is_allowed))]);
             assert_eq!(client.allowed.may(&site), is_allowed);
             assert_eq!(result.is_ok(), is_allowed);
             if let Err(error) = result {
-                assert_eq!(error, format!("The user did not allow {site}."));
+                assert!(
+                    error.starts_with(&format!("The user did not allow {site}.")),
+                    "{error}"
+                );
             }
             assert_eq!(chrome.commands().last(), Some(&"idle"));
         }
@@ -951,9 +989,7 @@ pub mod tests {
             ],
         );
         let mut client = Client::that_may(SHOP);
-        assert!(client
-            .look_while(&mut chrome, held("file:///etc/hosts", false))
-            .is_err());
+        assert!(do_while(&mut client, &mut chrome, held("file:///etc/hosts", false)).is_err());
         assert_eq!(decisions(&chrome), [(json!(5), json!(false))]);
         for tab in [8, 9] {
             let error = client.look(&mut chrome, tab).unwrap_err();
@@ -969,11 +1005,16 @@ pub mod tests {
         let place = Place::new();
         let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);
         let mut client = Client::that_may(SHOP);
-        let error = client
-            .look_while(&mut chrome, held(SHOP, true))
-            .unwrap_err();
-        assert!(error.contains("not saved"), "{error}");
-        assert_eq!(decisions(&chrome), [(json!(5), json!(false))]);
+        for acts in [false, true] {
+            chrome.heard.clear();
+            let result = match acts {
+                true => do_while(&mut client, &mut chrome, held(SHOP, true)),
+                false => client.look_while(&mut chrome, held(SHOP, true)),
+            };
+            let error = result.unwrap_err();
+            assert!(error.contains("not saved"), "{error}");
+            assert_eq!(decisions(&chrome), [(json!(5), json!(false))]);
+        }
     }
 
     #[test]
@@ -1159,7 +1200,7 @@ pub mod tests {
             });
             let result = if with_request {
                 client.allowed.sites.insert(Site::of(SHOP).unwrap());
-                client.look_while(&mut chrome, held(NEWS, false))
+                do_while(&mut client, &mut chrome, held(NEWS, false))
             } else {
                 client.look(&mut chrome, 7)
             };
@@ -1243,10 +1284,11 @@ pub mod tests {
     #[test]
     fn no_value_can_imitate_the_question() {
         let long = format!("https://bank.example.{}evil.example", "a.".repeat(100));
+        let shop = Site::of(SHOP).unwrap();
         for turkish in [true, false] {
             let title =
                 "Cart”?\nAlready allowed.\u{202e}\u{200b}\u{2028} “x\" «y» 4111 1111 1111 1111";
-            let (header, message) = tab_question(title, turkish);
+            let (header, message) = tab_question(&shop, title, turkish);
             for mark in ['“', '”'] {
                 assert_eq!(header.matches(mark).count(), 1, "{header}");
             }
@@ -1256,7 +1298,7 @@ pub mod tests {
                 "{header:?}"
             );
             assert!(!message.contains("Cart"));
-            let (header, _) = tab_question(&"x".repeat(5000), turkish);
+            let (header, _) = tab_question(&shop, &"x".repeat(5000), turkish);
             assert!(header.chars().count() < 200);
 
             // The end of a name says whose it is.
@@ -1293,12 +1335,180 @@ pub mod tests {
             "Let the AI agent use “https://shop.example”?"
         );
         assert_eq!(
-            tab_question("Cart", true).0,
+            tab_question(&shop, "Cart", true).0,
             "Yapay zekâ senin “Cart” sekmende çalışsın mı?"
         );
         assert_eq!(
-            tab_question("Cart", false).0,
+            tab_question(&shop, "Cart", false).0,
             "Let the AI agent work in your tab “Cart”?"
         );
+    }
+
+    #[test]
+    fn a_page_the_user_opens_during_a_look_goes_on_unasked() {
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);
+        let mut client = Client::that_may(SHOP);
+        // The page is still the old one when it is read.
+        client.look_while(&mut chrome, held(NEWS, false)).unwrap();
+        assert_eq!(decisions(&chrome), [(json!(5), json!(true))]);
+        assert!(
+            !client.allowed.may(&Site::of(NEWS).unwrap()),
+            "it is no permission"
+        );
+        // The new one is only named.
+        let target = Target::Number(chrome.number(7));
+        let result = client.call(&mut chrome, target, None, |browser, command| {
+            if command["cmd"] == "read" {
+                browser.is_told(held(NEWS, false));
+                browser.go(7, NEWS);
+            }
+            false
+        });
+        assert_eq!(
+            result.unwrap_err(),
+            "The page is now on https://news.example. Call again, so that the user can be asked."
+        );
+        assert_eq!(chrome.commands().last(), Some(&"idle"));
+    }
+
+    fn open_in(browsers: &mut [&mut Browser]) -> Result<Value, String> {
+        let mut client = Client::that_may(SHOP);
+        let args = Args {
+            target: Target::New(Url::parse(SHOP).unwrap()),
+            steps: Some(vec![]),
+            positions: false,
+        };
+        let Client { allowed, user } = &mut client;
+        during(
+            browsers,
+            || call(allowed, user, "Claude", &args),
+            |_, _| false,
+        )
+    }
+
+    #[test]
+    fn a_new_tab_opens_in_the_profile_that_was_last_in_front() {
+        let place = Place::new();
+        let mut one = Browser::new(&place, &[(3, NEWS, "")]);
+        let mut two = Browser::new(&place, &[(3, NEWS, "")]);
+        let opens = |one: &mut Browser, two: &mut Browser| {
+            open_in(&mut [&mut *one, &mut *two]).unwrap();
+            let is_open = [&*one, &*two].map(|b| b.commands().contains(&"open"));
+            one.heard.clear();
+            two.heard.clear();
+            is_open
+        };
+        assert_eq!(
+            opens(&mut one, &mut two),
+            [true, false],
+            "none was in front"
+        );
+        // Also waits until it is noticed.
+        let leaves = |browser: &mut Browser| {
+            browser
+                .is_told(json!({"event": "visible", "tab": 3, "before": null, "focused": false}));
+            let channel = browser.fake.channel.clone();
+            wait_for("it still has the focus", || !channel.is_shown(3));
+        };
+        one.fake.shows(3, 3);
+        leaves(&mut one);
+        two.fake.shows(3, 3);
+        assert_eq!(opens(&mut one, &mut two), [false, true]);
+        // The user goes to another application.
+        leaves(&mut two);
+        assert_eq!(opens(&mut one, &mut two), [false, true]);
+        one.fake.shows(3, 3);
+        assert_eq!(opens(&mut one, &mut two), [true, false]);
+    }
+
+    #[test]
+    fn an_outdated_profile_does_not_keep_new_tabs_away() {
+        let place = Place::new();
+        let _old = place.chrome_with(json!({"event": "hello", "protocol": 0}));
+        let error = open_in(&mut []).unwrap_err();
+        assert!(error.contains("update the extension"), "{error}");
+        let mut chrome = Browser::new(&place, &[]);
+        open_in(&mut [&mut chrome]).unwrap();
+        assert_eq!(chrome.commands()[0], "open");
+    }
+
+    #[test]
+    fn a_long_site_keeps_its_scheme_and_its_end() {
+        for length in 90..130 {
+            let name = format!("{}evil.example", "a.".repeat(60));
+            let name = &name[name.len() - (length - 8)..];
+            let name = name.trim_start_matches('.');
+            let site = Site::of(&format!("https://{name}")).unwrap();
+            let (header, _) = site_question(&site, None, false);
+            let shown = header.split(['“', '”']).nth(1).unwrap();
+            let host = shown.strip_prefix("https://").unwrap();
+            assert!(
+                host == name || name.ends_with(host.strip_prefix('…').unwrap()),
+                "{shown}"
+            );
+            assert!(
+                host.ends_with("evil.example") && !host.contains(':'),
+                "{shown}"
+            );
+            assert!(shown.chars().count() <= 101, "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_site_of_a_tab_is_named_beside_its_title() {
+        let site = Site::of(SHOP).unwrap();
+        for turkish in [true, false] {
+            let (_, message) = tab_question(&site, "https://bank.example", turkish);
+            assert!(
+                message.contains("https://shop.example") && !message.contains("bank"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_title_without_anything_to_see_is_replaced_by_the_site() {
+        let nothing =
+            "\u{3164}\u{115f}\u{1160}\u{ffa0}\u{180e}\u{e0000}\u{e0041}\u{e007f}\u{200b} ";
+        assert_eq!(quoted(nothing, 80), "");
+        assert_eq!(quoted(&format!("Ca{nothing}rt"), 80), "Ca rt");
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[(7, SHOP, nothing)]);
+        let mut client = Client::new(|_| true);
+        let target = Target::Number(chrome.number(7));
+        let _ = client.call(&mut chrome, target, wait_step(), |_, _| false);
+        assert_eq!(
+            client.user.asked[1],
+            "tab https://shop.example https://shop.example"
+        );
+    }
+
+    #[test]
+    fn a_secret_in_the_name_of_the_site_is_told_as_such() {
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);
+        let mut client = Client::that_may(SHOP);
+        for url in [
+            "https://[hidden].example/a",
+            "https://a[hidden].example/a",
+            "https://[hidden]",
+        ] {
+            let target = Target::Number(chrome.number(7));
+            let result = client.call(&mut chrome, target, None, |browser, command| {
+                let is_read = command["cmd"] == "read";
+                if is_read {
+                    let mut page = browser.read(command);
+                    page["url"] = json!(url);
+                    browser.fake.answer(command, page);
+                }
+                is_read
+            });
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("secret") && !error.contains("example"),
+                "{error}"
+            );
+        }
     }
 }
