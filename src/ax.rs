@@ -292,6 +292,15 @@ impl Node for Cf {
     fn place(&self) -> Option<Rect> {
         self.rect()
     }
+    fn name(&self) -> String {
+        Cf::name(self)
+    }
+    fn text(&self) -> String {
+        self.string("AXValue").unwrap_or_default()
+    }
+    fn outer(&self) -> Option<Self> {
+        self.get("AXParent")
+    }
 }
 
 /// Screen position and size in points.
@@ -1687,11 +1696,11 @@ pub fn page_view(pid: i32) -> View {
 }
 
 /// The window that a sheet lies over.
-fn sheet_parent(window: &Cf) -> Option<Cf> {
-    let is_sheet = window.string("AXRole").as_deref() == Some("AXSheet");
-    is_sheet.then(|| window.get("AXParent")).flatten()
+fn sheet_parent<N: Node>(window: &N) -> Option<N> {
+    let is_sheet = window.role() == "AXSheet";
+    is_sheet.then(|| window.outer()).flatten()
 }
-fn is_of_panel(window: &Cf) -> bool {
+fn is_of_panel(window: &impl Node) -> bool {
     window::is_of_panel(window, sheet_parent(window).as_ref())
 }
 /// Whether the nearest window around something is a panel for files, see `describe`.
@@ -1714,7 +1723,7 @@ const DEEPEST: usize = 300;
 
 /// What it is and everything around it that matters for a page. `places`: also where
 /// that is.
-fn describe(node: Cf, places: bool) -> Element {
+pub fn describe<N: Node>(node: N, places: bool) -> Element {
     let role = node.role();
     let is_text = window::is_field(&role);
     let subrole = match is_text {
@@ -1724,7 +1733,8 @@ fn describe(node: Cf, places: bool) -> Element {
     let (mut in_toolbar, mut in_panel) = (false, false);
     let mut element = Element {
         name: node.name(),
-        text: is_text.then(|| node.string("AXValue").unwrap_or_default()),
+        text: is_text.then(|| node.text()),
+        place: places.then(|| node.place()).flatten(),
         role,
         ..Element::default()
     };
@@ -1741,7 +1751,7 @@ fn describe(node: Cf, places: bool) -> Element {
                 (element.in_list, element.is_bookmark) = (false, false);
                 element.in_dialog = false;
                 if places {
-                    element.page = node.rect();
+                    element.page = node.place();
                 }
             }
             "AXList" => element.in_list = true,
@@ -1756,7 +1766,7 @@ fn describe(node: Cf, places: bool) -> Element {
             }
             _ => {}
         }
-        at = node.get("AXParent");
+        at = node.outer();
     }
     element.around = around.addresses();
     element.is_other = is_text && window::is_other_field(&subrole, in_toolbar, in_panel);
@@ -1797,51 +1807,12 @@ pub fn means_bar(pid: i32, name: &str) -> bool {
     false
 }
 
-/// Where the pages are, and the frames that may not be used. It reads nothing else,
-/// so it gets further in a large page than `read_window`.
-pub fn page_areas(pid: i32, pages: Pages) -> Result<Areas, String> {
+/// Where the pages are, and the frames that may not be used. `closed`: see `Areas::of`.
+pub fn page_areas(pid: i32, pages: Pages, closed: bool) -> Result<Areas, String> {
     let window = application(pid).and_then(|app| front_window(&app));
     let window = window.ok_or_else(|| no_window(pid))?;
-    let started = Instant::now();
-    let mut filter = Filter::new(pages);
-    let mut queue = VecDeque::from([(window, false)]);
-    let (mut visited, mut is_all) = (0, true);
-    let mut closed = Vec::new();
-    while let Some((node, in_page)) = queue.pop_front() {
-        visited += 1;
-        if visited > 20_000 || started.elapsed() > Duration::from_millis(1500) {
-            is_all = false;
-            break;
-        }
-        let role = node.role();
-        if let Ok((node, in_page)) = filter.enter(node, &role, in_page) {
-            if role == "AXStaticText" {
-                continue;
-            }
-            let inner = node.children();
-            if in_page && inner.is_empty() {
-                let place = node.rect();
-                closed.extend(place.filter(|_| window::may_hide_frame(&role, place)));
-            }
-            queue.extend(inner.into_iter().map(|n| (n, in_page)));
-        }
-    }
-    match filter.problem() {
-        Some(problem) => Err(problem),
-        None => {
-            let frames = filter.frames.iter();
-            // Not measured: Chrome keeps them ready, so they count only with a size.
-            let mut lists = filter.lists.iter().filter_map(Cf::rect);
-            Ok(Areas {
-                pages: filter.tops.iter().filter_map(Cf::rect).collect(),
-                frames: frames.filter_map(|(_, f)| f.rect()).collect(),
-                is_all,
-                suggests: lists.any(|r| r.w > 1.0 && r.h > 1.0),
-                new_tab: filter.new_tab,
-                closed,
-            })
-        }
-    }
+    let until = Instant::now() + Duration::from_millis(1500);
+    Areas::of(window, pages, closed, until)
 }
 
 /// Reads the front window of one application without bringing it forward. `pages`:

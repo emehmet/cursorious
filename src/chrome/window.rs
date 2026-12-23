@@ -40,6 +40,7 @@ pub const OUT_OF_SIGHT: &str = "This window is hidden or minimized and does not 
 const MESSAGE: &str =
     "That belongs to a message of Chrome itself, which is left to the user, so nothing was sent.";
 const FRAME_IN_PICTURE: &str = "The window shows a frame of a site that the user has not been asked about, so no picture was made.";
+pub const CHANGED: &str = "The page in the window has changed, so no picture was made.";
 const UNDECIDED: &str = "It could not be checked in time whether something in the page is a frame of another site, so no picture was made.";
 const UNKNOWN: &str =
     "It could not be checked which page that belongs to, so nothing was sent. Press a control by name.";
@@ -262,6 +263,11 @@ pub trait Node: Clone {
     fn inner(&self) -> Vec<Self>;
     /// Where it is on the screen.
     fn place(&self) -> Option<Rect>;
+    fn name(&self) -> String;
+    /// What a text or a field holds.
+    fn text(&self) -> String;
+    /// What it is in.
+    fn outer(&self) -> Option<Self>;
 }
 
 const DIALOG: &str = "AXApplicationDialog";
@@ -614,58 +620,189 @@ pub struct Areas {
     pub suggests: bool,
     /// There is a new tab, whose page is not one of `pages`.
     pub new_tab: bool,
-    /// What may be a frame that is not told as one, see `may_hide_frame`.
-    pub closed: Vec<Rect>,
+    /// What may be a frame that is not told as one. `None`: it was not looked for.
+    pub closed: Option<Vec<Closed>>,
 }
-/// Whether something of a page that has nothing in it may be a frame. Measured: one with
-/// the role "button" is only a button, but a point in it reaches its page. Not those that
-/// are too small to tell much, as every one takes a moment.
-pub fn may_hide_frame(role: &str, place: Option<Rect>) -> bool {
-    !matches!(role, "AXStaticText" | "AXGroup") && place.is_some_and(|p| p.w > 100.0 && p.h > 40.0)
+/// Something of a page that has nothing in it. Measured: a frame with the role "button"
+/// is told as a button only, but a point in it reaches its page. So may be one with a role
+/// that is told as a text or a group, such as "option" or "math", which is not measured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Closed {
+    role: String,
+    place: Rect,
+    /// It holds as much text as fits there, which the title of a frame seldom does.
+    is_text: bool,
 }
-/// Looks into those by a point, before a picture shows them. `at`: what the window has
-/// there.
-pub fn look_into(
-    closed: &[Rect],
+impl Closed {
+    /// Every one takes a moment, and a page has many icons and short labels. So those are
+    /// left out where hardly more than a few words fit, whatever their shape is.
+    const SMALL: f64 = 4000.0;
+    /// Letters of 26 points need as much each.
+    const LETTER: f64 = 400.0;
+    fn of<N: Node>(node: &N, role: &str) -> Option<Self> {
+        let place = node.place()?;
+        let size = place.w * place.h;
+        let fills = |text: String| text.trim().chars().count() as f64 * Self::LETTER >= size;
+        (size > Self::SMALL).then(|| Closed {
+            role: role.into(),
+            place,
+            is_text: role == "AXStaticText" && fills(node.text()),
+        })
+    }
+}
+/// Looks into those by a point, before and after a picture shows them. `at`: what the
+/// window has there.
+fn look_into(
+    closed: &[(Closed, Rect)],
     pages: Pages,
     at: &dyn Fn((f64, f64)) -> Option<Element>,
     until: Instant,
 ) -> Result<(), String> {
-    for place in closed {
+    for (closed, in_sight) in closed {
+        if Instant::now() >= until {
+            return Err(UNDECIDED.into());
+        }
+        let look = || {
+            let now = at(in_sight.center());
+            let mut around = now.iter().flat_map(|now| &now.around);
+            match around.all(|a| pages(a.as_deref())) {
+                true => Ok(now),
+                false => Err(FRAME_IN_PICTURE.to_string()),
+            }
+        };
+        // Between two lines or on a link a point reaches something else than the text.
+        if closed.is_text {
+            look()?;
+            continue;
+        }
         // As in `Web::hit`: the first answer may be an old one, so two have to agree.
         let (mut last, mut is_firm) = (None, false);
         for _ in 0..5 {
             if Instant::now() >= until {
                 break;
             }
-            let now = at(place.center()).ok_or(UNDECIDED)?;
-            if !now.around.iter().all(|a| pages(a.as_deref())) {
-                return Err(FRAME_IN_PICTURE.into());
-            }
+            let now = look()?.ok_or(UNDECIDED)?;
             is_firm = last.as_ref() == Some(&now);
+            last = Some(now);
             if is_firm {
                 break;
             }
-            last = Some(now);
             sleep(Duration::from_millis(30));
         }
-        let is_known = last.is_some_and(|l| l.is_whole && !l.around.is_empty());
-        if !is_firm || !is_known {
+        // Something else may lie over the middle of a frame.
+        let is_itself = last.is_some_and(|l| {
+            let is_same = l.role == closed.role && l.place == Some(closed.place);
+            is_same && l.is_whole && !l.around.is_empty()
+        });
+        if !is_firm || !is_itself {
             return Err(UNDECIDED.into());
         }
     }
     Ok(())
 }
+
+/// What a picture of a window would show.
+#[derive(Debug, PartialEq)]
+pub struct Sight {
+    window: Rect,
+    /// The parts of it that may be shown.
+    shown: Vec<Rect>,
+    /// See `Areas::closed_in_sight`.
+    closed: Vec<(Closed, Rect)>,
+}
+impl Sight {
+    /// `asks`: a question is open there.
+    pub fn of(areas: &Areas, asks: bool, window: Rect) -> Result<Self, String> {
+        Ok(Sight {
+            window,
+            shown: areas.for_picture(asks, &window)?,
+            closed: areas.closed_in_sight(&window),
+        })
+    }
+}
+/// Takes a picture if nothing in it belongs to a page that may not be used. That may
+/// change meanwhile, so everything is looked at once more behind it.
+pub fn picture<T>(
+    pages: Pages,
+    at: &dyn Fn((f64, f64)) -> Option<Element>,
+    sight: impl Fn() -> Result<Sight, String>,
+    take: impl FnOnce(&[Rect]) -> Result<T, String>,
+) -> Result<T, String> {
+    const MOST: Duration = Duration::from_millis(1500);
+    let before = sight()?;
+    look_into(&before.closed, pages, at, Instant::now() + MOST)?;
+    let picture = take(&before.shown)?;
+    look_into(&before.closed, pages, at, Instant::now() + MOST)?;
+    match sight()? == before {
+        true => Ok(picture),
+        false => Err(CHANGED.into()),
+    }
+}
+
 impl Areas {
-    /// The parts of those that a picture of the window would show.
-    pub fn closed_in_sight(&self, window: &Rect) -> Vec<Rect> {
+    /// Looks through a window. It reads nothing else, so it gets further in a large page
+    /// than a whole reading. `closed`: also for those.
+    pub fn of<N: Node>(
+        window: N,
+        pages: Pages,
+        closed: bool,
+        until: Instant,
+    ) -> Result<Self, String> {
+        let mut filter = Filter::new(pages);
+        let mut queue = std::collections::VecDeque::from([(window, false)]);
+        let mut areas = Areas {
+            is_all: true,
+            closed: closed.then(Vec::new),
+            ..Areas::default()
+        };
+        let mut visited = 0;
+        while let Some((node, in_page)) = queue.pop_front() {
+            visited += 1;
+            if visited > 20_000 || Instant::now() > until {
+                areas.is_all = false;
+                break;
+            }
+            let role = node.role();
+            let Ok((node, in_page)) = filter.enter(node, &role, in_page) else {
+                continue;
+            };
+            if role == "AXStaticText" && areas.closed.is_none() {
+                continue;
+            }
+            let inner = node.inner();
+            if let Some(closed) = areas
+                .closed
+                .as_mut()
+                .filter(|_| in_page && inner.is_empty())
+            {
+                closed.extend(Closed::of(&node, &role));
+            }
+            queue.extend(inner.into_iter().map(|n| (n, in_page)));
+        }
+        if let Some(problem) = filter.problem() {
+            return Err(problem);
+        }
+        areas.pages = filter.tops.iter().filter_map(Node::place).collect();
+        let frames = filter.frames.iter();
+        areas.frames = frames.filter_map(|(_, f)| f.place()).collect();
+        // Not measured: Chrome keeps them ready, so they count only with a size.
+        let mut lists = filter.lists.iter().filter_map(Node::place);
+        areas.suggests = lists.any(|r| r.w > 1.0 && r.h > 1.0);
+        areas.new_tab = filter.new_tab;
+        Ok(areas)
+    }
+    /// Those that a picture of the window would show, with the parts of them in sight.
+    fn closed_in_sight(&self, window: &Rect) -> Vec<(Closed, Rect)> {
         let seen = self.pages.iter().filter_map(|p| p.common(window));
         let seen: Vec<Rect> = seen.collect();
-        let parts = |c: &Rect| seen.iter().filter_map(|s| c.common(s)).collect::<Vec<_>>();
-        self.closed.iter().flat_map(parts).collect()
+        let parts = |c: &Closed| {
+            let parts = seen.iter().filter_map(|s| c.place.common(s));
+            parts.map(|p| (c.clone(), p)).collect::<Vec<_>>()
+        };
+        self.closed.iter().flatten().flat_map(parts).collect()
     }
     /// The parts of the window that a picture of it may show.
-    pub fn for_picture(&self, asks: bool, window: &Rect) -> Result<Vec<Rect>, String> {
+    fn for_picture(&self, asks: bool, window: &Rect) -> Result<Vec<Rect>, String> {
         let in_view = |all: &[Rect]| -> Vec<Rect> {
             all.iter().filter(|r| r.overlaps(window)).copied().collect()
         };
@@ -678,6 +815,9 @@ impl Areas {
         }
         if !in_view(&self.frames).is_empty() {
             return Err(FRAME_IN_PICTURE.into());
+        }
+        if self.closed.is_none() {
+            return Err(UNDECIDED.into());
         }
         if !self.is_all {
             return Err("This page is too large to look through for frames of other sites, so no picture was made.".into());
@@ -701,7 +841,8 @@ pub struct Element {
     pub text: Option<String>,
     /// The addresses of the frames and the page it is in, from inside to outside.
     pub around: Vec<Option<String>>,
-    /// Where the page is on the screen. Only told for a point.
+    /// Where it and its page are on the screen. Only told for a point.
+    pub place: Option<Rect>,
     pub page: Option<Rect>,
     /// In a list of Chrome itself.
     pub in_list: bool,
@@ -1459,6 +1600,7 @@ mod tests {
     fn all() -> Areas {
         Areas {
             is_all: true,
+            closed: Some(vec![]),
             ..Areas::default()
         }
     }
@@ -1513,8 +1655,10 @@ mod tests {
         identifier: &'static str,
         address: Option<&'static str>,
         name: &'static str,
+        text: &'static str,
         place: Option<Rect>,
         inner: Vec<Fake>,
+        outer: Option<Box<Fake>>,
     }
     impl Node for Fake {
         fn role(&self) -> String {
@@ -1534,6 +1678,15 @@ mod tests {
         }
         fn place(&self) -> Option<Rect> {
             self.place
+        }
+        fn name(&self) -> String {
+            self.name.into()
+        }
+        fn text(&self) -> String {
+            self.text.into()
+        }
+        fn outer(&self) -> Option<Self> {
+            self.outer.as_deref().cloned()
         }
     }
     fn node(role: &'static str, name: &'static str, inner: Vec<Fake>) -> Fake {
@@ -1971,84 +2124,186 @@ mod tests {
         window(vec![page(address, vec![])])
     }
 
+    /// Allowed is only the shop.
+    fn only_shop(address: Option<&str>) -> bool {
+        address == Some(SHOP)
+    }
+    /// A button that may be a frame, 404 x 124, and what a point in it reaches.
+    fn harmless() -> (Fake, Element) {
+        let button = at(
+            10.0,
+            320.0,
+            404.0,
+            124.0,
+            node("AXButton", "Harmless", vec![]),
+        );
+        let hit = Element {
+            place: button.place,
+            ..control("AXButton", "Harmless", &[SHOP])
+        };
+        (button, hit)
+    }
+    /// The shop with these things in it, as a picture would be made of it.
+    fn sight(inside: Vec<Fake>) -> Result<Sight, String> {
+        let page = at(0.0, 300.0, 900.0, 500.0, page(SHOP, inside));
+        let whole = rect(0.0, 0.0, 900.0, 800.0);
+        let until = Instant::now() + Duration::from_secs(5);
+        let areas = Areas::of(window(vec![page]), &only_shop, true, until)?;
+        Sight::of(&areas, false, whole)
+    }
+    type At<'a> = &'a dyn Fn((f64, f64)) -> Option<Element>;
+    fn photo(inside: &[Fake], at: At) -> Result<usize, String> {
+        picture(&only_shop, at, || sight(inside.to_vec()), |p| Ok(p.len()))
+    }
+
     #[test]
-    fn a_frame_that_calls_itself_a_button_is_in_no_picture() {
-        let place = |w, h| {
-            Some(Rect {
-                w,
-                h,
-                ..Rect::default()
+    fn a_frame_that_calls_itself_something_else_is_in_no_picture() {
+        let (button, itself) = harmless();
+        let inside = [button];
+        let foreign = control("AXButton", "B", &[BANK, SHOP]);
+        let points = RefCell::new(Vec::new());
+        let taken = photo(&inside, &|at| {
+            points.borrow_mut().push(at);
+            Some(itself.clone())
+        });
+        assert_eq!(taken, Ok(1));
+        assert!(points.borrow().iter().all(|p| *p == (212.0, 382.0)));
+        let refused = |at: At| photo(&inside, at).unwrap_err();
+        assert_eq!(refused(&|_| Some(foreign.clone())), FRAME_IN_PICTURE);
+        // The first answer may be from before the page was asked. In the second round
+        // the frame has gone to another site while the picture was made.
+        let turn = Cell::new(0);
+        for first in [1, 2, 3] {
+            turn.set(0);
+            let late = |_| match turn.replace(turn.get() + 1) < first {
+                true => Some(itself.clone()),
+                false => Some(foreign.clone()),
+            };
+            assert_eq!(refused(&late), FRAME_IN_PICTURE, "{first}");
+        }
+        // Something of the allowed page may lie over the middle of the frame, such as a
+        // small label, or something of the same kind in another place.
+        let label = Element {
+            place: Some(rect(200.0, 375.0, 20.0, 10.0)),
+            ..control("AXStaticText", "New", &[SHOP])
+        };
+        let same_kind = Element {
+            place: label.place,
+            ..itself.clone()
+        };
+        let same_place = Element {
+            place: itself.place,
+            ..label.clone()
+        };
+        // Or it lies in no page, or not all around it is known.
+        let outside = Element {
+            around: vec![],
+            ..itself.clone()
+        };
+        let partly = Element {
+            is_whole: false,
+            ..itself.clone()
+        };
+        for other in [label, same_kind, same_place, outside, partly] {
+            assert_eq!(refused(&|_| Some(other.clone())), UNDECIDED, "{other:?}");
+        }
+        assert_eq!(refused(&|_| None), UNDECIDED, "another window");
+        let changing = |_| {
+            Some(Element {
+                name: turn.replace(turn.get() + 1).to_string(),
+                ..itself.clone()
             })
         };
-        for role in ["AXButton", "AXImage", "AXCheckBox", "AXSlider"] {
-            assert!(may_hide_frame(role, place(404.0, 124.0)), "{role}");
-            assert!(!may_hide_frame(role, place(47.0, 22.0)), "{role}");
-            assert!(!may_hide_frame(role, None), "{role}");
-        }
-        for role in ["AXStaticText", "AXGroup"] {
-            assert!(!may_hide_frame(role, place(404.0, 124.0)), "{role}");
-        }
-
-        let closed = [Rect {
-            x: 10.0,
-            y: 20.0,
-            w: 404.0,
-            h: 124.0,
-        }; 2];
-        let pages: Pages = &|address| address == Some(SHOP);
-        let soon = || Instant::now() + Duration::from_secs(5);
-        let look =
-            |at: &dyn Fn((f64, f64)) -> Option<Element>| look_into(&closed, pages, at, soon());
-        let button = |around: &[&str]| Some(control("AXButton", "Harmless", around));
-        look(&|at| {
-            assert_eq!(at, (212.0, 82.0));
-            button(&[SHOP])
-        })
-        .unwrap();
-        assert_eq!(
-            look(&|_| button(&[BANK, SHOP])).unwrap_err(),
-            FRAME_IN_PICTURE
-        );
-        // The first answer may be from before the page was asked.
-        let turn = Cell::new(0);
-        let count = || turn.replace(turn.get() + 1);
-        let late = |_| match count() {
-            0 => button(&[SHOP]),
-            _ => button(&[BANK, SHOP]),
-        };
-        assert_eq!(look(&late).unwrap_err(), FRAME_IN_PICTURE);
-        // Behind another window, outside of every page, and never the same.
-        assert_eq!(look(&|_| None).unwrap_err(), UNDECIDED);
-        assert_eq!(look(&|_| button(&[])).unwrap_err(), UNDECIDED);
-        let changing = |_| Some(control("AXImage", &count().to_string(), &[SHOP]));
-        assert_eq!(look(&changing).unwrap_err(), UNDECIDED);
+        assert_eq!(refused(&changing), UNDECIDED);
         // More of them than there is time for.
-        let at = |_: (f64, f64)| button(&[SHOP]);
-        let late = look_into(&closed, pages, &at, Instant::now());
+        let closed = sight(inside.to_vec()).unwrap().closed;
+        let late = look_into(
+            &closed,
+            &only_shop,
+            &|_| Some(itself.clone()),
+            Instant::now(),
+        );
         assert_eq!(late.unwrap_err(), UNDECIDED);
-        look_into(&[], pages, &|_| None, Instant::now()).unwrap();
+        let icon = at(10.0, 320.0, 20.0, 20.0, node("AXImage", "", vec![]));
+        assert_eq!(photo(&[icon], &|_| None), Ok(1));
+    }
+
+    #[test]
+    fn whatever_may_be_a_frame_is_looked_into() {
+        let is_found = |node: Fake| !sight(vec![node]).unwrap().closed.is_empty();
+        // Measured or known from the source of Chromium: option, math and region.
+        for role in ["AXButton", "AXImage", "AXSlider", "AXStaticText", "AXGroup"] {
+            let node = || node(role, "Harmless", vec![]);
+            assert!(is_found(at(10.0, 320.0, 404.0, 124.0, node())), "{role}");
+            // Long ones as well.
+            assert!(is_found(at(10.0, 320.0, 800.0, 30.0, node())), "{role}");
+            assert!(is_found(at(10.0, 320.0, 60.0, 400.0, node())), "{role}");
+            assert!(!is_found(at(10.0, 320.0, 47.0, 22.0, node())), "{role}");
+            assert!(!is_found(node()), "{role}");
+        }
+        // A frame in it is found as one.
+        let frame = at(10.0, 320.0, 404.0, 124.0, page(BANK, vec![]));
+        for role in ["AXStaticText", "AXGroup"] {
+            let error = sight(vec![node(role, "", vec![frame.clone()])]).unwrap_err();
+            assert_eq!(error, FRAME_IN_PICTURE, "{role}");
+        }
+    }
+
+    #[test]
+    fn a_text_need_not_be_reached_itself_to_be_in_a_picture() {
+        let text = |text| Fake {
+            text,
+            ..at(10.0, 320.0, 404.0, 124.0, node("AXStaticText", "", vec![]))
+        };
+        let link = Some(control("AXLink", "more", &[SHOP]));
+        let long = "A paragraph as they are on most pages, whose lines have gaps between them, \
+                    and links in the middle that a point may reach instead of it.";
+        assert_eq!(photo(&[text(long)], &|_| link.clone()), Ok(1));
+        assert_eq!(photo(&[text(long)], &|_| None), Ok(1));
+        // It may be the title of a frame all the same.
+        let foreign = Some(control("AXStaticText", "B", &[BANK, SHOP]));
+        let error = photo(&[text(long)], &|_| foreign.clone()).unwrap_err();
+        assert_eq!(error, FRAME_IN_PICTURE);
+        // Too little for that place.
+        let error = photo(&[text("Harmless")], &|_| link.clone()).unwrap_err();
+        assert_eq!(error, UNDECIDED);
     }
 
     #[test]
     fn only_what_is_in_sight_is_looked_into() {
-        let rect = |x, y, w, h| Rect { x, y, w, h };
-        let areas = Areas {
-            pages: vec![rect(0.0, 100.0, 900.0, 500.0)],
-            // In sight, cut by the end of the page, scrolled away, under the bars.
-            closed: vec![
-                rect(10.0, 200.0, 400.0, 100.0),
-                rect(10.0, 550.0, 400.0, 100.0),
-                rect(10.0, 900.0, 400.0, 100.0),
-                rect(10.0, 0.0, 400.0, 100.0),
-            ],
-            ..all()
+        let image = |y| at(10.0, y, 400.0, 100.0, node("AXImage", "", vec![]));
+        // In sight, cut by the end of the page, scrolled away, under the bars.
+        let inside = [400.0, 750.0, 1100.0, 200.0].map(image);
+        let seen = sight(inside.to_vec()).unwrap().closed;
+        let seen: Vec<_> = seen.iter().map(|(c, part)| (c.place.y, *part)).collect();
+        let whole = rect(10.0, 400.0, 400.0, 100.0);
+        let cut = rect(10.0, 750.0, 400.0, 50.0);
+        assert_eq!(seen, [(400.0, whole), (750.0, cut)]);
+    }
+
+    #[test]
+    fn a_page_that_changes_during_a_picture_gives_none() {
+        let (button, itself) = harmless();
+        let turn = Cell::new(0);
+        let sight = || match turn.replace(turn.get() + 1) {
+            0 => sight(vec![button.clone()]),
+            _ => sight(vec![]),
         };
-        let window = rect(0.0, 0.0, 900.0, 600.0);
-        let seen = [
-            rect(10.0, 200.0, 400.0, 100.0),
-            rect(10.0, 550.0, 400.0, 50.0),
-        ];
-        assert_eq!(areas.closed_in_sight(&window), seen);
+        let taken = picture(&only_shop, &|_| Some(itself.clone()), sight, |_| Ok(()));
+        assert_eq!(taken.unwrap_err(), CHANGED);
+    }
+
+    #[test]
+    fn a_look_that_takes_too_long_is_not_complete() {
+        let page = || window(vec![page_below()]);
+        let look = |until| Areas::of(page(), &only_shop, false, until).unwrap();
+        assert!(look(Instant::now() + Duration::from_secs(5)).is_all);
+        let late = look(Instant::now());
+        assert!(!late.is_all);
+        // Nor is it enough for a picture without a look for what may be a frame.
+        let quick = look(Instant::now() + Duration::from_secs(5));
+        let whole = rect(0.0, 0.0, 900.0, 800.0);
+        assert_eq!(Sight::of(&quick, false, whole).unwrap_err(), UNDECIDED);
     }
 
     #[test]

@@ -741,34 +741,26 @@ pub fn view(pid: i32) -> Result<View, String> {
     }
 }
 
-/// A picture of the window. In Chrome it shows nothing but the pages, and is only told
-/// when nothing in them belongs to one that may not be used. That may change while it
-/// is made.
+/// A picture of the window. In Chrome it shows nothing but the pages, see
+/// `window::picture`.
 pub fn picture(pid: i32, ticket: u64, pages: Option<Pages>) -> Result<image::Picture, String> {
-    const CHANGED: &str = "The page in the window has changed, so no picture was made.";
     let Some(pages) = pages else {
         return image::take(pid, ticket, None);
     };
-    let check = || {
+    let sight = || {
         let window = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
-        let areas = ax::page_areas(pid, pages)?;
+        let areas = ax::page_areas(pid, pages, true)?;
         let view = ax::page_view(pid);
         let is_fine = |a: Option<&str>| pages(a) || window::is_new_tab(a);
         if view.pages.iter().any(|a| !is_fine(a.as_deref())) {
-            return Err(CHANGED.to_string());
+            return Err(window::CHANGED.to_string());
         }
-        let shown = areas.for_picture(view.asks, &window)?;
-        Ok((window, shown, areas.closed_in_sight(&window)))
+        window::Sight::of(&areas, view.asks, window)
     };
-    let before = check()?;
     let number = ax::window_number(pid);
     let at = |(x, y)| ax::element_at(pid, number, x, y);
-    window::look_into(&before.2, pages, &at, Instant::now() + ms(1500))?;
-    let picture = image::take(pid, ticket, Some(&before.1))?;
-    match check()? == before {
-        true => Ok(picture),
-        false => Err(CHANGED.into()),
-    }
+    let take = |shown: &[Rect]| image::take(pid, ticket, Some(shown));
+    window::picture(pages, &at, sight, take)
 }
 
 /// Reads the window. Web content describes itself only some time after the
@@ -2816,7 +2808,7 @@ pub fn run(
         let (number, _) = ax::reached_at(pid, x, y)?;
         ax::element_at(pid, Some(number), x, y)
     };
-    let areas = || ax::page_areas(pid, pages.ok_or("Not in Chrome.")?);
+    let areas = || ax::page_areas(pid, pages.ok_or("Not in Chrome.")?, false);
     let opens = web.map_or(&[][..], |(_, _, asked)| &asked.opens);
     let web = web.map(|(pages, asks, asked)| {
         Rc::new(Web {
