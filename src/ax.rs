@@ -1715,19 +1715,19 @@ fn describe(node: Cf, places: bool) -> Element {
         role,
         ..Element::default()
     };
+    let mut around = window::Around::default();
     let mut at = Some(node);
     for _ in 0..DEEPEST {
         let Some(node) = at else { break };
-        match &*node.role() {
+        let role = node.role();
+        around.add(&role, || node.address());
+        match &*role {
             "AXWebArea" => {
-                element.around.push(node.address());
                 (element.in_list, element.is_bookmark) = (false, false);
                 if places {
                     element.page = node.rect();
                 }
             }
-            // A frame can be one, see `Filter::enter`.
-            "AXGroup" => element.around.extend(node.address().map(Some)),
             "AXList" => element.in_list = true,
             "AXToolbar" => {
                 in_toolbar = true;
@@ -1735,13 +1735,14 @@ fn describe(node: Cf, places: bool) -> Element {
             }
             role if is_window(role) => {
                 element.is_whole = true;
-                in_panel = is_text && element.around.is_empty() && is_of_panel(&node);
+                in_panel = is_text && around.is_empty() && is_of_panel(&node);
                 break;
             }
             _ => {}
         }
         at = node.get("AXParent");
     }
+    element.around = around.addresses();
     element.is_other = is_text && window::is_other_field(&subrole, in_toolbar, in_panel);
     element
 }

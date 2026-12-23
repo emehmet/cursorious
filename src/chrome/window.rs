@@ -556,6 +556,37 @@ pub struct Element {
     pub is_whole: bool,
 }
 
+/// Collects the addresses around something, from inside to outside.
+#[derive(Default)]
+pub struct Around {
+    all: Vec<Option<String>>,
+    /// How many of them are in a page or are one.
+    in_pages: usize,
+}
+impl Around {
+    pub fn add(&mut self, role: &str, address: impl FnOnce() -> Option<String>) {
+        match role {
+            "AXWebArea" => {
+                self.all.push(address());
+                self.in_pages = self.all.len();
+            }
+            // A frame can be one, see `Filter::enter`. Measured: so is what holds the
+            // whole window, its bars as well, and that tells the address of the page.
+            "AXGroup" => self.all.extend(address().map(Some)),
+            _ => {}
+        }
+    }
+    /// It is in no page.
+    pub fn is_empty(&self) -> bool {
+        self.in_pages == 0
+    }
+    /// Those up to the page itself.
+    pub fn addresses(mut self) -> Vec<Option<String>> {
+        self.all.truncate(self.in_pages);
+        self.all
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Does {
     Return,
@@ -2352,6 +2383,58 @@ mod tests {
         // Over the browser itself a field makes no difference.
         assert!(view_of(folder(), Some(browser()), vec![], || None).asks);
         assert!(!is_of_panel(&folder(), Some(&browser())) && !is_of_panel(&folder(), None));
+    }
+
+    /// As `ax::describe` does it, from inside to outside.
+    fn around(chain: &[(&str, Option<&str>)]) -> Vec<Option<String>> {
+        let mut around = Around::default();
+        for (role, address) in chain {
+            around.add(role, || address.map(String::from));
+        }
+        assert_eq!(around.is_empty(), !chain.iter().any(|c| c.0 == "AXWebArea"));
+        around.addresses()
+    }
+
+    #[test]
+    fn what_holds_the_window_does_not_make_its_bars_a_part_of_the_page() {
+        // Measured in Chrome 159: the outermost group has the address of the page.
+        let outside = |page| {
+            [
+                ("AXGroup", None),
+                ("AXGroup", None),
+                ("AXGroup", Some(page)),
+                ("AXWindow", None),
+                ("AXApplication", None),
+            ]
+        };
+        let bars = [("AXTextField", None), ("AXGroup", None), ("AXToolbar", None)];
+        for page in [SHOP, "chrome://newtab/"] {
+            let found = around(&[&bars[..], &outside(page)].concat());
+            assert_eq!(found, vec![], "{page}");
+        }
+        let user = User::that_may(SHOP);
+        let element = Element {
+            around: around(&[&bars[..], &outside(SHOP)].concat()),
+            ..bar("bank.example")
+        };
+        user.with(&showing(SHOP), &element, |web| {
+            web.typed.set(true);
+            assert_eq!(web.judge(key("return")).unwrap_err(), FILL_FIRST);
+            assert_eq!(web.judge(key("tab")).unwrap_err(), BAR);
+        });
+        // A page and the frames in it, one of them with the role "presentation".
+        let area = [("AXWebArea", Some(SHOP)), ("AXScrollArea", None)];
+        let button = [("AXButton", None)];
+        let found = around(&[&button[..], &area, &outside(SHOP)].concat());
+        assert_eq!(found, some(&[SHOP]));
+        for role in ["AXWebArea", "AXGroup"] {
+            let frame = [("AXTextField", None), (role, Some(BANK)), ("AXGroup", None)];
+            let found = around(&[&frame[..], &area, &outside(SHOP)].concat());
+            assert_eq!(found, some(&[BANK, SHOP]), "{role}");
+        }
+        // One that does not tell its address stays unknown.
+        let found = around(&[&button[..], &[("AXWebArea", None)], &outside(SHOP)].concat());
+        assert_eq!(found, [None]);
     }
 
     #[test]
