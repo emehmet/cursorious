@@ -2,7 +2,7 @@
 // application, and this carries it out.
 import * as act from './act.js';
 import { connect } from './link.js';
-import { read } from './read.js';
+import { hide, read } from './read.js';
 import * as tabs from './tabs.js';
 import * as windows from './windows.js';
 
@@ -14,6 +14,7 @@ const commands = {
   idle: ({ tab }) => tabs.idle(tab),
   activate: ({ tab }) => windows.activate(tab),
   read,
+  hide,
   go: ({ tab, url, stop }) => tabs.go(tab, url, stop),
   held: ({ hold, allow }) => tabs.decide(hold, allow === true),
   dialog: ({ tab, dialog, accept }) => tabs.answer(tab, dialog, accept === true),
@@ -32,7 +33,7 @@ const handle = {
   closed: () => tabs.releaseAll(),
   run(command) {
     if (!Object.hasOwn(commands, command.cmd)) throw new Error(`Unknown command: ${command.cmd}`);
-    tabs.tellAnswered(command.tab);
+    tabs.tellEarlier(command.tab);
     return commands[command.cmd](command);
   },
 };

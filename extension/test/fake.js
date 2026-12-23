@@ -77,7 +77,7 @@ globalThis.chrome = {
       }
       const answer = await note(method, params, tabId, sessionId);
       if (method === 'Page.getFrameTree' && !answer.frameTree) {
-        return { frameTree: { frame: { id: sessionId ?? `main ${tabId}`, url: 'https://a.example/' } } };
+        return { frameTree: { frame: { id: sessionId ?? `main ${tabId}`, url: 'https://a.example/', loaderId: 'first' } } };
       }
       return method === 'Page.addScriptToEvaluateOnNewDocument'
         ? { identifier: `script ${++ids}` }

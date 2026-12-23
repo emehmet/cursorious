@@ -464,13 +464,14 @@ const secretsIn = parts => parts.reduce((all, part) => all.union(part.secrets), 
 
 /**
  * What `read` would hide in these frames, for a text that is told without it. Gives
- * `hide(text, longest)` and the frames, or null if it cannot be found out in `ms`.
+ * `hide(text, longest)`, the frames and the document, or null if it cannot be found
+ * out in `ms`.
  */
 export async function hiding(tab, sites, ms) {
   const work = async () => {
     const all = await frames(tab);
     const parts = await Promise.all(all.filter(allowing(sites)).map(reading(tab, all, measure(tab, all[0]))));
-    return { parts, hide: hidingAll(secretsIn(parts)) };
+    return { parts, hide: hidingAll(secretsIn(parts)), page: all[0].loader };
   };
   return Promise.race([work().catch(() => null), wait(ms).then(() => null)]);
 }
@@ -489,6 +490,24 @@ export async function telling(tab, sites, { frame, node, name, value }) {
     // Too much to look through.
     return null;
   }
+}
+
+/**
+ * What a page has said, see wants.js, as `read` would tell it. Null if `page` is
+ * gone, as the secrets of the next one say nothing of it, or in doubt.
+ */
+export async function hide({ tab, sites, page, texts }) {
+  const known = await hiding(tab, sites, ALIVE);
+  const now = known && (await Promise.race([frames(tab), wait(ALIVE)]));
+  const isSame = known?.page === page && now?.[0].loader === page;
+  return texts.map(text => {
+    try {
+      return isSame ? known.hide(text, LONGEST_TEXT) : null;
+    } catch {
+      // Too much to look through.
+      return null;
+    }
+  });
 }
 
 /**

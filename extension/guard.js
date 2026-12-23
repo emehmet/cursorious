@@ -95,14 +95,14 @@ function guard() {
   };
   const baseTarget = () => document.querySelector('base[target]')?.getAttribute('target');
 
-  const open = window.open;
-  window.open = function (address, target, features) {
-    if (!isOn() || !opensTab(String(target ?? ''))) return open.apply(this, arguments);
+  const guarded = open => function (address, target, features) {
+    if (!isOn() || !opensTab(String(target ?? ''))) return apply(open, this, arguments);
     const isSized = /(^|[\s,])(popup(?!\s*=\s*(0|no|false))|(inner)?(width|height)|left|top|screen[xy])\b/i;
     const url = address ? full(address)?.href : 'about:blank';
     tell({ what: 'popup', url, sized: isSized.test(features ?? ''), post: false });
     return null;
   };
+  window.open = guarded(window.open);
 
   /** What a link or a form would open in a new tab, if it does. */
   const ofLink = link => {
@@ -290,7 +290,10 @@ function guard() {
   };
   for (const name of ['open', 'write', 'writeln']) {
     const real = Document.prototype[name];
+    // With three arguments it is `window.open`.
+    const opens = guarded(real);
     Document.prototype[name] = function () {
+      if (name === 'open' && arguments.length > 2) return apply(opens, this, arguments);
       try {
         return apply(real, this, arguments);
       } finally {
