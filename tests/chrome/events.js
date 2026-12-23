@@ -134,7 +134,8 @@ export default async t => {
   // back, as the application does not watch the front in tests.
   ok('its own question before it is left goes to the user', older.asked.length === 1 && /not saved|kaydedilmemiş/.test(older.asked[0]) &&
     (await inTheirs('window.mark')) === 1 && (await inTheirs('document.getElementById("text").value')) === 'half', older);
-  ok('and their tab is back at once', older.seen.notShown <= 10 && (await isUserShown()), older.seen);
+  ok('and their tab is back at once', older.seen.notShown <= 2 && (await isUserShown()), older.seen);
+  console.log(`       seen: ${JSON.stringify(older.seen)}`);
   await giveBack();
 
   // Between two calls.

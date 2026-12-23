@@ -1,41 +1,12 @@
 // What gets past the page, its guard or one call: new tabs in every way, windows over
 // all others and other applications.
+import { acting } from './past-page.js';
+
 export const isReal = true;
 
 export default async t => {
-  const { agent, devtools, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, site, sleep, until, watching, windows } = t;
-  const chromeToo = [['“Google Chrome” uygulamasını', true], ['use “Google Chrome”', true]];
-  const shop = [`“${site}”`, true];
-  const says = (...all) => agent.say(...all, ...chromeToo);
-  const ids = () => inWorker('chrome.tabs.query({}).then(all => all.map(t => t.id))');
-  let mine, tab;
-  const js = expression => page(mine, expression);
-  const open = async (path = 'past.html') => {
-    says(shop);
-    const before = await ids();
-    const opened = await agent.call('do', { tab: 'new', url: `${site}/${path}` });
-    if (opened.error) throw new Error(opened.error);
-    tab = String(opened.tab);
-    mine = (await ids()).find(id => !before.includes(id));
-  };
-  const act = code => js(`void (window.act = () => { ${code} })`);
-  const press = [{ press: 'Weiter' }];
-  /** One call, and what the user has seen of it. */
-  const call = async (steps, more = 0) => {
-    const [asked, before, count] = [agent.asked().length, await ids(), (await windows()).length];
-    hits.length = 0;
-    const end = watching();
-    const started = Date.now();
-    const result = await agent.call('do', { tab, steps });
-    const ms = Date.now() - started;
-    await sleep(300 + more);
-    const seen = await end();
-    return {
-      result, ms, seen, said: result.page_said?.join('\n') ?? '', asked: agent.asked().slice(asked), hits: [...hits],
-      out: await Promise.race([js('document.getElementById("out").textContent').catch(() => null), sleep(1000)]),
-      tabs: (await ids()).filter(id => !before.includes(id)), windows: (await windows()).length - count, isShown: await isUserShown(),
-    };
-  };
+  const { agent, devtools, giveBack, hits, inWorker, ok, otherSite, site, until } = t;
+  const { act, at, call, ids, js, open, press, says, shop } = acting(t);
   const isQuiet = r => !r.seen.inFront && !r.seen.notShown && !r.tabs.length && r.windows <= 0;
   /** Closed again, so it may have been there for a moment. */
   const isBack = r => r.isShown && !r.tabs.length && r.windows <= 0;
@@ -59,6 +30,10 @@ export default async t => {
       r.said.includes(`wanted to open ${otherSite} in a new tab`), r);
   }
 
+  // How long after its event a tab comes, for the time in opened.js.
+  await inWorker(`void (self.gaps = [], self.asked = 0,
+    chrome.debugger.onEvent.addListener((_, method) => { if (/windowOpen|frameRequestedNavigation/.test(method)) self.asked ||= Date.now(); }),
+    chrome.tabs.onCreated.addListener(() => { if (self.asked) self.gaps.push(Date.now() - self.asked); self.asked = 0; }))`);
   await act("past('past')");
   const past = await call(press);
   ok('one that gets past the guard is closed again and asked about', isBack(past) && past.asked.at(-1)?.includes('/other.html?past') &&
@@ -74,13 +49,17 @@ export default async t => {
   const pastLater = await call(press, 1500);
   ok('nor one that gets past the guard', isBack(pastLater) && !pastLater.asked.length, pastLater);
   ok('both are told by the calls after them', pastLater.said.includes('after the end of a call') &&
-    (await agent.call('look', { tab })).page_said?.[0].includes('after the end of a call'), pastLater.said);
+    (await agent.call('look', { tab: at.tab })).page_said?.[0].includes('after the end of a call'), pastLater.said);
   await giveBack();
 
   // Windows over all others, and other applications.
   await act("documentPictureInPicture.requestWindow().then(() => say('there'), e => say(e.name))");
   const pip = await call(press);
   ok('no window comes over all others', isQuiet(pip) && pip.out === 'NotAllowedError' && /picture-in-picture/.test(pip.said), pip);
+  // Between two calls the page takes over the switch.
+  await js("void __cursorious.renew('mine')");
+  const renewed = await call(press);
+  ok('nor after the page has taken over the guard', isQuiet(renewed) && /picture-in-picture/.test(renewed.said), renewed);
   await act("document.createElement('video').requestPictureInPicture().catch(e => say(`video ${e.name}`))");
   ok('nor a video', (await call(press)).out === 'video NotAllowedError');
   await act('print()');
@@ -92,16 +71,31 @@ export default async t => {
     ok(`no other application is opened: ${code.slice(0, 20)}`, isQuiet(r) && !r.result.error && r.said.includes('begins with “x-r9nobody:”'), r);
   }
 
+  for (const [what, code] of [
+    ['its address', "Object.assign(document.createElement('iframe'), { src: 'x-r9nobody:open' })"],
+    ['an attribute', "Object.assign(document.createElement('iframe'), { hidden: true })", "f.setAttribute('src', 'x-r9nobody:open')"],
+  ].map(([what, make, then = '']) => [what, `const f = ${make}; document.body.append(f); ${then}`])) {
+    await act(code);
+    const r = await call([...press, { wait_ms: 500 }]);
+    ok(`nor by a new frame with ${what}`, isQuiet(r) && !r.result.error && r.said.includes('begins with “x-r9nobody:”'), r);
+  }
+
   // A page of the user that has kept `window.open` from before the guard.
   const known = await ids();
   await devtools('Target.createTarget', { url: `${site}/past.html?theirs`, background: true });
-  mine = await until('their tab', async () => (await ids()).find(id => !known.includes(id)));
+  at.mine = await until('their tab', async () => (await ids()).find(id => !known.includes(id)));
   await until('it is loaded', () => js('document.title === "Past" && document.readyState === "complete"').catch(() => false));
   await act("say(`kept ${!!kept(`${other}?kept`)}`)");
   const { tabs } = await agent.call('look', { tab: 'list' });
-  tab = String(Math.max(...tabs.map(one => one[0])));
+  at.tab = String(Math.max(...tabs.map(one => one[0])));
   says([`“${otherSite}”`, false], shop, ['in your tab', true], ['senin', true]);
   const older = await call(press);
   ok('a new tab by an older page is closed again and asked about', isBack(older) && older.said.includes(`wanted to open ${otherSite} in a new tab`), older);
   await giveBack();
+  // An empty tab can be anybody's, so it stays.
+  await act("setTimeout(() => kept(''), 900)");
+  const empty = await call(press, 1500);
+  ok('of an empty one after the call only the front is taken', empty.isShown && empty.tabs.length === 1, empty);
+  await giveBack();
+  console.log(`       the tabs came after ${JSON.stringify(await inWorker('self.gaps'))} ms`);
 };
