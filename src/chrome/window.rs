@@ -301,6 +301,11 @@ fn are_above<N: Node>(bars: &N, pages: &[N]) -> bool {
     };
     pages.iter().any(is_next) && !pages.iter().any(|p| p.overlaps(&inner))
 }
+/// Whether one of those is a question after all. Without any page that is not known, but
+/// then the window is refused as one that does not tell its address.
+fn asks_something<N: Node>(infobars: &[N], pages: &[N]) -> bool {
+    !pages.is_empty() && infobars.iter().any(|bars| !are_above(bars, pages))
+}
 /// Whether a dialog of Chrome waits for no answer, such as the bubble after a download.
 /// Whatever is not known to be only text or a picture counts as something to answer, and
 /// so does one that has not said anything yet.
@@ -427,7 +432,7 @@ fn survey<N: Node>(windows: Vec<N>) -> View {
                 !matches!(address.as_deref().map(shown), Some(Shown::Suggestions))
             });
             let all: Vec<N> = pages.iter().map(|(_, page)| page.clone()).collect();
-            view.asks |= infobars.drain(..).any(|bars| !are_above(&bars, &all));
+            view.asks |= asks_something(&infobars, &all);
             for (address, page) in pages.drain(..) {
                 // One that changes meanwhile counts as unknown.
                 let same = page.address() == address;
@@ -562,13 +567,13 @@ impl<'a, N: Node> Filter<'a, N> {
     }
     /// Whether a question is open. Once everything was entered.
     pub fn asks(&self) -> bool {
-        self.asks || self.infobars.iter().any(|b| !are_above(b, &self.shown))
+        self.asks || asks_something(&self.infobars, &self.shown)
     }
     /// The texts of the infobars. Once everything was entered. Their buttons are for the
     /// user, as one of them ends the debugging.
     pub fn told(&self) -> Vec<N> {
         let mut texts = Vec::new();
-        if self.asks() {
+        if self.asks() || self.shown.is_empty() {
             return texts;
         }
         let mut queue: std::collections::VecDeque<N> =
@@ -1885,8 +1890,22 @@ mod tests {
             assert!(filter.asks() && !names.contains(&"Cancel"));
             assert!(filter.told().is_empty());
         }
-        // Without a page there is nothing to stand above.
-        assert!(survey_all(vec![window(vec![infobars()])]).asks);
+        // Without a page there is nothing to stand above. It may only be loading, so that
+        // is no question but a window without an address.
+        let root = window(vec![infobars()]);
+        let view = survey_all(vec![root.clone()]);
+        assert!(!view.asks && view.pages.is_empty());
+        let (_, filter) = read(root, &|_| true);
+        assert!(!filter.asks() && filter.is_empty() && filter.told().is_empty());
+        let user = User::that_may(SHOP);
+        let turn = Cell::new(0);
+        let page_comes = || match turn.replace(turn.get() + 1) {
+            0..3 => view.clone(),
+            _ => showing(SHOP),
+        };
+        let wait = |view: &dyn Fn() -> View| user.within(view, &|| None, &all(), |web| web.free());
+        wait(&page_comes).unwrap();
+        assert_eq!(wait(&|| view.clone()).unwrap_err(), NO_ADDRESS);
         // One that a page draws is a part of it, whatever it looks like.
         let mut page = page_below();
         page.inner.push(infobars());
