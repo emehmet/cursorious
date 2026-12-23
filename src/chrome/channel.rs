@@ -365,7 +365,11 @@ impl Channel {
     fn answered(&self, message: &mut Value) {
         let result = match message["error"].as_str() {
             Some(why) => Err(why.to_string()),
-            None => Ok(message.get_mut("ok").map(Value::take).unwrap_or_default()),
+            // Only what says so is a success, `null` included.
+            None => match message.get_mut("ok") {
+                Some(ok) => Ok(ok.take()),
+                None => Err("Chrome sent an answer that is not understood.".into()),
+            },
         };
         let mut state = lock(&self.state);
         let events = state.came;
@@ -380,13 +384,15 @@ impl Channel {
         self.news.notify_all();
     }
 
-    /// Another tab is active in its window, or the focus has changed. A tab the
-    /// agent works in goes back, unless the user has just switched to it.
+    /// Another tab is active in its window, or only the focus has changed: then
+    /// `before` is null or the tab itself. A tab the agent works in, or one that
+    /// tab has opened, goes back, unless the user has just switched to it.
     fn came_up(&self, message: &Value) {
         let Some(tab) = message["tab"].as_i64() else {
             return;
         };
         let before = message["before"].as_i64();
+        let opener = message["opener"].as_i64();
         let is_used = {
             let mut state = lock(&self.state);
             if message["focused"] == true {
@@ -394,7 +400,7 @@ impl Channel {
             } else if state.shown == Some(tab) || (before.is_some() && state.shown == before) {
                 state.shown = None;
             }
-            state.used.contains(&tab)
+            state.used.contains(&tab) || opener.is_some_and(|tab| state.used.contains(&tab))
         };
         match before {
             Some(before) if is_used && before != tab && presence::switched_for() > SWITCH => {
@@ -674,6 +680,34 @@ mod tests {
             chrome.send(json!({"id": id, "error": "unsaved"}));
             assert_eq!(ask.join().unwrap(), Err(Failure::Refused("unsaved".into())));
         });
+    }
+
+    #[test]
+    fn an_unclear_answer_is_no_success() {
+        let place = Place::new();
+        let mut chrome = place.chrome();
+        let channel = chrome.channel.clone();
+        let unclear = Failure::Refused("Chrome sent an answer that is not understood.".into());
+        for (mut answer, expected) in [
+            (json!({}), Err(&unclear)),
+            (json!({"error": null}), Err(&unclear)),
+            (json!({"error": 5}), Err(&unclear)),
+            (json!({"ok": null}), Ok(json!(null))),
+        ] {
+            scope(|s| {
+                let ask = s.spawn(|| {
+                    channel.request(stop::count(), "press", json!({}), LONG, &mut no_event)
+                });
+                answer["id"] = chrome.command()["id"].clone();
+                chrome.send(answer.clone());
+                let result = ask.join().unwrap();
+                assert_eq!(
+                    result.as_ref(),
+                    expected.as_ref().map_err(|e| *e),
+                    "{answer}"
+                );
+            });
+        }
     }
 
     #[test]
@@ -1086,6 +1120,44 @@ mod tests {
         drop(working);
         chrome.shows(7, 3);
         assert!(chrome.hears_nothing(), "no call works in it");
+    }
+
+    #[test]
+    fn a_tab_opened_by_the_agents_tab_goes_back() {
+        let place = Place::new();
+        let mut chrome = place.chrome();
+        let _working = chrome.channel.work(7);
+        let opened = |tab: i64, opener: Value| json!({"event": "visible", "tab": tab, "before": 3, "focused": true, "opener": opener});
+        chrome.send(opened(12, json!(7)));
+        let command = chrome.command();
+        assert_eq!(command["cmd"], "activate");
+        assert_eq!(command["tab"], 3);
+        // One the user has opened stays.
+        chrome.send(opened(13, json!(null)));
+        chrome.send(opened(14, json!(4)));
+        assert!(chrome.hears_nothing());
+        presence::seen(true);
+        chrome.send(opened(15, json!(7)));
+        assert!(chrome.hears_nothing(), "the user has just clicked");
+    }
+
+    #[test]
+    fn a_change_of_focus_sends_nobody_back() {
+        let place = Place::new();
+        let mut chrome = place.chrome();
+        let channel = chrome.channel.clone();
+        let _working = channel.work(7);
+        let mut focus = |before: Value, focused: bool| {
+            chrome.send(json!({"event": "visible", "tab": 7, "before": before, "focused": focused, "opener": 7}));
+            wait_for("the focus is not followed", || {
+                channel.is_shown(7) == focused
+            });
+        };
+        focus(json!(null), true);
+        focus(json!(null), false);
+        focus(json!(7), true);
+        focus(json!(7), false);
+        assert!(chrome.hears_nothing());
     }
 
     #[test]
