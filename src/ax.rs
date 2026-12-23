@@ -1768,7 +1768,7 @@ pub fn describe<N: Node>(node: N, places: bool) -> Element {
         }
         at = node.outer();
     }
-    element.around = around.addresses();
+    (element.around, element.outside) = around.addresses();
     element.is_other = is_text && window::is_other_field(&subrole, in_toolbar, in_panel);
     element
 }

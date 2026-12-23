@@ -841,6 +841,8 @@ pub struct Element {
     pub text: Option<String>,
     /// The addresses of the frames and the page it is in, from inside to outside.
     pub around: Vec<Option<String>>,
+    /// The address that Chrome gives to what holds the page and the bars.
+    pub outside: Vec<Option<String>>,
     /// Where it and its page are on the screen. Only told for a point.
     pub place: Option<Rect>,
     pub page: Option<Rect>,
@@ -880,10 +882,10 @@ impl Around {
     pub fn is_empty(&self) -> bool {
         self.in_pages == 0
     }
-    /// Those up to the page itself.
-    pub fn addresses(mut self) -> Vec<Option<String>> {
-        self.all.truncate(self.in_pages);
-        self.all
+    /// Those up to the page itself, and those further out.
+    pub fn addresses(mut self) -> (Vec<Option<String>>, Vec<Option<String>>) {
+        let outside = self.all.split_off(self.in_pages);
+        (self.all, outside)
     }
 }
 
@@ -1261,6 +1263,11 @@ impl Web<'_> {
         if !element.around.iter().all(|a| (self.pages)(a.as_deref())) {
             return Err(FRAME.into());
         }
+        // Another page than the view has told, or its source.
+        let is_fine = |a: Option<&str>| is_new_tab(a) || (self.pages)(a);
+        if let Some(a) = element.outside.iter().find(|a| !is_fine(a.as_deref())) {
+            return Err(refusal(a.as_deref()));
+        }
         match element.is_whole {
             true => Ok(()),
             false => Err(UNKNOWN.into()),
@@ -1502,7 +1509,7 @@ impl Web<'_> {
 mod tests {
     use super::*;
     use crate::{
-        ax::{item_at, Item},
+        ax::{describe, item_at, Item},
         stop,
     };
     use serde_json::json;
@@ -3219,14 +3226,16 @@ mod tests {
         assert!(!is_of_panel(&folder(), Some(&browser())) && !is_of_panel(&folder(), None));
     }
 
-    /// As `ax::describe` does it, from inside to outside.
-    fn around(chain: &[(&str, Option<&str>)]) -> Vec<Option<String>> {
-        let mut around = Around::default();
-        for (role, address) in chain {
-            around.add(role, || address.map(String::from));
-        }
-        assert_eq!(around.is_empty(), !chain.iter().any(|c| c.0 == "AXWebArea"));
-        around.addresses()
+    /// What is described when these stand in each other, from inside to outside.
+    fn described(chain: &[(&'static str, Option<&'static str>)]) -> Element {
+        let nest = |outer: Option<Fake>, (role, address): &(&'static str, _)| {
+            Some(Fake {
+                address: *address,
+                outer: outer.map(Box::new),
+                ..node(role, "", vec![])
+            })
+        };
+        describe(chain.iter().rev().fold(None, nest).unwrap(), true)
     }
 
     #[test]
@@ -3246,33 +3255,73 @@ mod tests {
             ("AXGroup", None),
             ("AXToolbar", None),
         ];
-        for page in [SHOP, "chrome://newtab/"] {
-            let found = around(&[&bars[..], &outside(page)].concat());
-            assert_eq!(found, vec![], "{page}");
-        }
+        let in_bars = |page| described(&[&bars[..], &outside(page)].concat());
         let user = User::that_may(SHOP);
-        let element = Element {
-            around: around(&[&bars[..], &outside(SHOP)].concat()),
-            ..bar("bank.example")
-        };
-        user.with(&showing(SHOP), &element, |web| {
-            web.typed.set(true);
-            assert_eq!(web.judge(key("return")).unwrap_err(), FILL_FIRST);
-            assert_eq!(web.judge(key("tab")).unwrap_err(), BAR);
-        });
+        for page in [SHOP, "chrome://newtab/"] {
+            let bar = in_bars(page);
+            assert_eq!(bar.around, vec![], "{page}");
+            assert!(bar.is_address_bar() && bar.is_whole);
+            user.with(&showing(SHOP), &bar, |web| {
+                web.typed.set(true);
+                assert_eq!(web.judge(key("return")).unwrap_err(), FILL_FIRST);
+                assert_eq!(web.judge(key("tab")).unwrap_err(), BAR);
+            });
+        }
+        // What stands there is another page than the view has told.
+        for (page, why) in [
+            (BANK, "The page is now on https://bank.example."),
+            ("view-source:https://shop.example/cart", NO_PAGE),
+            ("chrome://settings/", NO_PAGE),
+        ] {
+            user.with(&showing(SHOP), &in_bars(page), |web| {
+                for combo in ["return", "escape", "a"] {
+                    let error = web.judge(key(combo)).unwrap_err();
+                    assert!(error.starts_with(why), "{page}: {error}");
+                }
+                assert!(web.point((1.0, 1.0)).unwrap_err().starts_with(why));
+            });
+        }
         // A page and the frames in it, one of them with the role "presentation".
         let area = [("AXWebArea", Some(SHOP)), ("AXScrollArea", None)];
         let button = [("AXButton", None)];
-        let found = around(&[&button[..], &area, &outside(SHOP)].concat());
-        assert_eq!(found, some(&[SHOP]));
+        let around =
+            |inner: &[_], area: &[_]| described(&[inner, area, &outside(SHOP)].concat()).around;
+        assert_eq!(around(&button, &area), some(&[SHOP]));
         for role in ["AXWebArea", "AXGroup"] {
             let frame = [("AXTextField", None), (role, Some(BANK)), ("AXGroup", None)];
-            let found = around(&[&frame[..], &area, &outside(SHOP)].concat());
-            assert_eq!(found, some(&[BANK, SHOP]), "{role}");
+            assert_eq!(around(&frame, &area), some(&[BANK, SHOP]), "{role}");
         }
         // One that does not tell its address stays unknown.
-        let found = around(&[&button[..], &[("AXWebArea", None)], &outside(SHOP)].concat());
-        assert_eq!(found, [None]);
+        assert_eq!(around(&button, &[("AXWebArea", None)]), [None]);
+    }
+
+    #[test]
+    fn what_stands_in_a_message_of_chrome_is_described_as_such() {
+        let nest = |chain: Vec<Fake>| {
+            let nest = |outer: Option<Fake>, inner: Fake| {
+                Some(Fake {
+                    outer: outer.map(Box::new),
+                    ..inner
+                })
+            };
+            describe(chain.into_iter().rev().fold(None, nest).unwrap(), true)
+        };
+        let place = rect(800.0, 250.0, 60.0, 30.0);
+        let cancel = || Fake {
+            place: Some(place),
+            ..node("AXButton", "Cancel", vec![])
+        };
+        let browser = || window(vec![]);
+        for kind in [ALERT, DIALOG] {
+            let own = nest(vec![cancel(), dialog(kind), browser()]);
+            assert!(own.in_dialog && own.is_whole, "{kind}");
+            assert_eq!((&*own.name, own.place), ("Cancel", Some(place)));
+            // One that a page draws is a part of it.
+            let of_page = nest(vec![cancel(), dialog(kind), page_below(), browser()]);
+            assert!(!of_page.in_dialog, "{kind}");
+            assert_eq!(of_page.page, page_below().place);
+        }
+        assert!(!nest(vec![cancel(), infobars(), browser()]).in_dialog);
     }
 
     #[test]
