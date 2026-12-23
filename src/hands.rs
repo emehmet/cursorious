@@ -1,7 +1,7 @@
 //! The steps of one call: press, draw, type and wait in one application.
 use crate::{
     ax::{self, Control, Focus, Press, Rect, Window},
-    chrome::window::{self, is_chrome, Asks, Pressed, Spot, View, Web},
+    chrome::window::{self, is_chrome, Asks, Filled, Input, Pressed, Spot, View, Web},
     consent,
     cover::Cover,
     direct::{self, Active, Target},
@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::Mutex,
     thread::sleep,
     time::{Duration, Instant},
@@ -1083,7 +1084,7 @@ fn allowed(name: &str) -> Result<(), String> {
 struct Hands<'a> {
     pid: i32,
     /// Only for Chrome: what the user has allowed there.
-    web: Option<Web<'a>>,
+    web: Option<Rc<Web<'a>>>,
     rect: Rect,
     /// The stop counter this call started with.
     ticket: u64,
@@ -1194,12 +1195,12 @@ impl<'a> Hands<'a> {
 
     /// The page is still one the user has allowed, and asks nothing itself.
     fn page_free(&self) -> Result<(), String> {
-        self.web.as_ref().map_or(Ok(()), Web::free)
+        self.web.as_ref().map_or(Ok(()), |web| web.free())
     }
     /// A reading may have failed only as another page is still loading.
     fn page_loads(&self) -> bool {
         let web = self.web.as_ref();
-        web.is_some_and(Web::loads) && ax::window_number(self.pid).is_some()
+        web.is_some_and(|web| web.loads()) && ax::window_number(self.pid).is_some()
     }
     /// Whether a point may be used.
     fn page_point(&self, at: (f64, f64)) -> Result<Spot, String> {
@@ -2024,6 +2025,10 @@ impl<'a> Hands<'a> {
         if !matches!(field.role, "TextField" | "TextArea" | "ComboBox") {
             return Err(format!("\"{name}\" is a {}, not a text field.", field.role));
         }
+        if self.web.is_some() && field.element().is_address_bar() {
+            self.show(field, false);
+            return self.fill_bar(behind, field, name, text);
+        }
         let holds = || field.read_value().unwrap_or_default();
         if field.rect().is_none() && field.reveal() {
             self.wait_for(|| field.rect().is_some())?;
@@ -2052,6 +2057,63 @@ impl<'a> Hands<'a> {
             return Ok(());
         }
         Err(format!("\"{name}\" now holds \"{}\".", shorten(&holds())))
+    }
+
+    /// Fills the address bar of Chrome. It is not told what it holds then, and nothing
+    /// is put there without a key, as a keyword would stay before it.
+    fn fill_bar(
+        &mut self,
+        behind: Option<Target>,
+        field: &Control,
+        name: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let web = self.web.clone().ok_or("Only Chrome has an address bar.")?;
+        let hold = |hands: &Self| behind.as_ref().map(|t| hands.hold(t)).transpose();
+        let mut held = hold(self)?;
+        field.request_focus();
+        if !self.wait_for(|| field.is_focused(self.pid))? {
+            let at = field.rect().ok_or(format!("\"{name}\" has no position."))?;
+            drop(held.take());
+            self.click(at.center(), 1, true)?;
+            held = hold(self)?;
+            if !self.wait_for(|| field.is_focused(self.pid))? {
+                return Err(format!(
+                    "\"{name}\" did not take the focus. Nothing was typed."
+                ));
+            }
+        }
+        let filled = web.fill_bar(text, |input| {
+            self.page_free()?;
+            match (&behind, input) {
+                (None, Input::Key(combo)) => self.strike(keys::parse(combo)?, None),
+                (None, Input::Text(text)) => self.write(text),
+                (Some(target), Input::Key(combo)) => {
+                    self.may_type()?;
+                    self.sent = true;
+                    let (code, flags) = keys::to_code(&keys::parse(combo)?)?;
+                    target.stroke(code, flags)
+                }
+                (Some(target), Input::Text(text)) => {
+                    self.sent = true;
+                    self.characters(target, text)
+                }
+            }
+        });
+        drop(held);
+        filled
+    }
+    /// Types a text into the field that has the keyboard, behind other windows.
+    fn characters(&self, target: &Target, text: &str) -> Result<(), String> {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let (part, after) = rest.split_at(self.cut(rest));
+            self.stays()?;
+            self.page_writes(part)?;
+            target.characters(part, || self.check().and_then(|()| self.not_shared()))?;
+            rest = after;
+        }
+        Ok(())
     }
 
     /// Puts a text into a field without a key. It is asked for again and again,
@@ -2117,14 +2179,7 @@ impl<'a> Hands<'a> {
         if text.is_empty() {
             target.stroke(BACKSPACE, 0)?;
         } else {
-            let mut rest = text;
-            while !rest.is_empty() {
-                let (part, after) = rest.split_at(self.cut(rest));
-                self.stays()?;
-                self.page_writes(part)?;
-                target.characters(part, || self.check().and_then(|()| self.not_shared()))?;
-                rest = after;
-            }
+            self.characters(target, text)?;
         }
         if self.wait_for(is_filled)? || self.put(field, text)? {
             return Ok(());
@@ -2433,6 +2488,10 @@ impl<'a> Hands<'a> {
             self.sent = true;
             return target.stroke(code, flags);
         }
+        self.strike(keys, Some(pressed))
+    }
+    /// A key on the real keyboard. `pressed`: it has to be decided about.
+    fn strike(&mut self, keys: Vec<keys::Named>, pressed: Option<Pressed>) -> Result<(), String> {
         if keys.contains(&keys::Named::Escape) {
             stop::sent_escape();
         }
@@ -2441,7 +2500,9 @@ impl<'a> Hands<'a> {
             .map(keys::to_enigo)
             .collect::<Result<Vec<_>, _>>()?;
         self.keyboard()?;
-        self.take_for(pressed)?;
+        if let Some(pressed) = pressed {
+            self.take_for(pressed)?;
+        }
         self.sent = true;
         let enigo = self.keyboard()?;
         let (last, modifiers) = keys.split_last().ok_or("No key.")?;
@@ -2661,16 +2722,18 @@ pub fn run(
         ax::element_at(pid, Some(number), x, y)
     };
     let areas = || ax::page_areas(pid, pages.ok_or("Not in Chrome.")?);
-    let web = web.map(|(pages, asks, text_focused)| Web {
-        pages,
-        asks,
-        view: &view,
-        focus: &focus,
-        at: &at,
-        areas: &areas,
-        typed: Cell::new(text_focused),
-        spaced: Cell::new(false),
-        moves: Cell::new(true),
+    let web = web.map(|(pages, asks, text_focused)| {
+        Rc::new(Web {
+            pages,
+            asks,
+            view: &view,
+            focus: &focus,
+            at: &at,
+            areas: &areas,
+            typed: Cell::new(text_focused),
+            filled: Filled::default(),
+            moves: Cell::new(true),
+        })
     });
     let report = |window: &Window| report(pid, window, positions, started, pages.is_some());
     let mut window = read(pid, pages)?;
@@ -2782,7 +2845,7 @@ pub fn run(
             }
             // Often a dialog is in the way. Seeing it saves the client a call.
             ax::forget_closed(pid);
-            if let Some(Err(why)) = hands.web.as_ref().map(Web::page) {
+            if let Some(Err(why)) = hands.web.as_ref().map(|web| web.page()) {
                 // Nothing is told of a page that has come instead.
                 return Err(format!("Step {} of {} failed: {why}", i + 1, steps.len()));
             }
@@ -2791,7 +2854,7 @@ pub fn run(
         }
     }
     ax::forget_closed(pid);
-    if let Some(Err(why)) = hands.web.as_ref().map(Web::page) {
+    if let Some(Err(why)) = hands.web.as_ref().map(|web| web.page()) {
         // Without a window it is no failure, see below.
         if ax::window_number(pid).is_some() {
             return Err(match steps.is_empty() {
@@ -2832,6 +2895,8 @@ pub fn run(
             if !flashed.is_empty() {
                 result["windows_closed_again"] = json!(flashed);
             } else if unclear.is_none()
+                // What the address bar holds is not told.
+                && !hands.web.as_ref().is_some_and(|web| web.has_filled())
                 && steps.iter().any(acts)
                 && before == (window.title.clone(), contents(&window))
             {
@@ -3010,12 +3075,12 @@ mod tests {
             at: &|_| Some(element.clone()),
             areas: &|| Ok(areas.clone()),
             typed: Cell::new(false),
-            spaced: Cell::new(false),
+            filled: Filled::default(),
             moves: Cell::new(true),
         };
         run(&mut Hands {
             pid: std::process::id() as i32,
-            web: Some(web),
+            web: Some(Rc::new(web)),
             rect: Rect {
                 x: 0.0,
                 y: 0.0,

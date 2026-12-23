@@ -7,11 +7,11 @@ use super::{
 use crate::{
     ax::Rect,
     hands::{pick_index, Pages, Step},
-    keys::Named,
+    keys::{self, Named},
     policy, turkish,
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -25,6 +25,8 @@ pub const FRAME: &str = "That is in a frame of a site that the user has not been
 pub const SUGGESTION: &str = "Suggestions of the address bar cannot be used. Type the whole address or the words, then send Return.";
 pub const PRIVATE_MENU: &str = "This menu lists private titles. Name the whole path of the item.";
 pub const BAR: &str = "Nothing was sent. While the address bar has the keyboard, only Return, Escape, Left, Right, Home, End, Backspace, Delete and cmd+a go there, and no text that begins with @. Fill it with the whole address or the words to search for, then send Return.";
+pub const FILL_FIRST: &str = "Nothing was sent. Fill the address first, in the same call.";
+pub const NOT_FILLED: &str = "The address bar did not take exactly this text, so it cannot be opened. Fill it again, with the whole address or the words to search for.";
 pub const DRAG: &str = "Nothing was sent. In Chrome a drag has to begin, stay and end in the same page, as Chrome opens what is dropped on its tabs and bars.";
 pub const OUT_OF_SIGHT: &str = "This window is hidden or minimized and does not tell which page it shows, so the user could not be asked about the site. Ask the user to show the window, then call again.";
 const UNKNOWN: &str =
@@ -255,7 +257,7 @@ pub struct View {
 const STANDARD: &str = "AXStandardWindow";
 /// Panels for files are of macOS and ask nothing for a page. Measured: both have these
 /// names, and are standard windows when they are no sheet.
-fn is_panel(window: &impl Node) -> bool {
+pub fn is_panel(window: &impl Node) -> bool {
     ["open-panel", "save-panel"].contains(&&*window.identifier())
 }
 /// Whether a window without a page is only still loading.
@@ -330,6 +332,19 @@ fn survey<N: Node>(windows: Vec<N>) -> View {
     view
 }
 
+/// Whether a field of Chrome itself is another one than the address bar. Any that is
+/// not known counts as that one, as Return there opens whatever it holds.
+///
+/// Not measured: chrome/browser/ui/views/find_bar_view.cc makes the field that finds
+/// words in the page a search field. If it were none, Return there would be refused.
+pub fn is_other_field(subrole: &str, in_toolbar: bool, in_panel: bool) -> bool {
+    in_panel || subrole == "AXSearchField" && !in_toolbar
+}
+/// What a reading tells of a field of Chrome itself. The address bar completes what is
+/// typed from the history, so what it holds stays untold.
+pub fn told(value: Option<String>, role: &str, is_other: impl FnOnce() -> bool) -> Option<String> {
+    value.filter(|_| !is_field(role) || is_other())
+}
 pub fn is_field(role: &str) -> bool {
     matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox")
 }
@@ -485,8 +500,8 @@ pub struct Element {
     pub page: Option<Rect>,
     /// In a list of Chrome itself.
     pub in_list: bool,
-    /// In a toolbar of Chrome itself.
-    pub in_toolbar: bool,
+    /// A field of Chrome itself that is not the address bar, see `is_other_field`.
+    pub is_other: bool,
     /// The name is that of a bookmark.
     pub is_bookmark: bool,
     /// Everything around it is known, up to the window.
@@ -513,8 +528,6 @@ pub struct Pressed {
     does: Does,
     /// It may go to the address bar.
     in_bar: bool,
-    /// The words behind a space may go to a site whose keyword stands before it.
-    spaced: bool,
     /// The focus may go elsewhere.
     leaves: bool,
     covered: Covered,
@@ -530,7 +543,6 @@ impl Pressed {
             },
             // A tab goes to a button of the suggestions, and an @ begins a keyword.
             in_bar: !text.contains('\t') && !text.trim_start().starts_with('@'),
-            spaced,
             leaves: text.contains(['\n', '\t']),
             covered: Covered::Always,
         }
@@ -556,7 +568,6 @@ impl Pressed {
                 [Return | Escape | Left | Right | Home | End | Backspace | Delete]
                     | [Command, Char('a')]
             ),
-            spaced: false,
             leaves: true,
             covered,
         }
@@ -585,9 +596,8 @@ pub fn pieces(text: &str) -> Vec<&str> {
     pieces
 }
 impl Element {
-    fn is_address_bar(&self) -> bool {
-        // The bar that finds words in the page is in no toolbar.
-        self.around.is_empty() && self.text.is_some() && self.in_toolbar
+    pub fn is_address_bar(&self) -> bool {
+        self.around.is_empty() && self.text.is_some() && !self.is_other
     }
     /// It is a tab or a bookmark, whose name is not told.
     fn is_private(&self) -> bool {
@@ -633,9 +643,8 @@ impl Spot {
 /// What needs a yes in the middle of the steps.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wish {
-    /// Return with this text in the address bar. `spaced`: a space was typed there, so
-    /// that a keyword may stand before it, which Accessibility does not tell.
-    Open { text: String, spaced: bool },
+    /// Return with this text in the address bar.
+    Open(String),
     /// Return in the field with this name.
     Return(String),
     /// A key that presses the control with this name.
@@ -646,13 +655,14 @@ pub type Asks<'a> = &'a dyn Fn(&Wish) -> Result<(), String>;
 pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result<(), String> {
     let ticket = allowed.ticket;
     let ((header, message), refused) = match wish {
-        Wish::Open { text, spaced } => {
+        Wish::Open(text) => {
             let words = match typed(text)? {
                 Typed::Address(url) => {
                     let (site, ask) = (Site::from(&url), ask.clone());
                     let mut dialogs = Dialogs { ask, ticket };
                     allowed.site(&site, || dialogs.site(&site, Some(url.as_str())))?;
-                    if !spaced {
+                    // What stands before a space may be a keyword.
+                    if !text.trim().contains(char::is_whitespace) {
                         return Ok(());
                     }
                     text.trim().into()
@@ -679,8 +689,7 @@ pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result
     Err(refused.into())
 }
 
-/// A keyword of a site or an extension takes the words, and the address bar does not
-/// tell it any more once it is taken for one.
+/// A keyword of a site or an extension at the beginning takes the other words.
 fn bar_question(words: &str, turkish: bool) -> (String, String) {
     let (header, message) = search_question(words, turkish);
     let more = match turkish {
@@ -690,6 +699,19 @@ fn bar_question(words: &str, turkish: bool) -> (String, String) {
         }
     };
     (header, format!("{message}\n\n{more}"))
+}
+
+/// What this call has filled into the address bar, as long as nothing else was done.
+#[derive(Default)]
+pub struct Filled {
+    text: RefCell<Option<String>>,
+    /// The step that is running is a Return right behind it.
+    opens: RefCell<Option<String>>,
+}
+/// What `Web::fill_bar` sends.
+pub enum Input<'a> {
+    Key(&'a str),
+    Text(&'a str),
 }
 
 /// The window of Chrome that a call works with.
@@ -703,8 +725,7 @@ pub struct Web<'a> {
     pub areas: &'a dyn Fn() -> Result<Areas, String>,
     /// Something was typed, or a text had the focus from the beginning.
     pub typed: Cell<bool>,
-    /// A space was typed into the address bar.
-    pub spaced: Cell<bool>,
+    pub filled: Filled,
     /// The focus may still be moving.
     pub moves: Cell<bool>,
 }
@@ -751,6 +772,15 @@ impl Web<'_> {
     /// Comes before every step.
     pub fn before(&self, step: &Step) -> Result<(), String> {
         self.moves.set(true);
+        let filled = self.filled.text.take();
+        self.filled.opens.replace(None);
+        match step {
+            Step::WaitText(_) | Step::WaitMs(_) => drop(self.filled.text.replace(filled)),
+            Step::Key(k) if keys::parse(k).is_ok_and(|k| k == [Named::Return]) => {
+                self.filled.opens.replace(filled);
+            }
+            _ => {}
+        }
         match step {
             // It waits for the page itself, and longer.
             Step::WaitText(_) => match self.now() {
@@ -843,17 +873,83 @@ impl Web<'_> {
         Ok(element)
     }
     fn may_take(&self, element: &Element, key: Pressed) -> Result<(), String> {
-        if element.is_address_bar() {
-            if !key.in_bar {
-                return Err(BAR.into());
-            }
-            self.spaced.set(self.spaced.get() || key.spaced);
+        match element.is_address_bar() && !key.in_bar {
+            true => Err(BAR.into()),
+            false => Ok(()),
         }
-        Ok(())
+    }
+    /// The address bar, while it has the keyboard.
+    fn bar(&self) -> Result<Option<String>, String> {
+        self.free()?;
+        let Some(element) = (self.focus)().filter(Element::is_address_bar) else {
+            return Ok(None);
+        };
+        self.may_use(&element)?;
+        Ok(element.text)
+    }
+    /// What it holds once that has stayed the same for a moment.
+    fn bar_holds(&self, done: impl Fn(&str) -> bool) -> Result<String, String> {
+        let mut last = None;
+        for _ in 0..10 {
+            let now = self.bar()?;
+            if now.is_some() && now == last && now.as_deref().is_some_and(&done) {
+                break;
+            }
+            last = now;
+            sleep(Duration::from_millis(40));
+        }
+        last.ok_or_else(|| MOVED_FOCUS.into())
+    }
+    /// Whether this call has just filled the address bar.
+    pub fn has_filled(&self) -> bool {
+        self.filled.text.borrow().is_some()
+    }
+    /// Fills the address bar, which has the keyboard. Only then Return may open what it
+    /// holds. `send` checks and sends one thing.
+    pub fn fill_bar(
+        &self,
+        text: &str,
+        mut send: impl FnMut(Input) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !Pressed::of_text(text).in_bar {
+            return Err(BAR.into());
+        }
+        // The user or an earlier call may have left a keyword there, which would take
+        // the text and is not told. The first Escape closes the suggestions, the second
+        // one brings back the address of the page (omnibox_edit_model.cc). Each may also
+        // give the keyboard to the page, which is not to get the next one.
+        for _ in 0..2 {
+            if self.bar()?.is_some() {
+                send(Input::Key("escape"))?;
+                sleep(Duration::from_millis(40));
+            }
+        }
+        send(Input::Key("cmd+l"))?;
+        self.bar_holds(|_| true)?;
+        send(Input::Key("cmd+a"))?;
+        match text.is_empty() {
+            true => send(Input::Key("backspace"))?,
+            false => send(Input::Text(text))?,
+        }
+        let wanted = text.trim();
+        for _ in 0..3 {
+            let now = self.bar_holds(|now| now.trim() == wanted)?;
+            if now.trim() == wanted {
+                self.filled.text.replace(Some(wanted.into()));
+                return Ok(());
+            }
+            if !now.trim_start().starts_with(wanted) {
+                break;
+            }
+            // Chrome has completed it, and that part is selected.
+            send(Input::Key("delete"))?;
+        }
+        Err(NOT_FILLED.into())
     }
     /// Decides about a key for what has the keyboard. The answer is what that is, and
     /// what the user has to be asked before.
     pub fn judge(&self, key: Pressed) -> Result<(Element, Option<Wish>), String> {
+        self.filled.text.take();
         let mut element = self.focused()?;
         self.may_take(&element, key)?;
         if key.does == Does::Other {
@@ -886,8 +982,10 @@ impl Web<'_> {
         let name = element.name.trim().to_string();
         let wish = if element.is_address_bar() {
             let text = element.text.clone().unwrap_or_default();
-            let spaced = self.spaced.get();
-            Some(Wish::Open { text, spaced })
+            if self.filled.opens.borrow().as_deref() != Some(text.trim()) {
+                return Err(FILL_FIRST.into());
+            }
+            Some(Wish::Open(text))
         } else if element.text.is_some() {
             let is_covered = match key.covered {
                 Covered::Always => true,
@@ -904,6 +1002,7 @@ impl Web<'_> {
     }
     /// Whether this text goes on into a field.
     pub fn writes(&self, text: &str) -> Result<(), String> {
+        self.filled.text.take();
         let element = self.focused()?;
         if element.text.is_none() {
             return Err(MOVED_FOCUS.into());
@@ -1004,7 +1103,7 @@ mod tests {
                 at: &|_| focus(),
                 areas: &|| Ok(areas.clone()),
                 typed: Cell::new(false),
-                spaced: Cell::new(false),
+                filled: Filled::default(),
                 moves: Cell::new(true),
             })
         }
@@ -1035,10 +1134,15 @@ mod tests {
         web.still(&element)
     }
     fn open(text: &str) -> Wish {
-        Wish::Open {
-            text: text.into(),
-            spaced: false,
-        }
+        Wish::Open(text.into())
+    }
+    fn step(value: serde_json::Value) -> Step {
+        serde_json::from_value(value).unwrap()
+    }
+    /// As if the call had filled the address bar and Return came next.
+    fn fill(web: &Web, text: &str) {
+        web.filled.text.replace(Some(text.into()));
+        web.before(&step(json!({"key": "return"}))).unwrap();
     }
     fn control(role: &str, name: &str, around: &[&str]) -> Element {
         Element {
@@ -1053,7 +1157,6 @@ mod tests {
     fn bar(text: &str) -> Element {
         Element {
             text: Some(text.into()),
-            in_toolbar: true,
             ..control("AXTextField", "Address and search bar", &[])
         }
     }
@@ -1312,7 +1415,7 @@ mod tests {
             at: &|_| None,
             areas: &|| Ok(all()),
             typed: Cell::new(false),
-            spaced: Cell::new(false),
+            filled: Filled::default(),
             moves: Cell::new(true),
         };
         let step: Step = serde_json::from_value(json!({"press": "Save"})).unwrap();
@@ -1674,11 +1777,13 @@ mod tests {
     #[test]
     fn return_in_the_address_bar_asks_for_the_site() {
         let user = User::that_may(SHOP);
-        // Nothing was typed in this call, so the text is from an earlier one.
         let go = |text: &str| {
             let before = user.asked().len();
             let bar = bar(text);
-            let result = user.with(&showing(SHOP), &bar, |web| send(web, key("return")));
+            let result = user.with(&showing(SHOP), &bar, |web| {
+                fill(web, text.trim());
+                send(web, key("return"))
+            });
             (result, user.asked()[before..].to_vec())
         };
         let (result, asked) = go("https://bank.example/pay?to=1");
@@ -1739,7 +1844,10 @@ mod tests {
             .sites
             .insert(Site::of(SHOP).unwrap());
         for text in ["https://bank.example", "some words"] {
-            let result = user.with(&showing(SHOP), &bar(text), |web| send(web, key("return")));
+            let result = user.with(&showing(SHOP), &bar(text), |web| {
+                fill(web, text);
+                send(web, key("return"))
+            });
             assert!(result.unwrap_err().starts_with("The user did not allow"));
         }
     }
@@ -1792,7 +1900,7 @@ mod tests {
                 },
                 areas: &|| Ok(areas.clone()),
                 typed: Cell::new(false),
-                spaced: Cell::new(false),
+                filled: Filled::default(),
                 moves: Cell::new(true),
             };
             web.path(path, stays).map(|spots| spots.len())
@@ -1880,7 +1988,11 @@ mod tests {
         ] {
             assert_eq!(judge(key(combo)).unwrap().1, None, "{combo}");
         }
-        assert_eq!(judge(key("return")).unwrap().1, Some(open("shop.example")));
+        let opens = user.with(&showing(SHOP), &bar, |web| {
+            fill(web, "shop.example");
+            web.judge(key("return"))
+        });
+        assert_eq!(opens.unwrap().1, Some(open("shop.example")));
         for combo in [
             "down",
             "up",
@@ -1907,7 +2019,7 @@ mod tests {
             assert_eq!(judge(key(combo)).unwrap_err(), BAR, "{combo}");
         }
         // Texts go there, but no keyword of Chrome.
-        for text in ["bank.example", "my words", "a@b", "\n"] {
+        for text in ["bank.example", "my words", "a@b"] {
             assert!(judge(Pressed::of_text(text)).is_ok(), "{text}");
         }
         for text in ["\t", "@", " @history"] {
@@ -1940,23 +2052,19 @@ mod tests {
     #[test]
     fn words_that_may_follow_a_keyword_are_always_asked_for() {
         let user = User::that_may(SHOP);
-        // The keyword is not shown any more once it is taken for one.
-        user.with(&showing(SHOP), &bar("shop.example"), |web| {
-            send(web, Pressed::of_text("video shop.example")).unwrap();
-            assert!(user.asked().is_empty());
-            send(web, key("return")).unwrap();
-        });
-        assert_eq!(user.asked().len(), 1);
-        user.with(&showing(SHOP), &bar("shop.example"), |web| {
-            web.writes("video shop.example").unwrap();
-            send(web, key("return")).unwrap();
-        });
-        assert_eq!(user.asked().len(), 2);
-        user.with(&showing(SHOP), &bar("shop.example"), |web| {
-            send(web, Pressed::of_text("shop.example")).unwrap();
-            send(web, key("return")).unwrap();
-        });
-        assert_eq!(user.asked().len(), 2);
+        for (text, questions) in [
+            ("shop.example/a", 0),
+            ("shop.example/a b", 1),
+            ("video shop.example", 1),
+            ("words", 1),
+        ] {
+            let before = user.asked().len();
+            user.with(&showing(SHOP), &bar(text), |web| {
+                fill(web, text);
+                send(web, key("return")).unwrap();
+            });
+            assert_eq!(user.asked().len() - before, questions, "{text}");
+        }
         assert!(bar_question("words", false).1.contains("keyword of a site"));
         assert!(bar_question("words", true).1.contains("anahtar kelime"));
     }
@@ -1965,7 +2073,7 @@ mod tests {
     fn the_find_bar_is_no_address_bar() {
         let user = User::that_may(SHOP);
         let find = Element {
-            in_toolbar: false,
+            is_other: true,
             ..bar("javascript:x")
         };
         user.with(&showing(SHOP), &find, |web| {
@@ -1973,12 +2081,222 @@ mod tests {
             assert_eq!(web.judge(key("return")).unwrap().1, None);
             web.judge(key("shift+return")).unwrap();
         });
-        // Nor is a field of a page that is in a toolbar there.
+        // Nor is a field of a page.
         let field = Element {
-            in_toolbar: true,
+            text: Some(String::new()),
             ..control("AXTextField", "Size", &[SHOP])
         };
-        assert!(!field.is_address_bar() && bar("").is_address_bar());
+        assert!(!field.is_address_bar());
+        // Whatever is not known counts as the address bar, wherever it stands.
+        assert!(bar("").is_address_bar());
+        for (subrole, in_toolbar, in_panel, is_other) in [
+            ("", true, false, false),
+            ("", false, false, false),
+            ("AXUnknown", false, false, false),
+            ("AXSearchField", true, false, false),
+            ("AXSearchField", false, false, true),
+            ("", false, true, true),
+            ("AXSearchField", true, true, true),
+        ] {
+            let found = is_other_field(subrole, in_toolbar, in_panel);
+            assert_eq!(found, is_other, "{subrole} {in_toolbar} {in_panel}");
+        }
+    }
+
+    #[test]
+    fn what_the_address_bar_holds_is_not_told() {
+        let held = || Some("bank.example/account".to_string());
+        assert_eq!(told(held(), "AXTextField", || false), None);
+        assert_eq!(told(held(), "AXComboBox", || false), None);
+        assert_eq!(told(held(), "AXTextField", || true), held());
+        assert_eq!(told(held(), "AXCheckBox", || false), held());
+        for error in [FILL_FIRST, NOT_FILLED, BAR] {
+            assert!(!error.contains("{") && !error.contains("example"));
+        }
+    }
+
+    #[test]
+    fn return_opens_only_what_was_just_filled_in() {
+        let user = User::that_may(SHOP);
+        let field = bar("shop.example");
+        let after = |steps: &[serde_json::Value], text: &str| {
+            user.with(&showing(SHOP), &field, |web| {
+                web.filled.text.replace(Some(text.into()));
+                for value in steps {
+                    web.before(&step(value.clone())).unwrap();
+                }
+                web.judge(key("return"))
+            })
+        };
+        let enter = json!({"key": "return"});
+        let wait = json!({"wait_ms": 1});
+        for steps in [
+            vec![enter.clone()],
+            vec![
+                wait.clone(),
+                json!({"wait_text": "x"}),
+                json!({"key": "enter"}),
+            ],
+        ] {
+            assert!(after(&steps, "shop.example").is_ok(), "{steps:?}");
+        }
+        for between in [
+            json!({"key": "left"}),
+            json!({"key": "escape"}),
+            json!({"type": "a"}),
+            json!({"press": "Back"}),
+            json!({"click": [1, 2]}),
+            json!({"scroll": [1, 2, 3]}),
+            json!({"menu": ["File", "New Tab"]}),
+            json!({"fill": {"Name": "a"}}),
+            // It has been opened by then.
+            enter.clone(),
+        ] {
+            let error = after(&[between.clone(), enter.clone()], "shop.example");
+            assert_eq!(error.unwrap_err(), FILL_FIRST, "{between}");
+        }
+        // Nothing was filled, or something else than what is there.
+        assert_eq!(
+            after(std::slice::from_ref(&enter), "shop.exam").unwrap_err(),
+            FILL_FIRST
+        );
+        let typed = json!({"type": "\n"});
+        assert_eq!(after(&[typed], "shop.example").unwrap_err(), FILL_FIRST);
+        user.with(&showing(SHOP), &field, |web| {
+            web.before(&step(enter.clone())).unwrap();
+            assert_eq!(web.judge(key("return")).unwrap_err(), FILL_FIRST);
+            // Another field that is filled in the same step.
+            web.filled.text.replace(Some("shop.example".into()));
+            web.writes("a").unwrap();
+            assert!(!web.has_filled());
+            web.filled.text.replace(Some("shop.example".into()));
+            web.judge(Pressed::of_text("a")).unwrap();
+            assert!(!web.has_filled());
+            // The same step may be sent once more, if nothing has gone out.
+            fill(web, "shop.example");
+            assert!(web.judge(key("return")).is_ok() && web.judge(key("return")).is_ok());
+        });
+        assert!(user.asked().is_empty());
+    }
+
+    /// An address bar as omnibox_edit_model.cc describes it.
+    #[derive(Default)]
+    struct Bar {
+        text: String,
+        /// Not to be seen in the text.
+        keyword: bool,
+        popup: bool,
+        all: bool,
+        in_page: bool,
+        /// What Chrome completes.
+        history: &'static str,
+        sent: Vec<String>,
+    }
+    impl Bar {
+        fn take(&mut self, input: Input) {
+            match input {
+                Input::Key(combo) => {
+                    self.sent.push(combo.into());
+                    assert!(
+                        !self.in_page || combo == "cmd+l",
+                        "{combo} went to the page"
+                    );
+                    match combo {
+                        "escape" if self.popup => self.popup = false,
+                        "escape" => {
+                            self.in_page = self.text == "shop.example";
+                            (self.keyword, self.text) = (false, "shop.example".into());
+                        }
+                        "cmd+l" => (self.in_page, self.all) = (false, true),
+                        "cmd+a" => self.all = true,
+                        "delete" => {
+                            let kept = self.text.len() - self.history.len();
+                            self.text.truncate(kept);
+                        }
+                        "backspace" => self.text.clear(),
+                        _ => panic!("{combo}"),
+                    }
+                }
+                Input::Text(text) => {
+                    assert!(self.all && !self.in_page);
+                    self.sent.push("text".into());
+                    self.popup = true;
+                    self.text = match text.strip_prefix("video ") {
+                        // As it is typed letter by letter.
+                        Some(words) => {
+                            self.keyword = true;
+                            words.into()
+                        }
+                        None => format!("{text}{}", self.history),
+                    };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filling_the_address_bar_leaves_no_keyword_before_it() {
+        let user = User::that_may(SHOP);
+        let fill = |state: Bar, text: &str| {
+            let state = RefCell::new(state);
+            let focus = || {
+                let state = state.borrow();
+                Some(match state.in_page {
+                    // Not even the site there has to be allowed.
+                    true => control("AXWebArea", "", &[BANK, SHOP]),
+                    false => bar(&state.text),
+                })
+            };
+            let (result, filled) = user.within(&|| showing(SHOP), &focus, &all(), |web| {
+                let result = web.fill_bar(text, |input| {
+                    state.borrow_mut().take(input);
+                    Ok(())
+                });
+                (result, web.has_filled())
+            });
+            assert_eq!(result.is_ok(), filled);
+            (result, state.into_inner())
+        };
+        let left = |keyword, popup| Bar {
+            text: "some words".into(),
+            keyword,
+            popup,
+            ..Bar::default()
+        };
+        let (result, state) = fill(left(true, true), "bank.example");
+        result.unwrap();
+        assert!(!state.keyword && state.text == "bank.example");
+        let all = ["escape", "escape", "cmd+l", "cmd+a", "text"];
+        assert_eq!(state.sent, all);
+        // The second Escape is not for the page.
+        let untouched = Bar {
+            text: "shop.example".into(),
+            ..Bar::default()
+        };
+        let (result, state) = fill(untouched, "bank.example");
+        result.unwrap();
+        assert_eq!(state.sent, ["escape", "cmd+l", "cmd+a", "text"]);
+        // What Chrome completes is taken away.
+        let completes = Bar {
+            history: "/my-account",
+            ..left(false, false)
+        };
+        let (result, state) = fill(completes, "bank.example");
+        result.unwrap();
+        assert_eq!(
+            (&*state.text, state.sent.last().unwrap().as_str()),
+            ("bank.example", "delete")
+        );
+        // A keyword in the text itself has gone out of sight.
+        let (result, state) = fill(left(false, false), "video shop.example");
+        assert_eq!(result.unwrap_err(), NOT_FILLED);
+        assert!(state.keyword);
+        let (result, state) = fill(left(false, false), "@history my bank");
+        assert_eq!(result.unwrap_err(), BAR);
+        assert!(state.sent.is_empty());
+        let (result, state) = fill(left(false, false), "");
+        result.unwrap();
+        assert_eq!(state.text, "");
     }
 
     #[test]
@@ -2180,7 +2498,6 @@ mod tests {
         let user = User::that_may(SHOP);
         for element in [
             Element {
-                in_toolbar: true,
                 is_bookmark: true,
                 ..control("AXButton", "Delete my diary", &[])
             },

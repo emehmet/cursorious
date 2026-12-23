@@ -577,6 +577,10 @@ impl Control {
         }
     }
     /// Some controls give the focus to an element inside them.
+    /// Only for Chrome: what is around it.
+    pub fn element(&self) -> Element {
+        describe(self.element.again(), false)
+    }
     pub fn is_focused(&self, pid: i32) -> bool {
         let Some(focus) = application(pid).and_then(|a| a.get("AXFocusedUIElement")) else {
             return false;
@@ -1671,6 +1675,11 @@ pub fn page_view(pid: i32) -> View {
 fn describe(node: Cf, places: bool) -> Element {
     let role = node.role();
     let is_text = window::is_field(&role);
+    let subrole = match is_text {
+        true => node.subrole(),
+        false => String::new(),
+    };
+    let (mut in_toolbar, mut in_panel) = (false, false);
     let mut element = Element {
         name: node.name(),
         text: is_text.then(|| node.string("AXValue").unwrap_or_default()),
@@ -1684,8 +1693,7 @@ fn describe(node: Cf, places: bool) -> Element {
         match &*node.role() {
             "AXWebArea" => {
                 element.around.push(node.address());
-                (element.in_list, element.in_toolbar) = (false, false);
-                element.is_bookmark = false;
+                (element.in_list, element.is_bookmark) = (false, false);
                 if places {
                     element.page = node.rect();
                 }
@@ -1694,17 +1702,19 @@ fn describe(node: Cf, places: bool) -> Element {
             "AXGroup" => element.around.extend(node.address().map(Some)),
             "AXList" => element.in_list = true,
             "AXToolbar" => {
-                element.in_toolbar = true;
+                in_toolbar = true;
                 element.is_bookmark = !is_text && window::holds_bookmarks(&node);
             }
             "AXWindow" | "AXSheet" | "AXApplication" => {
                 element.is_whole = true;
+                in_panel = is_text && window::is_panel(&node);
                 break;
             }
             _ => {}
         }
         at = node.get("AXParent");
     }
+    element.is_other = is_text && window::is_other_field(&subrole, in_toolbar, in_panel);
     element
 }
 /// What has the keyboard inside an application.
@@ -1788,6 +1798,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
     let mut title = window.string("AXTitle").unwrap_or_default();
     // Its title is that of its page.
     let needs_page = filter.is_some() && window::needs_page(&window);
+    let in_panel = filter.is_some() && window::is_panel(&window);
     let (mut tabs, mut own_texts) = (Vec::new(), Vec::new());
     let started = Instant::now();
     let (mut controls, mut texts, mut areas) = (Vec::new(), Vec::new(), Vec::new());
@@ -1832,6 +1843,10 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
             || (role == "AXTextField"
                 && node.string("AXSubrole").as_deref() == Some("AXSecureTextField"))
         {
+            continue;
+        }
+        // Labels beside the address bar complete what it holds.
+        if role == "AXStaticText" && hides && tool && !marks && !in_panel {
             continue;
         }
         let mut is_text = false;
@@ -1879,7 +1894,12 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
                 role,
                 name,
                 enabled: node.flag("AXEnabled").unwrap_or(true),
-                value: node.value(role),
+                value: match hides {
+                    true => window::told(node.value(role), &node.role(), || {
+                        window::is_other_field(&node.subrole(), tool, in_panel)
+                    }),
+                    false => node.value(role),
+                },
                 tool,
                 element: node,
             });

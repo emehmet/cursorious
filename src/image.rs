@@ -4,7 +4,7 @@
 //! is recognized by macOS itself, on this Mac.
 use crate::{ax, stop, turkish};
 use block2::RcBlock;
-use objc2::{rc::Retained, runtime::NSObjectProtocol, sel, AllocAnyThread, ClassType};
+use objc2::{rc::Retained, AllocAnyThread, ClassType};
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize, Type};
 use objc2_core_graphics::{
@@ -54,6 +54,9 @@ pub struct Picture {
 
 /// `pages`: only these parts of the screen may be seen, and no other window.
 pub fn take(pid: i32, ticket: u64, pages: Option<&[ax::Rect]>) -> Result<Picture, String> {
+    if pages.is_some() {
+        tells_windows_apart(objc2::available!(macos = 14.2))?;
+    }
     let (mut shot, scale) = shoot(pid, 1.0, pages.is_some())?;
     if let Some(pages) = pages {
         let window = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
@@ -65,6 +68,14 @@ pub fn take(pid: i32, ticket: u64, pages: Option<&[ax::Rect]>) -> Result<Picture
         return Err("Stopped by the user.".into());
     }
     Ok(Picture { data, scale })
+}
+
+/// Before macOS 14.2 the previews and bubbles of a window cannot be left out.
+fn tells_windows_apart(is_new: bool) -> Result<(), String> {
+    match is_new {
+        true => Ok(()),
+        false => Err("A picture of Chrome needs macOS 14.2 or later, as what lies over the page cannot be left out before. Read the window without a picture.".into()),
+    }
 }
 
 /// Where a part of the screen is in the picture of a window, in its pixels. One that
@@ -166,7 +177,7 @@ fn shoot(pid: i32, zoom: f64, alone: bool) -> Result<(Shot, f64), String> {
         return Err("Cursorious has no Screen Recording permission. The user can allow it in System Settings > Privacy & Security, then restart Cursorious.".into());
     }
     let rect = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
-    let number = ax::window_number(pid).filter(|_| alone);
+    let number = alone.then(|| ax::window_number(pid)).flatten();
     if alone && number.is_none() {
         return Err(ax::no_window(pid));
     }
@@ -228,7 +239,6 @@ fn capture(
             .iter()
             .filter(|w| others.contains(&w.windowID()))
             .collect();
-        let config = SCStreamConfiguration::new();
         let filter = match number {
             None => SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
                 SCContentFilter::alloc(),
@@ -240,11 +250,6 @@ fn capture(
                 let windows = content.windows();
                 let window = windows.iter().find(|w| w.windowID() == number);
                 let window = window.ok_or("The window is not on the screen.")?;
-                // Its bubbles and previews are windows that belong to it.
-                if !config.respondsToSelector(sel!(setIncludeChildWindows:)) {
-                    return Err("A picture of Chrome needs macOS 14.2 or later.".into());
-                }
-                config.setIncludeChildWindows(false);
                 SCContentFilter::initWithDisplay_includingWindows(
                     SCContentFilter::alloc(),
                     &display,
@@ -253,6 +258,12 @@ fn capture(
             }
         };
         let origin = display.frame().origin;
+        let config = SCStreamConfiguration::new();
+        if number.is_some() {
+            // Its bubbles and previews are windows that belong to it. `take` has made
+            // sure that this is there.
+            config.setIncludeChildWindows(false);
+        }
         config.setSourceRect(NSRect::new(
             NSPoint::new(rect.x - origin.x, rect.y - origin.y),
             NSSize::new(rect.w, rect.h),
@@ -405,5 +416,12 @@ mod tests {
         };
         let page = part(&page, &window, 0.5);
         assert_eq!((page.x, page.y, page.w, page.h), (0.0, 11.0, 100.0, 49.0));
+    }
+    #[test]
+    fn chrome_is_not_pictured_where_its_previews_cannot_be_left_out() {
+        assert!(tells_windows_apart(true).is_ok());
+        assert!(tells_windows_apart(false)
+            .unwrap_err()
+            .contains("macOS 14.2"));
     }
 }
