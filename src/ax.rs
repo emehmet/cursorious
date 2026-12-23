@@ -1420,17 +1420,11 @@ fn free_points() -> Vec<((f64, f64), Rect)> {
     points
 }
 
-/// Where a window has to stand to show one of its corners at a point, with as much as
-/// possible of the rest on the screen.
+/// Where a window has to stand to show at a point, with as much of it as possible on the
+/// screen. Any part of it may be the one that shows.
 fn showing_at((x, y): (f64, f64), window: &Rect, screen: &Rect) -> (f64, f64) {
-    let start = |at: f64, size: f64, from: f64, all: f64| {
-        let (after, before) = (at - 12.0, at + 18.0 - size);
-        let seen = |start: f64| (start + size).min(from + all) - start.max(from);
-        match seen(before) > seen(after) {
-            true => before,
-            false => after,
-        }
-    };
+    let start =
+        |at: f64, size: f64, from: f64, all: f64| (at - 12.0).min(from + all - size).max(from);
     (
         start(x, window.w, screen.x, screen.w),
         start(y, window.h, screen.y, screen.h),
@@ -2056,7 +2050,13 @@ mod tests {
         );
         // Measured: free was a strip at the lower end, where most of the page was below the
         // screen and no point in it could be checked.
-        for free in [(24.0, 848.0), (1450.0, 848.0), (24.0, 48.0), (1450.0, 48.0)] {
+        for free in [
+            (24.0, 848.0),
+            (1450.0, 848.0),
+            (24.0, 48.0),
+            (1450.0, 48.0),
+            (744.0, 480.0),
+        ] {
             let (x, y) = showing_at(free, &window, &screen);
             let now = rect(x, y, window.w, window.h);
             assert!(now.contains(free), "{free:?}");
@@ -2068,7 +2068,10 @@ mod tests {
         assert_eq!(showing_at((-1896.0, 48.0), &window, &left), (-1908.0, 36.0));
         // One that is larger than the screen shows as much as it can.
         let large = rect(0.0, 0.0, 1600.0, 900.0);
-        assert_eq!(showing_at((24.0, 48.0), &large, &screen), (12.0, 36.0));
+        assert_eq!(showing_at((24.0, 48.0), &large, &screen), (0.0, 36.0));
+        // Free is a place in the middle, and the window nearly as large as the screen.
+        let large = rect(0.0, 0.0, 1400.0, 900.0);
+        assert_eq!(showing_at((744.0, 48.0), &large, &screen), (96.0, 36.0));
     }
     #[test]
     fn own_process_is_never_read() {
