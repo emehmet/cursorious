@@ -18,10 +18,10 @@ function guard() {
    */
   const state = { until: 0 };
   const isOn = () => Date.now() < state.until;
-  // A page can put its own in the place of these later.
+  // A page can put its own in the place of these later. An older one may have an
+  // `EventTarget` of its own already.
   const { apply } = Reflect;
-  const { Event } = window;
-  const { addEventListener, dispatchEvent } = EventTarget.prototype;
+  const { Event, addEventListener, dispatchEvent } = window;
   const getter = (type, key) => {
     const { get } = Object.getOwnPropertyDescriptor(type, key);
     return of => apply(get, of, []);
