@@ -3,12 +3,12 @@
 use super::{
     channel::{self, Channel, Event, Failure},
     page::{describe, Page},
-    sites::{web, Allowed, Site},
+    sites::{site_shown, web, Allowed, Site},
 };
 use crate::{
     direct,
     guard::Guard,
-    hands::{clean, shorten, Step},
+    hands::{clean, quoted, shorten, Step},
     stop, turkish,
 };
 use serde::Deserialize;
@@ -199,33 +199,6 @@ pub fn action_header(app: &str, turkish: bool) -> String {
     }
 }
 
-/// A text of a page as part of a question. It cannot end the quotation marks
-/// around it, begin a line or turn the direction of the writing.
-fn quoted(text: &str, max: usize) -> String {
-    let plain = text.chars().filter_map(|c| match c {
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => None,
-        '\u{61c}' | '\u{ad}' | '\u{feff}' | '\u{180e}' | '\u{e0000}'..='\u{e007f}' => None,
-        // Letters, but nothing is to be seen of them.
-        '\u{3164}' | '\u{115f}' | '\u{1160}' | '\u{ffa0}' => None,
-        '"' | '«' | '»' | '\u{201c}'..='\u{201f}' | '\u{2033}' | '\u{ff02}' => Some('\''),
-        '\u{275d}' | '\u{275e}' | '\u{301d}'..='\u{301f}' => Some('\''),
-        c if c.is_control() || c.is_whitespace() => Some(' '),
-        c => Some(c),
-    });
-    let plain: String = plain.collect();
-    clean(plain.trim(), max)
-}
-/// Without the beginning of a very long name, as its end says whose it is.
-fn site_shown(site: &Site) -> String {
-    const LONGEST: usize = 90;
-    let site = site.to_string();
-    let (scheme, host) = site.split_once("://").unwrap_or_default();
-    // Other alphabets are written as xn--, so every byte is a character.
-    match host.len().checked_sub(LONGEST) {
-        Some(cut @ 1..) => format!("{scheme}://…{}", &host[cut..]),
-        _ => site,
-    }
-}
 /// Says how much is missing, or what is carried could hide at the end.
 fn address_shown(address: &str, turkish: bool) -> String {
     const LONGEST: usize = 600;

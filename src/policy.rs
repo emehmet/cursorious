@@ -1,8 +1,14 @@
 //! What the tools may never touch, and what needs the user's yes each time.
 use crate::{
-    hands::{Names, Place, Step},
+    chrome::sites::{site_shown, web, Site},
+    hands::{quoted, Names, Place, Step},
     keys::{self, Named},
 };
+use objc2::rc::autoreleasepool;
+use objc2_foundation::NSString;
+use serde::Deserialize;
+use std::{collections::HashMap, sync::LazyLock};
+use url::{form_urlencoded, Url};
 
 /// Bundle identifiers, matched as lower-case prefixes: anything that can run
 /// commands, holds secrets, changes permissions, or could approve itself.
@@ -184,6 +190,676 @@ pub fn risky_steps(steps: &[Step], text_focused: bool) -> Vec<String> {
     found
 }
 
+// ------------------------------------------------------ elements of a page
+
+/// What a step in a tab of Chrome reaches, as the extension reports it. All but
+/// `site` comes from the page, which may want to hide what a step does.
+/// A field that is missing gets the value of `default`.
+#[allow(dead_code)] // Task 8
+#[derive(Debug, Deserialize)]
+#[serde(default)]
+pub struct Element {
+    pub role: String,
+    pub name: String,
+    /// What is written in it. Never what somebody has typed into a field.
+    pub text: String,
+    /// Buttons, links and labels around it: role and name.
+    pub around: Vec<(String, String)>,
+    pub site: String,
+    /// It is a button that sends a form.
+    pub submits: bool,
+    /// It belongs to a search.
+    pub search: bool,
+    pub secret: bool,
+    /// There is a secret field in the same form.
+    pub secret_form: bool,
+    pub editable: bool,
+    pub canvas: bool,
+    /// The whole address, as Chrome would open it.
+    pub href: Option<String>,
+    pub download: bool,
+    /// Leaving this page would bring Chrome's own question to the front.
+    pub would_ask: bool,
+}
+
+/// Stands for a text that did not come.
+const UNREAD: &str = "\u{fffd}";
+
+impl Default for Element {
+    /// Whatever makes `judge` more careful. Nobody can press such an element.
+    fn default() -> Self {
+        Self {
+            role: String::new(),
+            name: UNREAD.into(),
+            text: UNREAD.into(),
+            around: vec![(String::new(), UNREAD.into())],
+            site: String::new(),
+            submits: true,
+            search: false,
+            secret: true,
+            secret_form: true,
+            editable: false,
+            canvas: true,
+            href: Some(String::new()),
+            download: true,
+            would_ask: true,
+        }
+    }
+}
+
+#[allow(dead_code)] // Task 8
+#[derive(Clone, Copy, Debug)]
+pub enum Act<'a> {
+    Press,
+    Key(&'a str),
+    Type(&'a str),
+    /// An option of a list.
+    Choose(&'a str),
+}
+
+#[allow(dead_code)] // Task 8
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Go,
+    /// Needs a yes, worded for the user.
+    Ask(String),
+    /// The same, but one yes is enough for a call.
+    AskOncePerCall(String),
+    /// Is not done at all, worded for the agent.
+    Refuse(String),
+}
+
+const NOTHING: &str = "Nothing that can be used was found there. Look again.";
+const UNKNOWN: &str =
+    "What is there cannot be read, so it is not used. Look again, or leave it to the user.";
+const SECRET: &str = "Passwords, codes and cards are left to the user. Ask them to fill this in.";
+const NO_FIELD: &str = "The keyboard is not in a text field, and the page could take this as a shortcut. Press a text field first, or use fill.";
+const NO_LIST: &str = "This is no list with options. Press it instead.";
+const CONTROL: &str = "Text cannot contain tabs or other control characters. Use a key step for tab, and type the rest after it.";
+const CLIPBOARD: &str = "The clipboard belongs to the user. Use type or fill for text.";
+const NO_SHORTCUT: &str = "This key is not available in a tab. With cmd only a, z, shift+z, b, i, u and the arrows are. Use go for another page.";
+const RETURN_ALONE: &str = "Press return without other keys here.";
+const NO_ADDRESS: &str =
+    "The address of this link cannot be read, so it is not opened. Leave it to the user.";
+const NO_WEB: &str = "This link does not open a page of the web. Leave it to the user.";
+const UNSAVED: &str = "This may leave the page, which has text that is not saved. Leave it to the user, or open the address in a new tab.";
+
+/// Whether a step may reach this element of a page.
+#[allow(dead_code)] // Task 8
+pub fn judge(element: Option<&Element>, act: &Act) -> Verdict {
+    weigh(element, act).unwrap_or_else(Verdict::Refuse)
+}
+
+/// For links, `go`, `new` and pop-ups, on allowed sites too.
+#[allow(dead_code)] // Tasks 8 and 9
+pub fn judge_address(url: &Url) -> Verdict {
+    match (web(url.as_str()), address_word(url)) {
+        (Err(why), _) => Verdict::Refuse(why),
+        (Ok(_), None) => Verdict::Go,
+        (Ok(url), Some(word)) => {
+            let site = site_shown(&Site::from(&url));
+            Verdict::Ask(format!("open an address with “{word}” on {site}"))
+        }
+    }
+}
+
+/// The error is the reason for a refusal.
+fn weigh(element: Option<&Element>, act: &Act) -> Result<Verdict, String> {
+    let stroke = match act {
+        Act::Key(combo) => stroke(combo)?,
+        Act::Type(text) if text.chars().any(|c| c.is_control() && !is_break(c)) => {
+            return Err(CONTROL.into());
+        }
+        // Return is typed for a line break.
+        Act::Type(text) if text.contains(is_break) => Stroke::Return { alone: false },
+        Act::Type(_) => Stroke::Edit,
+        Act::Press | Act::Choose(_) => Stroke::None,
+    };
+    if stroke == Stroke::Pass {
+        return Ok(Verdict::Go);
+    }
+    let element = element.ok_or(NOTHING)?;
+    if !element.is_known() {
+        return Err(UNKNOWN.into());
+    }
+    let site = Site::of(&element.site).map_err(|_| UNKNOWN)?;
+    let site = site_shown(&site);
+    let fills = matches!(act, Act::Type(_) | Act::Choose(_));
+    if element.secret && (fills || matches!(stroke, Stroke::Edit | Stroke::Space)) {
+        return Err(SECRET.into());
+    }
+    let is_open = element.editable || element.canvas;
+    match stroke {
+        Stroke::Edit if !is_open => Err(NO_FIELD.into()),
+        Stroke::Edit if element.canvas => Ok(drawing(&site)),
+        Stroke::Pass | Stroke::Edit => Ok(Verdict::Go),
+        Stroke::Return { .. } if matches!(act, Act::Type(_)) && !is_open => Err(NO_FIELD.into()),
+        Stroke::Return { alone } if is_open => element.takes_return(alone, &site),
+        Stroke::Return { alone: false } => Err(RETURN_ALONE.into()),
+        Stroke::Return { alone: true } => element.reached(By::Return, &site),
+        Stroke::Space if element.editable && element.is_field() && !element.canvas => {
+            Ok(Verdict::Go)
+        }
+        Stroke::Space => element.reached(By::Space, &site),
+        Stroke::None => match act {
+            Act::Choose(option) => element.chosen(option, &site),
+            _ => element.reached(By::Press, &site),
+        },
+    }
+}
+
+fn is_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+fn drawing(site: &str) -> Verdict {
+    Verdict::AskOncePerCall(format!(
+        "work in a drawing area on {site}, where nobody can check what a step does"
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stroke {
+    /// No key at all.
+    None,
+    /// Does nothing by itself, wherever the keyboard is.
+    Pass,
+    Return {
+        alone: bool,
+    },
+    Space,
+    /// Changes a text or what is selected in it.
+    Edit,
+}
+fn stroke(combo: &str) -> Result<Stroke, String> {
+    use Named::*;
+    let keys = keys::parse(combo)?;
+    let (last, held) = keys.split_last().ok_or(NO_SHORTCUT)?;
+    let has = |key| held.contains(&key);
+    if has(Command) || has(Control) {
+        return match last {
+            Char('c' | 'x' | 'v') => Err(CLIPBOARD.into()),
+            _ if has(Option) || (has(Command) && has(Control)) => Err(NO_SHORTCUT.into()),
+            Char('a' | 'b' | 'i' | 'u') if !has(Shift) => Ok(Stroke::Edit),
+            Char('z') | Up | Down | Left | Right => Ok(Stroke::Edit),
+            _ => Err(NO_SHORTCUT.into()),
+        };
+    }
+    match last {
+        Return => Ok(Stroke::Return {
+            alone: held.is_empty(),
+        }),
+        Tab if !has(Option) => Ok(Stroke::Pass),
+        Escape if held.is_empty() => Ok(Stroke::Pass),
+        Space if held.is_empty() => Ok(Stroke::Space),
+        Space if !has(Option) => Ok(Stroke::Edit),
+        Backspace | Delete => Ok(Stroke::Edit),
+        Up | Down | Left | Right | PageUp | PageDown | Home | End => match held.is_empty() {
+            true => Ok(Stroke::Pass),
+            false => Ok(Stroke::Edit),
+        },
+        Char(_) if !has(Option) => Ok(Stroke::Edit),
+        _ => Err(NO_SHORTCUT.into()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum By {
+    Press,
+    Return,
+    Space,
+}
+
+impl Element {
+    fn is_known(&self) -> bool {
+        let mut texts = self.around.iter().map(|(_, name)| name);
+        !self.role.is_empty()
+            && ![&self.name, &self.text].iter().any(|text| *text == UNREAD)
+            && !texts.any(|text| text == UNREAD)
+    }
+    fn is_field(&self) -> bool {
+        ["TextField", "TextArea", "ComboBox"].contains(&self.role.as_str())
+    }
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.around.iter().map(|(_, name)| name.as_str())
+    }
+
+    /// Return and Space press what has the keyboard.
+    fn reached(&self, by: By, site: &str) -> Result<Verdict, String> {
+        let mut notes = Vec::new();
+        if let Some(href) = &self.href {
+            notes.extend(leads(href, self.download)?);
+        }
+        let is_link = |role: &str| role.eq_ignore_ascii_case("link");
+        let leaves = self.href.is_some()
+            || self.submits
+            || is_link(&self.role)
+            || self.around.iter().any(|(role, _)| is_link(role))
+            // Return in a line of its own sends the form around it.
+            || (by == By::Return && self.editable && self.role != "TextArea");
+        if self.would_ask && leaves {
+            return Err(UNSAVED.into());
+        }
+
+        // A press there only moves the keyboard, so what it is for does not matter.
+        let only_focus = by == By::Press
+            && self.editable
+            && self.is_field()
+            && self.href.is_none()
+            && !(self.submits || self.download || self.canvas);
+        let parts: Vec<&str> = match only_focus {
+            true => {
+                let others = self.around.iter().filter(|(role, _)| role != "Label");
+                let others = others.map(|(_, name)| name.as_str());
+                std::iter::once(self.text.as_str()).chain(others).collect()
+            }
+            false => [self.name.as_str(), &self.text]
+                .into_iter()
+                .chain(self.names())
+                .collect(),
+        };
+        let returns = by == By::Return && self.is_field();
+        let verb = match returns {
+            true => "press return in",
+            false => "press",
+        };
+        let ask = |what: &str, notes: &[String]| {
+            let notes = match notes.is_empty() {
+                true => String::new(),
+                false => format!(" ({})", notes.join(", ")),
+            };
+            Ok(Verdict::Ask(format!("{verb} {what} on {site}{notes}")))
+        };
+        if let Some((part, note)) = risky_part(&parts) {
+            notes.splice(..0, note);
+            return ask(&format!("“{part}”"), &notes);
+        }
+        if only_focus {
+            return Ok(Verdict::Go);
+        }
+
+        if self.submits && !self.search {
+            notes.push("sends a form".into());
+        }
+        if self.secret_form {
+            notes.push("in a form with a password, code or card".into());
+        }
+        if self.download {
+            notes.push("downloads a file".into());
+        }
+        let sends = ["CheckBox", "RadioButton", "PopUpButton", "Slider"];
+        if by == By::Return
+            && !self.editable
+            && (self.is_field() || sends.contains(&self.role.as_str()))
+        {
+            notes.push("may send a form".into());
+        }
+        if self.canvas && notes.is_empty() {
+            return Ok(drawing(site));
+        }
+        let named = parts.iter().find(|part| is_named(part));
+        if let (Some(_), true) = (named, notes.is_empty()) {
+            return Ok(Verdict::Go);
+        }
+        let seen = || parts.iter().find(|part| !shown(part).is_empty());
+        let what = match (named.or_else(seen), returns) {
+            (Some(part), _) => format!("“{}”", shown(part)),
+            (None, true) => "a text field".into(),
+            (None, false) => "something without a name".into(),
+        };
+        // A sign alone, such as a cross.
+        if named.is_none() && what.starts_with('“') {
+            notes.push("it has no name".into());
+        }
+        ask(&what, &notes)
+    }
+
+    /// `alone`: nothing is held with it, and nothing is typed before it.
+    fn takes_return(&self, alone: bool, site: &str) -> Result<Verdict, String> {
+        match self.reached(By::Return, site)? {
+            Verdict::Go if !(alone && self.search && !self.secret) => {
+                let what = shown(&self.name);
+                let what = match what.is_empty() {
+                    true => "a text field".into(),
+                    false => format!("“{what}”"),
+                };
+                Ok(Verdict::Ask(format!("press return in {what} on {site}")))
+            }
+            verdict => Ok(verdict),
+        }
+    }
+
+    /// Its text is not judged, as it consists of all options.
+    fn chosen(&self, option: &str, site: &str) -> Result<Verdict, String> {
+        let is_list = ["popupbutton", "combobox", "listbox"]
+            .iter()
+            .any(|role| self.role.eq_ignore_ascii_case(role));
+        if !is_list || self.canvas {
+            return Err(NO_LIST.into());
+        }
+        let parts: Vec<&str> = [option, &self.name]
+            .into_iter()
+            .chain(self.names())
+            .collect();
+        let what = match shown(option) {
+            what if what.is_empty() => "an option without a name".into(),
+            what => format!("“{what}”"),
+        };
+        let (place, note) = match risky_part(&parts) {
+            Some((part, note)) if part == shown(option) => (String::new(), note),
+            Some((part, note)) => (format!(" in “{part}”"), note),
+            None if self.submits => (String::new(), Some("sends a form".into())),
+            None if !is_named(option) => (String::new(), None),
+            None => return Ok(Verdict::Go),
+        };
+        let note = note.map_or(String::new(), |note| format!(" ({note})"));
+        Ok(Verdict::Ask(format!(
+            "choose {what}{place} on {site}{note}"
+        )))
+    }
+}
+
+/// What the user should know of the address of a link.
+fn leads(href: &str, download: bool) -> Result<Option<String>, String> {
+    let url = Url::parse(href).map_err(|_| NO_ADDRESS)?;
+    match url.scheme() {
+        "http" | "https" => {
+            web(href)?;
+            Ok(address_word(&url).map(|word| format!("its address says “{word}”")))
+        }
+        // Many pages make buttons out of links with a script that does nothing.
+        "javascript" => {
+            let script = url.as_str().trim_start_matches("javascript:");
+            let is_empty = ["", "void(0)"].contains(&script.trim_end_matches(';'));
+            Ok((!is_empty).then(|| "runs a script".into()))
+        }
+        // How pages hand over a file they have made themselves.
+        "data" | "blob" if download => Ok(None),
+        _ => Err(NO_WEB.into()),
+    }
+}
+
+/// Words in addresses that do something as soon as they are opened.
+const ADDRESS_WORDS: &[&str] = &["logout", "signout", "delete", "unsubscribe", "remove"];
+
+/// Only whole parts count, so that an article about deleting files does not.
+fn address_word(url: &Url) -> Option<&'static str> {
+    let is_part = |c: char| c.is_alphanumeric() || "-_ ".contains(c);
+    let find = |text: &str| {
+        text.split(|c| !is_part(c)).find_map(|part| {
+            // "Log-Out" is the same.
+            let part = part.chars().flat_map(char::to_lowercase);
+            let part: String = part.filter(|c| c.is_alphanumeric()).collect();
+            ADDRESS_WORDS.iter().find(|word| **word == part).copied()
+        })
+    };
+    let places = [Some(url.path()), url.query(), url.fragment()];
+    places.into_iter().flatten().find_map(|place| {
+        let mut text = place.to_string();
+        // An address inside another one is encoded more than once.
+        (0..3).find_map(|_| {
+            let pairs = form_urlencoded::parse(text.as_bytes());
+            let decoded: Vec<_> = pairs.flat_map(|(key, value)| [key, value]).collect();
+            let decoded = decoded.join("&");
+            text = decoded;
+            find(&text)
+        })
+    })
+}
+
+// What a name says, however it is written.
+
+/// Extra words for pages. Windows do not ask for these.
+const PAGE_WORDS: &[&str] = &["confirm", "onaylıyorum", "tamamla"];
+/// Refusing a request is never the risky answer.
+const HARMLESS: &[&str] = &["don't allow", "izin verme"];
+const BIN: &[char] = &['🗑', '🚮'];
+/// Say enough without a word. A cross does not, as it closes or deletes.
+const SIGNS: &str = "‹›«»<>←→↑↓⟨⟩❮❯…⋯⋮☰≡▾▸▴◂▼▶▲◀";
+
+/// The risky names as `fold` writes them, with the way they are shown.
+struct Risky {
+    words: HashMap<String, &'static str>,
+    phrases: Vec<(Vec<String>, &'static str)>,
+}
+static RISKY: LazyLock<Risky> = LazyLock::new(|| {
+    let phrases = || RISKY_PHRASES.iter().map(|p| (fold(p, false), *p));
+    let words = RISKY_WORDS.iter().chain(PAGE_WORDS);
+    Risky {
+        // "Logout" is as good as "Log out".
+        words: words
+            .map(|word| (fold(word, false).concat(), *word))
+            .chain(phrases().map(|(words, shown)| (words.concat(), shown)))
+            .collect(),
+        phrases: phrases().collect(),
+    }
+});
+impl Risky {
+    fn find(&self, words: &[String]) -> Option<&'static str> {
+        let get = |word: &str| self.words.get(word).copied();
+        let word = words.iter().find_map(|word| get(word));
+        // The last word may go on: "Satın alın".
+        let phrase = || {
+            self.phrases.iter().find_map(|(phrase, shown)| {
+                let (last, first) = phrase.split_last()?;
+                let is_it = |found: &[String]| {
+                    found[..first.len()] == *first && found[first.len()].starts_with(last)
+                };
+                words.windows(phrase.len()).any(is_it).then_some(*shown)
+            })
+        };
+        // "Shut down", "De-lete". Short words come about by chance: "Year's end".
+        let halves = || {
+            words.windows(2).find_map(|pair| {
+                let whole = pair.concat();
+                let counts = whole.len() > 5 && whole != "checkout";
+                counts.then(|| get(&whole)).flatten()
+            })
+        };
+        // "D e l e t e"
+        let letters = || {
+            words.split(|word| word.len() > 1).find_map(|run| {
+                let run = run.concat();
+                let mut all = self.words.iter();
+                all.find_map(|(word, shown)| run.contains(word.as_str()).then_some(*shown))
+            })
+        };
+        word.or_else(phrase).or_else(halves).or_else(letters)
+    }
+    /// What only appears where one text goes on in another.
+    fn find_across(&self, one: &[String], other: &[String]) -> Option<&'static str> {
+        let (last, first) = (one.last()?, other.first()?);
+        let word = self.words.get(&format!("{last}{first}")).copied();
+        word.or_else(|| {
+            self.phrases.iter().find_map(|(phrase, shown)| {
+                let is_it = |at| one.ends_with(&phrase[..at]) && other.starts_with(&phrase[at..]);
+                (1..phrase.len()).any(is_it).then_some(*shown)
+            })
+        })
+    }
+}
+
+/// The risky one of the texts of an element, ready to be shown, and what else
+/// there is to say about it.
+fn risky_part(parts: &[&str]) -> Option<(String, Option<String>)> {
+    let says = |word: &str| format!("it says “{word}”");
+    for part in parts {
+        let Some(risk) = risk(part) else { continue };
+        let part = shown(part);
+        let note = match risk {
+            Risk::Odd(why) => Some(why.to_string()),
+            // It is not to be seen, for example because the text was cut.
+            Risk::Word(word) => self::risk(&part).is_none().then(|| says(word)),
+        };
+        return Some((part, note));
+    }
+    // A page can divide a word among them.
+    let words: Vec<Vec<String>> = parts.iter().map(|part| fold(part, false)).collect();
+    let count = parts.len();
+    let beside = (2..count).map(|i| (i - 1, i));
+    let pairs = (0..count.min(2)).flat_map(|i| (i + 1..count).map(move |j| (i, j)));
+    for (one, other) in pairs.chain(beside) {
+        for (a, b) in [(one, other), (other, one)] {
+            if RISKY.find_across(&words[a], &words[b]).is_some() {
+                return Some((shown(&format!("{} {}", parts[a], parts[b])), None));
+            }
+        }
+    }
+    let whole = words.iter().all(|words| words.len() < 2);
+    let word = RISKY.words.get(&words.concat().concat());
+    let word = word.filter(|_| whole)?;
+    Some((shown(&parts.join(" ")), Some(says(word))))
+}
+
+enum Risk {
+    Word(&'static str),
+    /// Written in a way that only serves to hide something.
+    Odd(&'static str),
+}
+fn risk(text: &str) -> Option<Risk> {
+    if text.contains(['\u{202d}', '\u{202e}']) {
+        return Some(Risk::Odd("its letters may be in another order"));
+    }
+    if text.contains(BIN) {
+        return Some(Risk::Word("🗑"));
+    }
+    if mixes_alphabets(text) {
+        return Some(Risk::Odd("it mixes alphabets"));
+    }
+    // Something invisible may divide a word as well as join two.
+    [false, true].into_iter().find_map(|apart| {
+        let words = fold(text, apart);
+        let is_harmless = HARMLESS.iter().any(|name| fold(name, false) == words);
+        let word = (!is_harmless).then(|| RISKY.find(&words)).flatten();
+        word.map(Risk::Word)
+    })
+}
+
+fn is_named(text: &str) -> bool {
+    let mut seen = text
+        .chars()
+        .filter(|c| !is_invisible(*c) && !c.is_whitespace())
+        .peekable();
+    let is_sign = seen.peek().is_some() && seen.clone().all(|c| SIGNS.contains(c));
+    is_sign || seen.any(char::is_alphanumeric)
+}
+
+/// Part of a question. A sign of a font of the page would only be a box there.
+fn shown(text: &str) -> String {
+    let seen = text
+        .chars()
+        .filter(|c| !is_invisible(*c) && !matches!(c, '\u{e000}'..='\u{f8ff}'));
+    let seen: String = seen.take(2000).collect();
+    quoted(&seen, 160)
+}
+
+/// Letters and signs of which nothing is to be seen.
+fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+        || (c.is_control() && !c.is_whitespace())
+}
+
+/// The words of a text, written so that what looks the same is the same: small
+/// letters without accents, i, l and 1 as one, other alphabets as the letters
+/// they look like. `apart` divides words at digits and at what is invisible.
+fn fold(text: &str, apart: bool) -> Vec<String> {
+    let is_sign = |c: char| c.is_ascii_digit() || "|@$".contains(c);
+    let mut words = Vec::new();
+    for run in plain(text, apart).split(|c: char| !(c.is_alphanumeric() || is_sign(c))) {
+        // A number is only a number: 511.
+        let is_word = run.contains(char::is_alphabetic);
+        let run = run.chars().map(|c| match is_sign(c) {
+            true if apart => ' ',
+            true if !is_word => c,
+            _ => looks_like(c),
+        });
+        let run: String = run.collect();
+        let parts = run.split(|c: char| !c.is_ascii_alphanumeric());
+        words.extend(parts.filter(|word| !word.is_empty()).map(String::from));
+    }
+    words
+}
+
+/// Small letters without accents, in their usual form.
+fn plain(text: &str, apart: bool) -> String {
+    let seen = text.chars().filter_map(|c| match is_invisible(c) {
+        true => apart.then_some(' '),
+        false => Some(c),
+    });
+    let seen: String = seen.collect();
+    let usual = autoreleasepool(|_| {
+        let text = NSString::from_str(&seen);
+        text.decomposedStringWithCompatibilityMapping().to_string()
+    });
+    let letters = usual.chars().flat_map(char::to_lowercase);
+    letters
+        .filter(|c| {
+            !matches!(c,
+                '\u{300}'..='\u{36f}' | '\u{483}'..='\u{489}' | '\u{1ab0}'..='\u{1aff}'
+                | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+        })
+        .collect()
+}
+
+fn looks_like(c: char) -> char {
+    match c {
+        'i' | '1' | '|' | 'ı' | 'ɪ' | 'і' | 'ӏ' | 'ι' | 'ł' | 'ʟ' => 'l',
+        '@' | 'а' | 'α' | 'ɑ' | 'ᴀ' => 'a',
+        'в' | 'ь' | 'β' | 'ʙ' => 'b',
+        'с' | 'ᴄ' => 'c',
+        'ԁ' | 'đ' | 'ð' | 'ᴅ' => 'd',
+        '3' | 'е' | 'ε' | 'ə' | 'ɛ' | 'ᴇ' => 'e',
+        'ꜰ' => 'f',
+        'ɡ' | 'ɢ' => 'g',
+        'һ' | 'н' | 'ħ' | 'ʜ' => 'h',
+        'ј' | 'ᴊ' => 'j',
+        'к' | 'κ' | 'ᴋ' => 'k',
+        'м' | 'ᴍ' => 'm',
+        'п' | 'η' | 'ν' | 'ɴ' => 'n',
+        '0' | 'о' | 'ο' | 'ø' | 'ᴏ' => 'o',
+        'р' | 'ρ' | 'ᴘ' => 'p',
+        'ʀ' => 'r',
+        '5' | '$' | 'ѕ' | 'σ' | 'ς' | 'ꜱ' => 's',
+        'т' | 'τ' | 'ŧ' | 'ᴛ' => 't',
+        'μ' | 'ᴜ' => 'u',
+        'ѵ' | 'ᴠ' => 'v',
+        'ω' | 'ԝ' | 'ᴡ' => 'w',
+        'х' | 'χ' => 'x',
+        'у' | 'υ' | 'γ' | 'ʏ' => 'y',
+        'ᴢ' => 'z',
+        // White letters in dark circles and squares have no usual form.
+        '\u{1f150}'..='\u{1f169}' | '\u{1f170}'..='\u{1f189}' => {
+            let at = (u32::from(c) - 0x1f150) % 0x20;
+            looks_like(char::from(b'a' + u8::try_from(at).unwrap_or_default()))
+        }
+        c => c,
+    }
+}
+
+/// A word with Latin letters and with others that look like them.
+fn mixes_alphabets(text: &str) -> bool {
+    let is_other = |c: char| match c {
+        // Units: 5 μm, 10 kΩ.
+        'μ' | 'ω' => false,
+        '\u{370}'..='\u{58f}' | '\u{10a0}'..='\u{10ff}' | '\u{13a0}'..='\u{13ff}' => true,
+        '\u{1c80}'..='\u{1c8f}' | '\u{2c80}'..='\u{2cff}' | '\u{a4d0}'..='\u{a4ff}' => true,
+        '\u{a640}'..='\u{a69f}' | '\u{ab70}'..='\u{abbf}' => true,
+        // Rare forms of Latin letters.
+        '\u{180}'..='\u{2af}' | '\u{1d00}'..='\u{1dbf}' | '\u{2c60}'..='\u{2c7f}' => {
+            !looks_like(c).is_ascii()
+        }
+        '\u{a720}'..='\u{a7ff}' | '\u{ab30}'..='\u{ab6f}' => !looks_like(c).is_ascii(),
+        _ => false,
+    };
+    plain(text, false)
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.contains(|c: char| c.is_ascii_alphabetic()) && word.contains(is_other))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +921,752 @@ mod tests {
         assert!(risky(json!([{"type":"hi"},{"key":"return"}]), false));
         assert!(risky(json!([{"key":"return"}]), true));
         assert!(!risky(json!([{"key":"return"}]), false));
+    }
+
+    // --------------------------------------------------- elements of a page
+
+    const SITE: &str = "https://example.com";
+    /// As the extension reports it. Everything else is plain, unless given.
+    fn whole(given: Value) -> Value {
+        let mut whole = json!({
+            "role": "Button", "name": "", "text": "", "around": [], "site": SITE,
+            "submits": false, "search": false, "secret": false, "secret_form": false,
+            "editable": false, "canvas": false, "href": null, "download": false,
+            "would_ask": false,
+        });
+        for (key, value) in given.as_object().unwrap() {
+            assert!(whole.get(key).is_some(), "{key}");
+            whole[key] = value.clone();
+        }
+        whole
+    }
+    fn element(given: Value) -> Element {
+        serde_json::from_value(whole(given)).unwrap()
+    }
+    fn button(name: &str) -> Value {
+        json!({ "name": name })
+    }
+    fn link(href: &str) -> Value {
+        json!({"role": "Link", "name": "Go on", "href": href})
+    }
+    fn field(given: Value) -> Value {
+        let mut field = json!({"role": "TextField", "name": "Message", "editable": true});
+        for (key, value) in given.as_object().unwrap() {
+            field[key] = value.clone();
+        }
+        field
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Kind {
+        Go,
+        Ask,
+        Once,
+        Refuse,
+    }
+    use Act::{Choose, Key, Press, Type};
+    use Kind::*;
+    fn kind(verdict: &Verdict) -> Kind {
+        match verdict {
+            Verdict::Go => Go,
+            Verdict::Ask(_) => Ask,
+            Verdict::AskOncePerCall(_) => Once,
+            Verdict::Refuse(_) => Refuse,
+        }
+    }
+    fn check(rows: Vec<(Value, Act, Kind)>) {
+        let mut wrong = Vec::new();
+        for (given, act, expected) in rows {
+            let verdict = judge(Some(&element(given.clone())), &act);
+            if kind(&verdict) != expected {
+                wrong.push(format!("{given} {act:?}: {verdict:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn what_a_step_on_a_page_needs() {
+        let canvas = || json!({"role": "Canvas", "canvas": true});
+        let search = || field(json!({"name": "Search", "search": true}));
+        let secret = || field(json!({"name": "Password", "secret": true}));
+        check(vec![
+            (button("Bold"), Press, Go),
+            (json!({"name": "Next", "text": "Sil"}), Press, Ask),
+            (
+                json!({"role": "Image", "around": [["Button", "Delete"]]}),
+                Press,
+                Ask,
+            ),
+            (button(""), Press, Ask),
+            (json!({"name": "Devam", "submits": true}), Press, Ask),
+            (
+                json!({"name": "Ara", "submits": true, "search": true}),
+                Press,
+                Go,
+            ),
+            (button("Confirm"), Press, Ask),
+            (button("Onaylıyorum"), Press, Ask),
+            (button("Siparişi tamamla"), Press, Ask),
+            (json!({"name": "Göster", "secret_form": true}), Press, Ask),
+            (link("https://example.com/logout"), Press, Ask),
+            (link("https://example.com/x?action=delete"), Press, Ask),
+            (link("https://example.com/unsubscribe"), Press, Ask),
+            (
+                json!({"role": "Link", "name": "How to", "href": "https://example.com/blog/post/how-to-share"}),
+                Press,
+                Go,
+            ),
+            (link("mailto:a@b.c"), Press, Refuse),
+            (
+                json!({"role": "Link", "name": "Home", "href": "https://example.com/", "would_ask": true}),
+                Press,
+                Refuse,
+            ),
+            (json!({"name": "Report", "download": true}), Press, Ask),
+            (canvas(), Press, Once),
+            (canvas(), Type("abc"), Once),
+            (canvas(), Key("a"), Once),
+            (button("Sil"), Key("return"), Ask),
+            (button("Sil"), Key("space"), Ask),
+            (button("Bold"), Key("space"), Go),
+            (field(json!({})), Key("return"), Ask),
+            (field(json!({})), Type("a\n"), Ask),
+            (search(), Key("return"), Go),
+            (
+                json!({"role": "Option", "name": "Delete project", "editable": true, "search": true}),
+                Key("return"),
+                Ask,
+            ),
+            (field(json!({})), Type("abc"), Go),
+            (field(json!({})), Key("cmd+a"), Go),
+            (button("Bold"), Type("abc"), Refuse),
+            (button("Bold"), Key("j"), Refuse),
+            (secret(), Type("abc"), Refuse),
+            (secret(), Key("a"), Refuse),
+            (
+                json!({"role": "PopUpButton", "name": "More"}),
+                Choose("Delete account"),
+                Ask,
+            ),
+        ]);
+        for given in [button("Bold"), field(json!({})), canvas(), secret()] {
+            for key in ["cmd+q", "cmd+t", "cmd+w", "cmd+c", "cmd+x", "cmd+v"] {
+                check(vec![(given.clone(), Key(key), Refuse)]);
+            }
+            for key in ["tab", "escape", "down", "pagedown"] {
+                check(vec![(given.clone(), Key(key), Go)]);
+            }
+        }
+        assert_eq!(kind(&judge(None, &Press)), Refuse);
+    }
+
+    #[test]
+    fn reading_a_page_needs_no_question() {
+        for name in [
+            "Next",
+            "Next ›",
+            "›",
+            "→",
+            "⋮",
+            "…",
+            "2",
+            "Show more",
+            "Menu",
+            "Daha fazla göster",
+            "Filtrele",
+            "Ara",
+            "Close",
+            "Kapat",
+            "検索",
+            "Далее",
+            "Größe",
+            "Don’t allow",
+            "İzin verme",
+            "Silhouette",
+            "Year’s end",
+            "PayPal",
+            "Postage",
+            "A B C D E",
+            "iPhone'da",
+            "10 kΩ",
+            "511",
+            "5 1 1",
+            "Read 5 more",
+            "Home|Help",
+            "Undelete",
+        ] {
+            check(vec![(button(name), Press, Go)]);
+        }
+        let of = |role: &str| json!({"role": role, "name": "Red"});
+        for role in [
+            "CheckBox",
+            "RadioButton",
+            "MenuItem",
+            "Option",
+            "TreeItem",
+            "PopUpButton",
+        ] {
+            check(vec![(of(role), Press, Go), (of(role), Key("space"), Go)]);
+        }
+        check(vec![
+            (link("https://other.example/a/b?page=2#part"), Press, Go),
+            (link("https://example.com/how-to-delete-files"), Press, Go),
+            (link("https://example.com/#comments"), Key("return"), Go),
+            // The only name there is.
+            (json!({"text": "Bold"}), Press, Go),
+            (
+                json!({"role": "Image", "around": [["Link", "News"]]}),
+                Press,
+                Go,
+            ),
+            // To write there, whatever it is for.
+            (field(json!({"name": "Send a message"})), Press, Go),
+            (
+                field(json!({"around": [["Label", "Share with"]]})),
+                Press,
+                Go,
+            ),
+            (field(json!({"name": ""})), Press, Go),
+            (
+                field(json!({"secret": true, "secret_form": true})),
+                Press,
+                Go,
+            ),
+            (field(json!({"name": "Delete after"})), Type("7 days"), Go),
+        ]);
+    }
+
+    #[test]
+    fn what_the_table_does_not_name_is_judged_carefully() {
+        let of = |role: &str, name: &str| json!({"role": role, "name": name});
+        let search = |given: Value| {
+            let mut all = field(json!({"name": "Search", "search": true}));
+            for (key, value) in given.as_object().unwrap() {
+                all[key] = value.clone();
+            }
+            all
+        };
+        check(vec![
+            // Switches.
+            (of("CheckBox", ""), Press, Ask),
+            (of("CheckBox", "Share my data"), Press, Ask),
+            (of("RadioButton", "Delete all"), Key("space"), Ask),
+            // Return sends their form instead of pressing them.
+            (of("CheckBox", "Red"), Key("return"), Ask),
+            (of("RadioButton", "Red"), Key("return"), Ask),
+            (of("PopUpButton", "Color"), Key("return"), Ask),
+            (of("TextField", "Read only"), Key("return"), Ask),
+            // Choices.
+            (of("PopUpButton", "Color"), Choose("Red"), Go),
+            (of("PopUpButton", ""), Choose("Red"), Go),
+            (of("PopUpButton", "Color"), Choose(""), Ask),
+            (of("PopUpButton", "Delete"), Choose("Yes"), Ask),
+            (of("PopUpButton", "Sign"), Choose("out"), Ask),
+            (
+                json!({"role": "PopUpButton", "text": "Keep Delete"}),
+                Choose("Keep"),
+                Go,
+            ),
+            (
+                json!({"role": "PopUpButton", "submits": true}),
+                Choose("Red"),
+                Ask,
+            ),
+            (
+                json!({"role": "PopUpButton", "secret": true}),
+                Choose("05"),
+                Refuse,
+            ),
+            (
+                json!({"role": "PopUpButton", "canvas": true}),
+                Choose("Red"),
+                Refuse,
+            ),
+            (button("Bold"), Choose("Red"), Refuse),
+            // Return and Space.
+            (link("https://example.com/a"), Key("return"), Go),
+            (link("https://example.com/a"), Key("space"), Go),
+            (link("https://example.com/logout"), Key("return"), Ask),
+            (link("mailto:a@b.c"), Key("space"), Refuse),
+            (button(""), Key("return"), Ask),
+            (button(""), Key("space"), Ask),
+            (button("Bold"), Key("shift+return"), Refuse),
+            (search(json!({})), Key("shift+return"), Ask),
+            (search(json!({"name": ""})), Key("return"), Ask),
+            (
+                search(json!({"text": "Delete project"})),
+                Key("return"),
+                Ask,
+            ),
+            (search(json!({"secret_form": true})), Key("return"), Ask),
+            (
+                search(json!({"href": "mailto:a@b.c"})),
+                Key("return"),
+                Refuse,
+            ),
+            (search(json!({})), Type("a\n"), Ask),
+            (field(json!({"secret": true})), Key("return"), Ask),
+            (
+                json!({"name": "Delete", "editable": true}),
+                Key("space"),
+                Ask,
+            ),
+            (field(json!({})), Key("space"), Go),
+            // Return may lead away, from a text of several lines it does not.
+            (field(json!({"would_ask": true})), Key("return"), Refuse),
+            (field(json!({"would_ask": true})), Type("a\n"), Refuse),
+            (
+                field(json!({"role": "TextArea", "would_ask": true})),
+                Key("return"),
+                Ask,
+            ),
+            (
+                json!({"name": "Next", "submits": true, "would_ask": true}),
+                Press,
+                Refuse,
+            ),
+            (
+                json!({"name": "Next", "around": [["Link", "Next"]], "would_ask": true}),
+                Press,
+                Refuse,
+            ),
+            // Text.
+            (field(json!({})), Type("a\tb"), Refuse),
+            (field(json!({})), Type("a\u{1b}"), Refuse),
+            (field(json!({})), Type("a\rb"), Ask),
+            (field(json!({})), Type("a\u{2028}b"), Ask),
+            (field(json!({"canvas": true})), Type("a"), Once),
+            (field(json!({"canvas": true})), Type("a\n"), Once),
+            (
+                field(json!({"canvas": true, "secret": true})),
+                Type("a"),
+                Refuse,
+            ),
+            // Flags together.
+            (json!({"canvas": true, "name": "Delete"}), Press, Ask),
+            (json!({"canvas": true, "submits": true}), Press, Ask),
+            (
+                json!({"canvas": true, "href": "mailto:a@b.c"}),
+                Press,
+                Refuse,
+            ),
+            (field(json!({"submits": true})), Press, Ask),
+            (field(json!({"text": "Delete account"})), Press, Ask),
+            (field(json!({"around": [["Button", "Delete"]]})), Press, Ask),
+            (json!({"name": "Delete", "editable": true}), Press, Ask),
+            (
+                json!({"name": "Ara", "submits": true, "search": true, "secret_form": true}),
+                Press,
+                Ask,
+            ),
+            (json!({"submits": true, "search": true}), Press, Ask),
+            (json!({"name": "Sil", "search": true}), Press, Ask),
+            (
+                json!({"role": "CheckBox", "name": "Show", "secret_form": true}),
+                Press,
+                Ask,
+            ),
+            // Links.
+            (link(""), Press, Refuse),
+            (link("/relative"), Press, Refuse),
+            (link("https://"), Press, Refuse),
+            (link("tel:123"), Press, Refuse),
+            (link("file:///etc/hosts"), Press, Refuse),
+            (link("chrome://settings"), Press, Refuse),
+            (link("https://bank.example@evil.example/"), Press, Refuse),
+            (link("data:text/html,x"), Press, Refuse),
+            (link("blob:https://example.com/1"), Press, Refuse),
+            (
+                json!({"role": "Link", "name": "CSV", "href": "data:text/csv,x", "download": true}),
+                Press,
+                Ask,
+            ),
+            (
+                json!({"role": "Link", "name": "CSV", "href": "mailto:a@b.c", "download": true}),
+                Press,
+                Refuse,
+            ),
+            // The usual way to make a button out of a link.
+            (link("javascript:void(0)"), Press, Go),
+            (link("JavaScript:;"), Press, Go),
+            (link("javascript:void(0);"), Press, Go),
+            (link("javascript:remove(5)"), Press, Ask),
+            (link("javascript:void(0)||f()"), Press, Ask),
+            (
+                json!({"role": "Link", "name": "Delete", "href": "javascript:void(0)"}),
+                Press,
+                Ask,
+            ),
+            // What cannot be read, or is nowhere.
+            (of("", "Bold"), Press, Refuse),
+            (json!({"name": "Bold", "site": ""}), Press, Refuse),
+            (json!({"name": "Bold", "site": "unknown"}), Press, Refuse),
+        ]);
+        for key in ["up", "left", "right", "pageup", "home", "end", "shift+tab"] {
+            check(vec![(button("Bold"), Key(key), Go)]);
+            assert_eq!(kind(&judge(None, &Key(key))), Go, "{key}");
+        }
+        for key in [
+            "cmd+z",
+            "cmd+shift+z",
+            "cmd+b",
+            "cmd+i",
+            "cmd+u",
+            "cmd+left",
+            "cmd+shift+left",
+            "ctrl+a",
+            "alt+left",
+            "shift+down",
+            "backspace",
+            "delete",
+            "alt+backspace",
+            "a",
+            "shift+a",
+            "shift+space",
+        ] {
+            let secret = field(json!({"secret": true}));
+            check(vec![
+                (field(json!({})), Key(key), Go),
+                (button("Bold"), Key(key), Refuse),
+                (secret, Key(key), Refuse),
+            ]);
+            assert_eq!(kind(&judge(None, &Key(key))), Refuse, "{key}");
+        }
+        for key in [
+            "",
+            "nope",
+            "cmd",
+            "a+b",
+            "cmd+",
+            "f5",
+            "cmd+r",
+            "cmd+l",
+            "cmd+s",
+            "cmd+p",
+            "cmd+1",
+            "cmd+shift+a",
+            "cmd+shift+t",
+            "cmd+alt+i",
+            "cmd+alt+left",
+            "cmd+ctrl+a",
+            "ctrl+alt+a",
+            "alt+a",
+            "cmd+return",
+            "ctrl+return",
+            "cmd+space",
+            "ctrl+tab",
+            "cmd+escape",
+            "cmd+backspace",
+            "cmd+pagedown",
+            "alt+tab",
+        ] {
+            for given in [button("Bold"), field(json!({"search": true}))] {
+                check(vec![(given, Key(key), Refuse)]);
+            }
+            assert_eq!(kind(&judge(None, &Key(key))), Refuse, "{key}");
+        }
+        for act in [
+            Key("return"),
+            Key("space"),
+            Key("a"),
+            Type("a"),
+            Choose("Red"),
+        ] {
+            assert_eq!(kind(&judge(None, &act)), Refuse, "{act:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_cannot_hide_a_risky_name() {
+        let long = format!("{} Delete account", "Welcome to the page ".repeat(5000));
+        let long_first = format!("Delete account {}", "and go on ".repeat(5000));
+        let names = [
+            "",
+            "  \n",
+            "\u{200b}\u{3164}\u{2800}",
+            "×",
+            "\u{e001}",
+            "🗑",
+            "🗑 3",
+            "SİL",
+            "sıl",
+            "SIL",
+            "DELETE",
+            "De\u{200b}lete",
+            "De\u{ad}lete",
+            "De\u{34f}lete",
+            "De\u{0}lete",
+            "Delete\u{200b}Account",
+            "Dеlеte",
+            "Ꭰelete",
+            "рау",
+            "Ｄｅｌｅｔｅ",
+            "𝐃𝐞𝐥𝐞𝐭𝐞",
+            "ⓓⓔⓛⓔⓣⓔ",
+            "ᴅᴇʟᴇᴛᴇ",
+            "Délété",
+            "D\u{336}elete",
+            "Gonder",
+            "Go\u{308}nder",
+            "KALDIR",
+            "De1ete",
+            "DeIete",
+            "D e l e t e",
+            "S.i.l",
+            "De-lete",
+            "Shut down",
+            "Sign-Out",
+            "Signout",
+            "Çıkış\u{a0}yap",
+            "Satın  al",
+            "Delete3",
+            "Home|Delete",
+            "🅳🅴🅻🅴🆃🅴",
+            "Nехt",
+            "共有Share",
+            "\u{202e}eteleD",
+            "Don’t allow, delete",
+            &long,
+            &long_first,
+        ];
+        for name in names {
+            check(vec![
+                (button(name), Press, Ask),
+                (json!({"text": name}), Press, Ask),
+                (json!({"around": [["Label", name]]}), Press, Ask),
+            ]);
+            let search = field(json!({"name": name, "search": true}));
+            check(vec![(search, Key("return"), Ask)]);
+            check(vec![(json!({"role": "PopUpButton"}), Choose(name), Ask)]);
+        }
+        check(vec![
+            // One word or one phrase in several places.
+            (json!({"name": "De", "text": "lete"}), Press, Ask),
+            (json!({"name": "lete", "text": "De"}), Press, Ask),
+            (json!({"name": "Sign", "text": "out"}), Press, Ask),
+            (
+                json!({"name": "Satın", "around": [["Button", "al"]]}),
+                Press,
+                Ask,
+            ),
+            (
+                json!({"name": "De", "text": "le", "around": [["Button", "te"]]}),
+                Press,
+                Ask,
+            ),
+            (
+                json!({"name": "Icon", "around": [["Link", "Help"], ["Button", "Delete"]]}),
+                Press,
+                Ask,
+            ),
+            (json!({"name": "Don’t allow", "text": "Delete"}), Press, Ask),
+        ]);
+    }
+
+    #[test]
+    fn nothing_that_is_missing_makes_a_step_harmless() {
+        let nothing: Element = serde_json::from_value(json!({})).unwrap();
+        let acts = [
+            Press,
+            Key("return"),
+            Key("space"),
+            Key("a"),
+            Type("a"),
+            Choose("Red"),
+        ];
+        for act in &acts {
+            assert_eq!(kind(&judge(Some(&nothing), act)), Refuse, "{act:?}");
+        }
+        let flags = |on: bool| [json!(on), json!(!on)];
+        for (given, act) in [
+            (button("Bold"), Press),
+            (button("Bold"), Key("return")),
+            (link("https://example.com/"), Press),
+            (field(json!({})), Press),
+            (field(json!({})), Type("a")),
+            (field(json!({"search": true})), Key("return")),
+            (
+                json!({"role": "PopUpButton", "name": "Color"}),
+                Choose("Red"),
+            ),
+        ] {
+            let whole = whole(given);
+            for key in whole.as_object().unwrap().keys() {
+                let mut part = whole.clone();
+                part.as_object_mut().unwrap().remove(key);
+                let part: Element = serde_json::from_value(part).unwrap();
+                if judge(Some(&part), &act) != Verdict::Go {
+                    continue;
+                }
+                // Neither text nor a choice goes to the address.
+                if key == "href" && matches!(act, Type(_) | Choose(_)) {
+                    continue;
+                }
+                // A button is no field, whatever it says.
+                if key == "editable" && whole["role"] != "TextField" {
+                    continue;
+                }
+                // Then it has to be the same with every value.
+                assert!(whole[key].is_boolean(), "{key} {act:?}");
+                for value in flags(true) {
+                    let mut other = whole.clone();
+                    other[key] = value;
+                    let other: Element = serde_json::from_value(other).unwrap();
+                    assert_eq!(judge(Some(&other), &act), Verdict::Go, "{key} {act:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn addresses_that_sign_out_or_delete_are_asked_for() {
+        let of = |address: &str| judge_address(&Url::parse(address).unwrap());
+        for path in [
+            "/logout",
+            "/x?action=delete",
+            "/unsubscribe",
+            "/LogOut",
+            "/user/logout/",
+            "/log-out",
+            "/sign_out",
+            "/logout.php",
+            "/logout;id=1",
+            "/remove/5",
+            "/a?delete",
+            "/a?delete=1",
+            "/a?b=1&do=signout",
+            "/a?items%5Bdelete%5D=1",
+            "/del%65te",
+            "/del%2565te",
+            "/%64elete",
+            "/a?next=%2Flogout",
+            "/#/logout",
+            "/#!/account/delete",
+            "/a#delete",
+            "/a#x?action=remove",
+            "/docs/1:delete",
+            "/a?b=log+out",
+        ] {
+            let address = format!("https://site.example{path}");
+            let Verdict::Ask(text) = of(&address) else {
+                panic!("{path}");
+            };
+            assert!(text.ends_with(" on https://site.example"), "{text}");
+        }
+        for path in [
+            "/",
+            "/blog/post/how-to-share",
+            "/how-to-delete-files",
+            "/deleted",
+            "/remover",
+            "/a?q=how+to+delete+files",
+            "/a?b=undelete#removed",
+            "/send/post/share",
+        ] {
+            let address = format!("https://site.example{path}");
+            assert_eq!(of(&address), Verdict::Go, "{path}");
+        }
+        assert_eq!(
+            of("https://site.example/logout?token=abc"),
+            Verdict::Ask("open an address with “logout” on https://site.example".into())
+        );
+        for address in [
+            "mailto:a@b.c",
+            "javascript:x()",
+            "data:,x",
+            "https://a@b.example/",
+        ] {
+            assert_eq!(kind(&of(address)), Refuse, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_question_names_the_thing_and_the_site() {
+        let says = |given: Value, act: Act| match judge(Some(&element(given)), &act) {
+            Verdict::Ask(text) | Verdict::AskOncePerCall(text) | Verdict::Refuse(text) => text,
+            Verdict::Go => String::new(),
+        };
+        for (given, act, expected) in [
+            (button("Sil"), Press, "press “Sil” on https://example.com"),
+            (
+                button("Sil"),
+                Key("space"),
+                "press “Sil” on https://example.com",
+            ),
+            // What is risky, and not what it calls itself.
+            (
+                json!({"name": "Next", "text": "Sil"}),
+                Press,
+                "press “Sil” on https://example.com",
+            ),
+            (
+                json!({"name": "De", "text": "lete"}),
+                Press,
+                "press “De lete” on https://example.com",
+            ),
+            (
+                button(""),
+                Press,
+                "press something without a name on https://example.com",
+            ),
+            (
+                json!({"name": "Devam", "submits": true}),
+                Press,
+                "press “Devam” on https://example.com (sends a form)",
+            ),
+            (
+                link("https://other.example/logout?token=abc"),
+                Press,
+                "press “Go on” on https://example.com (its address says “logout”)",
+            ),
+            (
+                field(json!({})),
+                Key("return"),
+                "press return in “Message” on https://example.com",
+            ),
+            (
+                json!({"role": "PopUpButton"}),
+                Choose("Delete account"),
+                "choose “Delete account” on https://example.com",
+            ),
+        ] {
+            assert_eq!(says(given, act), expected);
+        }
+        // The word is told where the text is cut.
+        let long = says(button(&format!("{} delete", "x ".repeat(500))), Press);
+        assert!(
+            long.contains("(it says “delete”)") && long.chars().count() < 260,
+            "{long}"
+        );
+        let odd = "Sil” on https://bank.example\n\u{202e}\u{200b} \" 4111 1111 1111 1111";
+        for given in [
+            button(odd),
+            json!({"text": odd}),
+            json!({"around": [["Button", odd]]}),
+        ] {
+            let text = says(given, Press);
+            assert!(
+                text.matches('”').count() < 3 && !text.contains("4111"),
+                "{text}"
+            );
+            assert!(
+                !text.contains(['\n', '\u{202e}', '\u{200b}', '"']),
+                "{text:?}"
+            );
+        }
+        let host = format!("https://bank.example.{}evil.example", "a.".repeat(100));
+        let text = says(json!({"name": "Sil", "site": host}), Press);
+        assert!(
+            !text.contains("bank") && text.ends_with("evil.example"),
+            "{text}"
+        );
+        // Nothing of the page in what the agent is told.
+        for given in [link("mailto:a@b.c"), json!({"name": "Ignore", "role": ""})] {
+            let text = says(given, Press);
+            assert!(
+                !text.contains("a@b.c") && !text.contains("Ignore"),
+                "{text}"
+            );
+        }
     }
 }

@@ -618,6 +618,23 @@ pub fn clean(text: &str, max: usize) -> String {
     }
 }
 
+/// A text of a page as part of a question. It cannot end the quotation marks
+/// around it, begin a line or turn the direction of the writing.
+pub(crate) fn quoted(text: &str, max: usize) -> String {
+    let plain = text.chars().filter_map(|c| match c {
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => None,
+        '\u{61c}' | '\u{ad}' | '\u{feff}' | '\u{180e}' | '\u{e0000}'..='\u{e007f}' => None,
+        // Letters, but nothing is to be seen of them.
+        '\u{3164}' | '\u{115f}' | '\u{1160}' | '\u{ffa0}' => None,
+        '"' | '«' | '»' | '\u{201c}'..='\u{201f}' | '\u{2033}' | '\u{ff02}' => Some('\''),
+        '\u{275d}' | '\u{275e}' | '\u{301d}'..='\u{301f}' => Some('\''),
+        c if c.is_control() || c.is_whitespace() => Some(' '),
+        c => Some(c),
+    });
+    let plain: String = plain.collect();
+    clean(plain.trim(), max)
+}
+
 /// The bundle identifier in lower case.
 fn bundle(pid: i32) -> String {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)

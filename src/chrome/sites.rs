@@ -37,6 +37,18 @@ impl fmt::Display for Site {
     }
 }
 
+/// Without the beginning of a very long name, as its end says whose it is.
+pub(crate) fn site_shown(site: &Site) -> String {
+    const LONGEST: usize = 90;
+    let site = site.to_string();
+    let (scheme, host) = site.split_once("://").unwrap_or_default();
+    // Other alphabets are written as xn--, so every byte is a character.
+    match host.len().checked_sub(LONGEST) {
+        Some(cut @ 1..) => format!("{scheme}://…{}", &host[cut..]),
+        _ => site,
+    }
+}
+
 /// The permissions of one client. They end with a stop.
 #[derive(Default)]
 pub struct Allowed {
