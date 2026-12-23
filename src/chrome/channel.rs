@@ -365,7 +365,7 @@ impl Channel {
     fn answered(&self, message: &mut Value) {
         let result = match message["error"].as_str() {
             Some(why) => Err(why.to_string()),
-            None => Ok(message["ok"].take()),
+            None => Ok(message.get_mut("ok").map(Value::take).unwrap_or_default()),
         };
         let mut state = lock(&self.state);
         let events = state.came;
@@ -433,7 +433,11 @@ struct Open(Arc<Channel>);
 impl Drop for Open {
     fn drop(&mut self) {
         lock(&CHANNELS).retain(|c| !Arc::ptr_eq(c, &self.0));
-        lock(&self.0.state).gone = true;
+        let mut state = lock(&self.0.state);
+        state.gone = true;
+        // Nobody could tell Chrome what the user says to them.
+        state.events.clear();
+        drop(state);
         self.0.news.notify_all();
     }
 }
@@ -914,6 +918,18 @@ mod tests {
             assert_eq!(waiting.join().unwrap(), Err(Failure::Gone));
         });
         assert_eq!(ask(), Err(Failure::Gone));
+
+        // What it still wanted leads to no question any more.
+        let mut chrome = place.chrome();
+        chrome.send(popup(7));
+        wait_for("no event", || chrome.waiting_events() == 1);
+        chrome.write.shutdown(std::net::Shutdown::Both).unwrap();
+        wait_for("it is still open", || lock(&chrome.channel.state).gone);
+        let late = chrome
+            .channel
+            .request(stop::count(), "read", json!({}), LONG, &mut no_event);
+        assert_eq!(late, Err(Failure::Gone));
+
         wait_for("it is still offered", || {
             !all().iter().any(|c| Arc::ptr_eq(c, &channel))
         });
@@ -1016,6 +1032,17 @@ mod tests {
         wait_for("it is still open", || lock(&one.channel.state).gone);
         two.shows(7, 3);
         place.chrome();
+    }
+
+    #[test]
+    fn a_message_without_sense_ends_nothing() {
+        let place = Place::new();
+        let mut chrome = place.chrome();
+        for message in [json!(5), json!([]), json!({}), json!({"event": "held"})] {
+            chrome.send(message);
+        }
+        writeln!(chrome.write, "no message").unwrap();
+        chrome.shows(3, 7);
     }
 
     #[test]
