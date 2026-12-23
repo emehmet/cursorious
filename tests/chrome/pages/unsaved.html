@@ -5,5 +5,11 @@
 <a id="blank" target="_blank" href="/other.html?blank">New tab</a>
 <script>
   addEventListener('beforeunload', e => { if (document.getElementById('text').value) e.preventDefault(); });
+  // In a frame it has a draft from the start, and leaves by itself when told so.
+  if (location.search === '?half') document.getElementById('text').value = 'half';
+  onmessage = ({ data, source }) => {
+    if (data === 'leave') location.href = '/other.html?framed';
+    if (data === 'text') source.postMessage(document.getElementById('text').value, '*');
+  };
   document.getElementById('script').onclick = () => { location.href = '/other.html'; };
 </script>

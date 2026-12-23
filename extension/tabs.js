@@ -24,6 +24,7 @@ const wait = ms => new Promise(done => setTimeout(done, ms));
 /** Ends in time and never fails. */
 const briefly = work => Promise.race([Promise.allSettled([work].flat()), wait(PATIENCE)]);
 
+const EMPTY = 'about:blank';
 const web = address => {
   try {
     const url = new URL(address);
@@ -43,7 +44,7 @@ const newState = tab => ({
   isGone: false,
   /** The page itself is `null`, frames with a process of their own have an id. */
   sessions: new Map([[null, {}]]),
-  /** Those of the page's own scripts, with their session. */
+  /** Those of the page's own scripts, with their session, frame and number there. */
   contexts: new Map(),
   /** Frames that are being prepared. */
   preparing: new Set(),
@@ -54,7 +55,8 @@ const newState = tab => ({
   /** Dialogs answered between two calls, for the next one. */
   told: [],
   pressedAt: 0,
-  unsavedAt: 0,
+  /** When a guard has last spoken of unsaved text, by its frame. */
+  unsaved: new Map(),
   timer: 0,
 });
 
@@ -74,15 +76,15 @@ export const command = async (tab, frame, method, params) =>
 async function tree(state, session) {
   const all = [];
   const add = ({ frame, childFrames }) => {
-    all.push({ frame: frame.id, session, url: frame.url });
+    all.push({ frame: frame.id, parent: frame.parentId ?? null, session, url: frame.url });
     childFrames?.forEach(add);
   };
   add((await tell(state, session, 'Page.getFrameTree')).frameTree);
   return all;
 }
 /** The page first, then every frame in it. */
-export async function frames(tab) {
-  const state = working(tab);
+export const frames = async tab => allFrames(working(tab));
+async function allFrames(state) {
   const [page, ...rest] = [...state.sessions.keys()].map(session => tree(state, session));
   // A frame may go at any time, but not the page.
   const others = await Promise.allSettled(rest);
@@ -91,10 +93,10 @@ export async function frames(tab) {
 
 /** In every frame. `undefined` stands for one that did not answer in time. */
 function everywhere(state, expression, session) {
-  const contexts = [...state.contexts].filter(([, of]) => session === undefined || of === session);
+  const contexts = [...state.contexts].filter(([, of]) => session === undefined || of.session === session);
   return Promise.all(contexts.map(async ([uniqueContextId, of]) => {
     const params = { expression, uniqueContextId, returnByValue: true };
-    const run = tell(state, of, 'Runtime.evaluate', params).then(a => a.result?.value ?? null, () => null);
+    const run = tell(state, of.session, 'Runtime.evaluate', params).then(a => a.result?.value ?? null, () => null);
     return Promise.race([run, wait(PATIENCE)]);
   }));
 }
@@ -146,8 +148,13 @@ async function prepare(state, session, still) {
   await say('Network.setBypassServiceWorker', { bypass: true });
   if (state.isOn) await watch(state, session);
   still();
-  await say('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+  // Measured: in a frame of another site that does not wait the guard comes too
+  // late, and unsaved text is not reported.
+  await say('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
 }
+
+/** Frames and workers wait for this. After a `detach` they go on by themselves. */
+const letRun = (state, session) => tell(state, session, 'Runtime.runIfWaitingForDebugger').catch(() => {});
 
 function prepareFrame(state, session) {
   state.sessions.set(session, {});
@@ -155,7 +162,7 @@ function prepareFrame(state, session) {
     if (state.isGone || !state.sessions.has(session)) throw new Error('gone');
   };
   // It fails when the frame goes, and then there is nothing to hold.
-  const work = prepare(state, session, still).catch(() => {});
+  const work = prepare(state, session, still).catch(() => {}).then(() => letRun(state, session));
   state.preparing.add(work);
   work.then(() => state.preparing.delete(work));
 }
@@ -312,16 +319,39 @@ export async function decide(hold, isAllowed) {
 
 async function holdRequest(state, session, { requestId, frameId, request }) {
   const one = { session, request: requestId };
-  if (!state.isOn || session || frameId !== state.main) return pass(state, one);
+  const isPage = !session && frameId === state.main;
+  // A frame without a document has nothing to lose yet.
+  const isLeft = isPage || [...state.contexts.values()].some(c => c.frame === frameId);
+  if (!state.isOn || !isLeft) return pass(state, one);
   const hold = ++numbers;
-  state.held.set(hold, one);
-  // By another way than the request comes what the guard has said before it. An
-  // answer of the page comes the same way, so then it is here.
-  await briefly(tell(state, null, 'Runtime.evaluate', { expression: '0' }));
-  if (!state.held.has(hold)) return;
-  const unsaved = Date.now() - state.unsavedAt < SOON;
-  state.unsavedAt = 0;
+  if (isPage) state.held.set(hold, one);
+  // What a guard has said before the request comes by another way. Answers of
+  // its process come that way too, so then it is here. Measured: a page that is
+  // held gives none until it is decided, and this waits its whole time.
+  await briefly([...state.sessions.keys()].map(of => tell(state, of, 'Runtime.evaluate', { expression: '0' })));
+  const unsaved = await takeUnsaved(state, frameId);
+  if (isPage) {
+    if (!state.held.has(hold)) return;
+  } else {
+    if (!unsaved || !state.isOn) return pass(state, one);
+    state.held.set(hold, one);
+  }
   send({ event: 'held', hold, tab: state.tab, url: request.url, unsaved });
+}
+
+/** Whether the guard of this frame, or of one inside it, has just spoken. Once. */
+async function takeUnsaved(state, frame) {
+  for (const [of, at] of state.unsaved) if (Date.now() - at > SOON) state.unsaved.delete(of);
+  const parents = new Map();
+  if (frame !== state.main && [...state.unsaved.keys()].some(of => of !== frame)) {
+    await briefly(allFrames(state).then(all => all.forEach(f => parents.set(f.frame, f.parent))));
+  }
+  // One whose place is not known counts as inside, or its text could be lost.
+  const isInside = of =>
+    of === frame || frame === state.main || (of !== state.main && isInside(parents.get(of) ?? frame));
+  const mine = [...state.unsaved.keys()].filter(isInside);
+  mine.forEach(of => state.unsaved.delete(of));
+  return mine.length > 0;
 }
 
 export async function go(tab, address, stop) {
@@ -342,7 +372,7 @@ export async function go(tab, address, stop) {
 export const pressing = tab => (working(tab).pressedAt = Date.now());
 
 /** The page can say this too, so it is checked like any other input. */
-function hear(state, payload) {
+function hear(state, session, payload, context) {
   if (!state.isOn || typeof payload !== 'string' || payload.length > LONGEST_PAYLOAD) return;
   let said;
   try {
@@ -350,8 +380,12 @@ function hear(state, payload) {
   } catch {
     return;
   }
-  if (said?.what === 'unload') state.unsavedAt = Date.now();
-  const url = said?.what === 'popup' && typeof said.url === 'string' && web(said.url);
+  if (said?.what === 'unload') {
+    const of = [...state.contexts.values()].find(c => c.session === session && c.id === context);
+    state.unsaved.set(of?.frame ?? null, Date.now());
+  }
+  // An empty one is often a window for signing in that gets its address later.
+  const url = said?.what === 'popup' && (said.url === EMPTY ? EMPTY : typeof said.url === 'string' && web(said.url));
   if (!url || Date.now() - state.pressedAt > SOON) return;
   state.pressedAt = 0;
   send({ event: 'popup', tab: state.tab, url, sized: said.sized === true, post: said.post === true });
@@ -361,16 +395,17 @@ function hear(state, payload) {
 
 const on = {
   'Runtime.executionContextCreated'(state, session, { context }) {
-    if (context.auxData?.isDefault) state.contexts.set(context.uniqueId, session);
+    const { isDefault, frameId } = context.auxData ?? {};
+    if (isDefault) state.contexts.set(context.uniqueId, { session, frame: frameId, id: context.id });
   },
   'Runtime.executionContextDestroyed'(state, session, { executionContextUniqueId }) {
     state.contexts.delete(executionContextUniqueId);
   },
   'Runtime.executionContextsCleared'(state, session) {
-    for (const [context, of] of state.contexts) if (of === session) state.contexts.delete(context);
+    for (const [context, of] of state.contexts) if (of.session === session) state.contexts.delete(context);
   },
-  'Runtime.bindingCalled'(state, session, { name, payload }) {
-    if (name === BINDING) hear(state, payload);
+  'Runtime.bindingCalled'(state, session, { name, payload, executionContextId }) {
+    if (name === BINDING) hear(state, session, payload, executionContextId);
   },
   'Page.frameNavigated'(state, session, { frame }) {
     if (!session && !frame.parentId) state.main = frame.id;
@@ -392,6 +427,7 @@ const on = {
   'Fetch.requestPaused': holdRequest,
   'Target.attachedToTarget'(state, session, { sessionId, targetInfo }) {
     if (targetInfo.type === 'iframe') prepareFrame(state, sessionId);
+    else letRun(state, sessionId);
   },
   'Target.detachedFromTarget'(state, session, { sessionId }) {
     state.sessions.delete(sessionId);
@@ -476,7 +512,7 @@ export async function open(name, stop) {
   if (typeof name !== 'string' || !name) throw new Error('The group needs a name.');
   const { id: windowId } = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
   check(stop);
-  const { id: tab } = await chrome.tabs.create({ windowId, url: 'about:blank', active: false });
+  const { id: tab } = await chrome.tabs.create({ windowId, url: EMPTY, active: false });
   try {
     check(stop);
     await group(tab, windowId, name);

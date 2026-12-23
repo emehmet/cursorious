@@ -64,11 +64,12 @@ globalThis.chrome = {
     async sendCommand({ tabId, sessionId }, method, params) {
       if (!attached.has(tabId)) throw new Error('Debugger is not attached');
       if (method === 'Runtime.enable') {
-        const context = { uniqueId: `${tabId} ${sessionId}`, auxData: { isDefault: true } };
+        const auxData = { isDefault: true, frameId: sessionId ?? `main ${tabId}` };
+        const context = { id: 1, uniqueId: `${tabId} ${sessionId}`, auxData };
         happens(tabId, 'Runtime.executionContextCreated', { context }, sessionId);
       }
       const answer = await note(method, params, tabId, sessionId);
-      if (method === 'Page.getFrameTree') {
+      if (method === 'Page.getFrameTree' && !answer.frameTree) {
         return { frameTree: { frame: { id: sessionId ?? `main ${tabId}`, url: 'https://a.example/' } } };
       }
       return method === 'Page.addScriptToEvaluateOnNewDocument'

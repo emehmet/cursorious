@@ -1,6 +1,6 @@
 // The agent works in a tab the user does not see.
 export default async t => {
-  const { app, ok, page, press, quiet, load, until, site, hits, inWorker } = t;
+  const { app, ok, page, press, quiet, load, until, site, otherSite, hits, inWorker } = t;
   const count = async () => (await app.ask('tabs')).length;
   const { tab } = await app.ask('open', { group: 'Claude' });
   const tabs = await count();
@@ -12,7 +12,7 @@ export default async t => {
     const all = app.events('popup').map(({ event, tab, ...rest }) => rest);
     app.lines.splice(0, Infinity, ...app.lines.filter(line => line.event !== 'popup'));
     const isRight = JSON.stringify(all) === JSON.stringify(expected ? [{ sized: false, post: false, ...expected }].map(
-      ({ url, sized, post }) => ({ url: `${site}/other.html${url}`, sized, post })) : []);
+      ({ url, ...rest }) => ({ url: url[0] === '?' ? `${site}/other.html${url}` : url, ...rest })) : []);
     return (isRight && (await count()) === tabs) || all;
   };
 
@@ -25,6 +25,8 @@ export default async t => {
     ['nor one it prevents after stopping it', '#late', null],
     ['window.open opens nothing', '#open', { url: '?open' }],
     ['a second one for the same press is not told', '#twice', { url: '?1' }],
+    ['window.open without an address is told', '#empty', { url: 'about:blank' }],
+    ['and with an empty one', '#nothing', { url: 'about:blank' }],
     ['a window is told as one', '#sized', { url: '?sized', sized: true }],
     ['a link outside the document opens nothing', '#detached', { url: '?detached' }],
     ['a form comes with its address', '#getter', { url: '?q=a+b%26c&b=1' }],
@@ -76,8 +78,30 @@ export default async t => {
     ['a script that leaves too', () => press(tab, '#script')],
     ['and go', () => app.ask('go', { tab, url: `${site}/other.html` })],
   ]) await quiet(what, leave(act, false), async held => (isHeld(held) && (await text()) === 'half') || held);
+  for (const [what, address] of [
+    ['about:blank', '"about:blank"'],
+    ['a blob', 'URL.createObjectURL(new Blob(["blob"], { type: "text/html" }))'],
+  ]) await quiet(`${what}, which nobody can hold, is not loaded over it`, () =>
+    page(tab, `void setTimeout(() => (location.href = ${address}))`), async () => (await text()) === 'half');
   await quiet('once allowed the new page is there', leave(() => press(tab, '#leave'), true), async held =>
     (isHeld(held) && (await page(tab, 'document.title')) === 'Other') || held);
+  await load(tab, `${site}/unsaved.html`);
+  await page(tab, 'void setTimeout(() => (location.href = "about:blank"))');
+  await until('without text it is', () => page(tab, 'location.href === "about:blank"').catch(() => false));
+  ok('about:blank is loaded when there is nothing to lose', true);
+
+  // A frame that leaves by itself.
+  await load(tab, `${site}/drafts.html`);
+  const draft = id => page(tab, `text('${id}')`);
+  for (const [what, id, from] of [['a frame', 'near', site], ['a frame of another site', 'far', otherSite]]) {
+    await until('its text', async () => (await draft(id)) === 'half');
+    const go = () => page(tab, `at('${id}').contentWindow.postMessage('leave', '*')`);
+    const isOfFrame = held => held.unsaved && held.tab === tab && held.url === `${from}/other.html?framed`;
+    await quiet(`${what} that leaves unsaved text is held`, leave(go, false), async held =>
+      (isOfFrame(held) && (await draft(id)) === 'half') || held);
+    await quiet(`${what} leaves once allowed`, leave(go, true), async held =>
+      (isOfFrame(held) && (await draft(id)) === null && hits.includes(`${new URL(from).hostname}/other.html?framed`)) || held);
+  }
   ok('no question of Chrome has come', !app.events('dialog').length, app.events('dialog'));
 
   // A page that is older than the guard.

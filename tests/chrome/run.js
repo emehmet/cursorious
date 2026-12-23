@@ -1,6 +1,8 @@
 // End-to-end tests of the extension in a Chrome of its own:
 //   cargo build && node tests/chrome/run.js NAME
-// runs NAME.js from this folder and prints `ok` and `FAILED` lines. It plays the
+// runs NAME.js from this folder and prints `ok` and `FAILED` lines. The exit code
+// is 0 only when everything was measured and passed, 1 for a failure and 2 when
+// the screen was locked, so that nothing could come to the front. It plays the
 // application: Chrome starts the real bridge, which connects to a socket here.
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -56,7 +58,8 @@ async function inFront() {
 }
 const before = await inFront();
 /** Behind the lock screen nothing comes to the front, so nothing can be seen. */
-const isLocked = /\/loginwindow\.app$/.test(before.bundle);
+const { stdout: session } = await run('ioreg', ['-n', 'Root', '-d1']);
+const isLocked = /"CGSSessionScreenIsLocked"\s*=\s*Yes/.test(session) || /\/loginwindow\.app$/.test(before.bundle);
 async function giveBack() {
   if (isLocked || !before.bundle) return;
   await run('open', ['-a', before.bundle]);
@@ -183,9 +186,9 @@ async function finish(error) {
     return until('Chrome is killed', isOver, 1000);
   }).catch(() => {});
   ok('no process and no folder is left', isOver() && remove(), all.filter(isAlive));
-  if (isLocked) console.log('NOT MEASURED: the screen is locked, so Chrome could not be seen coming to the front');
   console.log(`${name}: ${failed} failed, ${((Date.now() - started) / 1000).toFixed(1)} s`);
-  process.exit(failed ? 1 : 0);
+  if (isLocked) console.log('NOT MEASURED: whether Chrome comes to the front, as the screen is locked');
+  process.exit(failed ? 1 : isLocked ? 2 : 0);
 }
 function remove() {
   fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
@@ -280,6 +283,8 @@ async function begin() {
       });
       if (answer.error) throw new Error(answer.error);
       await until('it is ready', () => page(tab, 'document.readyState === "complete"'));
+      // Measured: in a new tab a press before the first picture can get lost.
+      await page(tab, 'new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))');
     },
     /**
      * Does something, then watches for a while: the user's tab stays the active

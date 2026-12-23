@@ -9,8 +9,16 @@ const opens = (type, tab = 7) =>
   happens(tab, 'Page.javascriptDialogOpening', { type, message: `${type}?` });
 const pauses = (requestId, frameId = 'main 7', sessionId) =>
   happens(7, 'Fetch.requestPaused', { requestId, frameId, request: { url: 'https://b.example/' } }, sessionId);
-const says = (what, name = 'cursoriousAsk') =>
-  happens(7, 'Runtime.bindingCalled', { name, payload: typeof what === 'string' ? what : JSON.stringify(what) });
+const says = (what, name = 'cursoriousAsk', sessionId, executionContextId = 1) =>
+  happens(7, 'Runtime.bindingCalled', {
+    name, executionContextId, payload: typeof what === 'string' ? what : JSON.stringify(what),
+  }, sessionId);
+/** A frame of the page's own process, with a document in it. */
+const hasFrame = (frameId, id) =>
+  happens(7, 'Runtime.executionContextCreated', {
+    context: { id, uniqueId: `c${id}`, auxData: { isDefault: true, frameId } },
+  });
+const passed = () => calls.filter(c => c.method === 'Fetch.continueRequest').map(c => c.params.requestId);
 const held = async n => {
   await until(`${n} held`, () => eventsSent('held').length === n);
   return eventsSent('held').at(-1);
@@ -76,14 +84,6 @@ test('an idle that overtakes attach leaves nothing switched on', async () => {
   go();
   assert.ok((await attach).error);
   assert.equal(attached.size, 0);
-});
-
-test('workers of the page are left alone', async () => {
-  await start();
-  await ask('attach', { tab: 7 });
-  happens(7, 'Target.attachedToTarget', { sessionId: 'w', targetInfo: { type: 'worker', targetId: 'w' } });
-  await settle();
-  assert.ok(!calls.some(c => c.session === 'w'));
 });
 
 test('a failed attach leaves nothing behind', async () => {
@@ -238,8 +238,7 @@ test('only the page itself is held', async () => {
   pauses('frame', 'other frame');
   pauses('target', 'main 7', 's');
   await settle();
-  const passed = calls.filter(c => c.method === 'Fetch.continueRequest').map(c => c.params.requestId);
-  assert.deepEqual(passed, ['frame', 'target']);
+  assert.deepEqual(passed(), ['frame', 'target']);
   pauses('page');
   assert.deepEqual(await held(1), {
     event: 'held', hold: eventsSent('held')[0].hold, tab: 7, url: 'https://b.example/', unsaved: false,
@@ -261,6 +260,66 @@ test('unsaved text is told with the request, once', async () => {
   delete answers['Runtime.evaluate'];
   pauses('redirect');
   assert.equal((await held(2)).unsaved, false);
+});
+
+test('a frame is held only when its guard has just spoken', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  hasFrame('draft', 2);
+  hasFrame('inner', 3);
+  hasFrame('other', 4);
+  const child = (id, parentId, childFrames) => ({ frame: { id, parentId, url: 'https://a.example/' }, childFrames });
+  answers['Page.getFrameTree'] = () => ({
+    frameTree: child('main 7', undefined, [child('draft', 'main 7', [child('inner', 'draft')]), child('other', 'main 7')]),
+  });
+  // Its own text, then that of a frame inside it. Another frame loads meanwhile.
+  for (const [n, context] of [[1, 2], [2, 3]]) {
+    says({ what: 'unload' }, undefined, undefined, context);
+    pauses(`other ${n}`, 'other');
+    await until('it goes on', () => passed().includes(`other ${n}`));
+    pauses(`draft ${n}`, 'draft');
+    assert.equal((await held(n)).unsaved, true);
+  }
+  pauses('redirect', 'draft');
+  await until('once is enough', () => passed().includes('redirect'));
+  assert.equal(eventsSent('held').length, 2);
+  await ask('held', { hold: eventsSent('held')[0].hold, allow: false });
+  assert.deepEqual(calls.at(-1).params, { requestId: 'draft 1', errorReason: 'Aborted' });
+});
+
+test('a report that comes after the request of the frame still counts', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  hasFrame('draft', 2);
+  answers['Runtime.evaluate'] = () => says({ what: 'unload' }, undefined, undefined, 2);
+  pauses('a', 'draft');
+  assert.equal((await held(1)).unsaved, true);
+});
+
+test('a frame of another site waits for its guard, but never for ever', async () => {
+  for (const isBroken of [false, true]) {
+    await start();
+    await ask('attach', { tab: 7 });
+    assert.equal(calls.find(c => c.method === 'Target.setAutoAttach').params.waitForDebuggerOnStart, true);
+    if (isBroken) answers['Page.enable'] = (_, tab, session) => session && Promise.reject(new Error('gone'));
+    happens(7, 'Target.attachedToTarget', { sessionId: 's', targetInfo: { type: 'iframe', targetId: 'f' } });
+    happens(7, 'Target.attachedToTarget', { sessionId: 'w', targetInfo: { type: 'worker', targetId: 'w' } });
+    const mine = session => calls.filter(c => c.session === session).map(c => c.method);
+    await until('it runs', () => mine('s').includes('Runtime.runIfWaitingForDebugger'));
+    assert.equal(mine('s').at(-1), 'Runtime.runIfWaitingForDebugger');
+    assert.equal(mine('s').includes('Fetch.enable'), !isBroken);
+    assert.deepEqual(mine('w'), ['Runtime.runIfWaitingForDebugger']);
+  }
+});
+
+test('a window without an address is told', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  await ask('press', { tab: 7, x: 1, y: 1, count: 1 });
+  says({ what: 'popup', url: 'about:blank', sized: true });
+  assert.deepEqual(eventsSent('popup'), [
+    { event: 'popup', tab: 7, url: 'about:blank', sized: true, post: false },
+  ]);
 });
 
 test('go loads nothing when an older page would ask', async () => {
@@ -320,7 +379,8 @@ test('what the page says is only data', async () => {
   for (const bad of [
     '', 'null', '5', '{', '[]', { what: 'press' }, { what: 'popup' }, { ...popup, url: 5 },
     { ...popup, url: 'javascript:alert(1)' }, { ...popup, url: 'file:///etc/hosts' },
-    { ...popup, url: 'about:blank' }, { ...popup, url: `https://b.example/${'x'.repeat(70000)}` },
+    { ...popup, url: 'about:blank#x' }, { ...popup, url: 'about:srcdoc' }, { ...popup, url: ' about:blank' },
+    { ...popup, url: `https://b.example/${'x'.repeat(70000)}` },
   ]) says(bad);
   says(popup, 'otherBinding');
   happens(9, 'Runtime.bindingCalled', { name: 'cursoriousAsk', payload: JSON.stringify(popup) });

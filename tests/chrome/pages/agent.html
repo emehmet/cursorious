@@ -8,6 +8,8 @@
 <a id="late" target="_blank" href="other.html?late">Stops, then prevents</a>
 <a id="inframe" target="inner" href="other.html?inner">Into the frame</a>
 <button id="open">window.open</button>
+<button id="empty">window.open()</button>
+<button id="nothing">window.open('')</button>
 <button id="twice">Opens two</button>
 <button id="sized">Window</button>
 <button id="detached">A link outside the document</button>
@@ -28,6 +30,8 @@
   at('prevented').onclick = e => { e.preventDefault(); say('prevented'); };
   at('late').onclick = e => { e.stopPropagation(); e.preventDefault(); say('late'); };
   at('open').onclick = () => say(`open ${window.open('other.html?open')}`);
+  at('empty').onclick = () => window.open();
+  at('nothing').onclick = () => window.open('');
   at('twice').onclick = () => { window.open('other.html?1'); window.open('other.html?2'); };
   at('sized').onclick = () => window.open('other.html?sized', 'x', 'width=300,height=300');
   at('detached').onclick = () => {

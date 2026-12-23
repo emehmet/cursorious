@@ -50,6 +50,12 @@ function guard() {
     event.stopImmediatePropagation();
     if (wouldAsk()) tell({ what: 'unload' });
   });
+  // These addresses are loaded without a request that could be held, so the page
+  // stays. Measured: this comes before `beforeunload` and names the address.
+  window.navigation?.addEventListener('navigate', event => {
+    if (!isOn() || event.destination.sameDocument || !/^(about|blob|data):/.test(event.destination.url)) return;
+    if (wouldAsk()) event.preventDefault();
+  });
   /** Whether Chrome itself would ask, as the page is older than the guard. */
   state.wouldAsk = () => {
     olderAsks = false;
