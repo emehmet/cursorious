@@ -1,7 +1,9 @@
 // End-to-end tests of the extension in a Chrome of its own:
-//   cargo build && node tests/chrome/run.js NAME
-// runs NAME.js from this folder and prints `ok` and `FAILED` lines. The exit code
-// is 0 only when everything was measured and passed, 1 for a failure and 2 when
+//   cargo build && node tests/chrome/run.js NAME…
+// runs NAME.js from this folder and prints `ok` and `FAILED` lines. All names run in
+// one Chrome, as somebody may be working on this Mac: every start shows a window.
+// Each gets a new extension, a new application and a new tab of the user. The exit
+// code is 0 only when everything was measured and passed, 1 for a failure and 2 when
 // the screen was locked, so that nothing could come to the front, or when it did
 // not start because the user is working in Chrome. It plays the application: Chrome
 // starts the real bridge, which connects to a socket here. A test with `isReal` plays
@@ -17,20 +19,24 @@ import { promisify } from 'node:util';
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const HOST = 'io.github.emehmet.cursorious';
 const EXTENSION = 'micgjhnmnjmbghcgalblmeeekkdnbklf';
+/** For one test. */
 const LIMIT = 50_000;
 /** This long after each act nothing may have come to the front. */
 const WATCHED = 900;
 
 const here = import.meta.dirname;
 const root = path.resolve(here, '../..');
-const name = process.argv[2];
-if (!/^[a-z]+$/.test(name ?? '') || !fs.existsSync(path.join(here, `${name}.js`))) {
-  console.log('Usage: node tests/chrome/run.js NAME');
+const names = process.argv.slice(2);
+if (!names.length || !names.every(name => /^[a-z]+$/.test(name) && fs.existsSync(path.join(here, `${name}.js`)))) {
+  console.log('Usage: node tests/chrome/run.js NAME…');
   process.exit(2);
 }
 
-/** `flags` are for Chrome. */
-const { default: test, flags = [], isReal = false } = await import(`./${name}.js`);
+/** `flags` are for Chrome, and so for all that run with it. */
+const tests = await Promise.all(names.map(async name => {
+  const { default: test, flags = [], isReal = false } = await import(`./${name}.js`);
+  return { name, test, flags, isReal };
+}));
 const started = Date.now();
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 async function until(what, get, ms = 5000) {
@@ -92,7 +98,6 @@ process.on('exit', () => {
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => finish(new Error(signal)));
 process.on('uncaughtException', finish);
 process.on('unhandledRejection', finish);
-setTimeout(() => finish(new Error(`not done after ${LIMIT / 1000} s`)), LIMIT - (Date.now() - started));
 
 const profile = path.join(temporary, 'p');
 const folder = path.join(temporary, 'c');
@@ -177,25 +182,46 @@ const agent = {
   asked: () => (fs.existsSync(`${folder}/answers.asked`) ? fs.readFileSync(`${folder}/answers.asked`, 'utf8') : '')
     .split('\n').filter(Boolean).map(line => JSON.parse(line)),
 };
-if (isReal) {
+const sockets = ['mcp', 'chrome'].map(one => path.join(folder, `${one}.sock`));
+/** The application of one test, before the extension looks for it. */
+async function beginApplication(isReal) {
+  Object.assign(app, { socket: null, lines: [], stop: 0, id: 0, connections: 0 });
+  if (!isReal) return new Promise(done => server.listen(sockets[1], done));
+  fs.rmSync(`${folder}/answers.asked`, { force: true });
   agent.say();
   application = spawn(path.join(root, 'target/debug/cursorious'), [], {
     stdio: ['ignore', 'ignore', 'inherit'], env: { ...process.env, CURSORIOUS_FOLDER: folder, CURSORIOUS_ANSWERS: answers },
   });
-  await until('the application listens', () => ['mcp', 'chrome'].every(one => fs.existsSync(path.join(folder, `${one}.sock`))));
+  await until('the application listens', () => sockets.every(one => fs.existsSync(one)));
   let rest = '';
-  agent.socket = net.connect(path.join(folder, 'mcp.sock')).setEncoding('utf8').on('error', () => {}).on('data', data => {
+  Object.assign(agent, { lines: [], id: 0 });
+  const { lines } = agent;
+  agent.socket = net.connect(sockets[0]).setEncoding('utf8').on('error', () => {}).on('data', data => {
     const parts = (rest + data).split('\n');
     rest = parts.pop();
-    agent.lines.push(...parts.map(part => JSON.parse(part)));
+    lines.push(...parts.map(part => JSON.parse(part)));
   });
-} else await new Promise(done => server.listen(path.join(folder, 'chrome.sock'), done));
+}
+async function endApplication() {
+  agent.socket?.destroy();
+  app.socket?.destroy();
+  await new Promise(done => server.close(done));
+  if (application) {
+    const { pid } = application;
+    end(pid, 'SIGTERM');
+    await until('the application ends', () => !isAlive(pid)).catch(() => end(pid, 'SIGKILL'));
+    application = null;
+  }
+  sockets.forEach(one => fs.rmSync(one, { force: true }));
+}
 
 // --- Chrome
 
+// Without a window it stays behind. The first one is opened by the extension, which
+// can do so without taking the front.
 chrome = spawn(CHROME, [
-  `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--use-mock-keychain',
-  '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', '--window-size=900,650', ...flags, `${site}/user.html`,
+  `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--use-mock-keychain', '--no-startup-window',
+  '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', ...new Set(tests.flatMap(one => one.flags)),
 ], {
   stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
   env: { ...process.env, CURSORIOUS_FOLDER: folder },
@@ -235,13 +261,13 @@ const WINDOWS = `ObjC.import('CoreGraphics'); run = ([pid]) => JSON.stringify(
   ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)))
     .filter(w => w.kCGWindowOwnerPID == pid).map(w => [w.kCGWindowBounds.Width, w.kCGWindowBounds.Height]))`;
 const windows = async () => JSON.parse((await run('osascript', ['-l', 'JavaScript', '-e', WINDOWS, String(chrome.pid)])).stdout);
-/** The one Chrome has started. */
-const endBridge = () => {
-  const command = pid => execFileSync('ps', ['-ww', '-o', 'command=', '-p', pid], { encoding: 'utf8' });
-  const pid = family().find(one => isAlive(one) && /target\/debug\/cursorious chrome-extension:/.test(command(one)));
-  if (!pid) throw new Error('there is no bridge');
-  end(pid, 'SIGKILL');
-};
+/** The one this Chrome has started. */
+async function bridge() {
+  const { stdout } = await run('ps', ['-axwwo', 'pid=,ppid=,command=']);
+  const rows = stdout.split('\n').map(row => row.trim().split(/\s+/));
+  return Number(rows.find(([, parent, command, first]) => Number(parent) === chrome.pid && /\/cursorious$/.test(command) && /^chrome-extension:/.test(first))?.[0]);
+}
+const endBridge = async () => end(await until('the bridge', bridge), 'SIGKILL');
 
 async function finish(error) {
   if (isEnding) return;
@@ -256,7 +282,7 @@ async function finish(error) {
     return until('Chrome is killed', isOver, 1000);
   }).catch(() => {});
   ok('no process and no folder is left', isOver() && remove(), all.filter(isAlive));
-  console.log(`${name}: ${failed} failed, ${((Date.now() - started) / 1000).toFixed(1)} s`);
+  if (names.length > 1) console.log(`all: ${failed} failed, ${((Date.now() - started) / 1000).toFixed(1)} s`);
   if (isLocked) console.log('NOT MEASURED: whether Chrome comes to the front, as the screen is locked');
   process.exit(failed ? 1 : isLocked ? 2 : 0);
 }
@@ -282,7 +308,7 @@ chrome.stdio[4].setEncoding('utf8').on('data', data => {
 const dialogs = [];
 async function devtools(method, params = {}, sessionId) {
   const id = ++calls;
-  const answer = new Promise(done => waiting.set(id, done));
+  const answer = new Promise(done => waiting.set(id, Object.assign(done, { what: [method, params.expression?.slice(0, 200)] })));
   chrome.stdio[3].write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
   const { result, error } = await answer;
   if (error) throw new Error(`${method}: ${error.message}`);
@@ -296,17 +322,40 @@ async function evaluate(expression, session) {
 }
 const connectTo = async targetId => (await devtools('Target.attachToTarget', { targetId, flatten: true })).sessionId;
 
-async function begin() {
-  await until('the page of the user', () => hits.length, 15_000);
+/** Chrome and its window stay. */
+async function endTest() {
+  await devtools('Extensions.uninstall', { id: EXTENSION });
+  await endApplication();
+  for (const one of [hits, dialogs]) one.length = 0;
+  fs.rmSync(downloads, { recursive: true, force: true });
+}
+async function begin(isReal) {
+  await beginApplication(isReal);
   const { id } = await devtools('Extensions.loadUnpacked', { path: path.join(root, 'extension') });
   if (id !== EXTENSION) throw new Error(`the extension has the id ${id}`);
-  const worker = await until('the service worker', async () => {
+  // At first there is no `chrome` in it.
+  const session = await until('the service worker', async () => {
     const { targetInfos } = await devtools('Target.getTargets');
-    return targetInfos.find(t => t.type === 'service_worker' && t.url.includes(id));
-  });
-  const session = await connectTo(worker.targetId);
+    const worker = targetInfos.find(t => t.type === 'service_worker' && t.url.includes(id));
+    const one = worker && (await connectTo(worker.targetId).catch(() => null));
+    const runs = one && evaluate('chrome.tabs.query({}).then(() => true)', one).catch(() => false);
+    return (await Promise.race([runs, sleep(3000)])) && one;
+  }, 15_000);
   /** In the service worker, past the application. */
   const inWorker = expression => evaluate(expression, session);
+  // The tabs of the last test go, and the window stays.
+  const url = `${site}/user.html`;
+  const pagesNow = async () => (await devtools('Target.getTargets')).targetInfos.filter(one => one.type === 'page').map(one => one.targetId);
+  const old = await pagesNow();
+  const [window] = await inWorker('chrome.windows.getAll({ windowTypes: ["normal"] }).then(all => all.map(w => w.id))');
+  const user = {
+    tab: await inWorker(window ? `chrome.tabs.create({ windowId: ${window}, url: '${url}', active: true }).then(t => t.id)`
+      : `chrome.windows.create({ url: '${url}', focused: false, width: 900, height: 650 }).then(w => w.tabs[0].id)`),
+  };
+  // This way Chrome does not ask about text that is not saved.
+  for (const targetId of old) await devtools('Target.closeTarget', { targetId }).catch(() => {});
+  await until('the old tabs are closed', async () => (await pagesNow()).every(one => !old.includes(one)), 10_000);
+  await until('the page of the user', () => hits.length, 15_000);
   if (isReal) {
     agent.say(['“Google Chrome”', true]);
     await until('the application knows the tabs', async () => (await agent.call('look', { tab: 'list' })).tabs?.length);
@@ -314,7 +363,6 @@ async function begin() {
   } else await until('hello', () => app.events('hello').length);
   // Never into the folder of the user.
   await devtools('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
-  const user = { tab: await inWorker('chrome.tabs.query({ active: true }).then(tabs => tabs[0].id)') };
   await giveBack();
 
   /** A page as its own scripts see it, also while nothing of ours is attached. */
@@ -391,4 +439,39 @@ async function begin() {
   };
 }
 
-begin().then(test).then(() => finish(), finish);
+// Is it in front while it starts?
+let isStarting = true;
+const starting = (async () => {
+  const seen = { inFront: 0, looks: 0 };
+  while (isStarting) {
+    seen.looks++;
+    if ((await inFront()).pid === chrome.pid) seen.inFront++;
+  }
+  return seen;
+})();
+for (const { name, test, isReal } of tests) {
+  const [began, before] = [Date.now(), failed];
+  if (names.length > 1) console.log(`--- ${name}`);
+  let late;
+  const tooLate = new Promise((_, fail) => (late = setTimeout(() => {
+    fail(new Error(`${name} is not done after ${LIMIT / 1000} s. Waiting for ${JSON.stringify([...waiting.values()].map(one => one.what))}`));
+  }, LIMIT)));
+  try {
+    const t = await Promise.race([begin(isReal), tooLate]);
+    if (isStarting) {
+      isStarting = false;
+      console.log(`       while it started: ${JSON.stringify(await starting)}`);
+    }
+    await Promise.race([test(t).catch(error => ok(error.message ?? String(error), false)), tooLate]);
+    await Promise.race([endTest(), tooLate]);
+  } catch (error) {
+    // One that is still running would disturb the next one.
+    ok(error.message ?? String(error), false);
+    if (name !== names.at(-1)) console.log(`NOT RUN: what comes after ${name}`);
+    break;
+  } finally {
+    clearTimeout(late);
+    console.log(`${name}: ${failed - before} failed, ${((Date.now() - began) / 1000).toFixed(1)} s`);
+  }
+}
+await finish();

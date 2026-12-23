@@ -69,7 +69,7 @@ export default async t => {
   let failedAfter = null, was;
   const ended = await during('Leave', 'half', async () => {
     was = await status();
-    endBridge();
+    await endBridge();
     const at = Date.now();
     await until('the request fails', async () => (await status()) === 'complete', 3000).catch(() => {});
     failedAfter = Date.now() - at;
