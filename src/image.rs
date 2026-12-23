@@ -4,11 +4,12 @@
 //! is recognized by macOS itself, on this Mac.
 use crate::{ax, stop, turkish};
 use block2::RcBlock;
-use objc2::{rc::Retained, AllocAnyThread, ClassType};
+use objc2::{rc::Retained, runtime::NSObjectProtocol, sel, AllocAnyThread, ClassType};
 use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
-use objc2_core_foundation::{CFRetained, Type};
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize, Type};
 use objc2_core_graphics::{
-    CGDataProvider, CGImage, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGDataProvider,
+    CGImage, CGImageAlphaInfo, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
 };
 use objc2_foundation::{
     ns_string, NSArray, NSDataBase64EncodingOptions, NSDictionary, NSError, NSPoint, NSRect,
@@ -51,13 +52,56 @@ pub struct Picture {
     pub scale: f64,
 }
 
-pub fn take(pid: i32, ticket: u64) -> Result<Picture, String> {
-    let (shot, scale) = shoot(pid, 1.0)?;
+/// `pages`: only these parts of the screen may be seen, and no other window.
+pub fn take(pid: i32, ticket: u64, pages: Option<&[ax::Rect]>) -> Result<Picture, String> {
+    let (mut shot, scale) = shoot(pid, 1.0, pages.is_some())?;
+    if let Some(pages) = pages {
+        let window = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
+        let parts: Vec<ax::Rect> = pages.iter().map(|r| part(r, &window, scale)).collect();
+        shot = Shot(only(&shot.0, &parts).ok_or("The picture could not be painted over.")?);
+    }
     let data = encode(&shot.0).ok_or("The picture could not be encoded.")?;
     if stop::count() != ticket {
         return Err("Stopped by the user.".into());
     }
     Ok(Picture { data, scale })
+}
+
+/// Where a part of the screen is in the picture of a window, in its pixels. One that
+/// it covers only partly does not count.
+fn part(rect: &ax::Rect, window: &ax::Rect, scale: f64) -> ax::Rect {
+    let (x, y) = (
+        ((rect.x - window.x) * scale).ceil(),
+        ((rect.y - window.y) * scale).ceil(),
+    );
+    ax::Rect {
+        x,
+        y,
+        w: (((rect.x + rect.w - window.x) * scale).floor() - x).max(0.0),
+        h: (((rect.y + rect.h - window.y) * scale).floor() - y).max(0.0),
+    }
+}
+
+/// The picture with everything painted over but these parts. It keeps its size, so
+/// that points in it stay right.
+fn only(image: &CGImage, parts: &[ax::Rect]) -> Option<CFRetained<CGImage>> {
+    let (w, h) = (CGImage::width(Some(image)), CGImage::height(Some(image)));
+    let space = CGColorSpace::new_device_rgb()?;
+    let alpha = CGImageAlphaInfo::PremultipliedLast.0;
+    let context =
+        unsafe { CGBitmapContextCreate(std::ptr::null_mut(), w, h, 8, 0, Some(&space), alpha) }?;
+    let whole = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64));
+    CGContext::set_gray_fill_color(Some(&context), 0.5, 1.0);
+    CGContext::fill_rect(Some(&context), whole);
+    for r in parts.iter().filter(|r| r.w > 0.0 && r.h > 0.0) {
+        // It counts from the bottom.
+        let origin = CGPoint::new(r.x, h as f64 - r.y - r.h);
+        CGContext::save_g_state(Some(&context));
+        CGContext::clip_to_rect(Some(&context), CGRect::new(origin, CGSize::new(r.w, r.h)));
+        CGContext::draw_image(Some(&context), whole, Some(image));
+        CGContext::restore_g_state(Some(&context));
+    }
+    CGBitmapContextCreateImage(Some(&context))
 }
 
 /// The texts in the window and where they are on the screen. With `settled` it
@@ -69,7 +113,7 @@ pub fn read(pid: i32, settled: bool) -> Result<Vec<(String, ax::Rect)>, String> 
     let rect = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
     // Small letters are recognized better in a larger picture.
     let look = || {
-        let (shot, _) = shoot(pid, 2.0)?;
+        let (shot, _) = shoot(pid, 2.0, false)?;
         Ok::<_, String>((fingerprint(&shot.0), shot))
     };
     let (mut print, mut shot) = look()?;
@@ -109,8 +153,9 @@ struct Shot(CFRetained<CGImage>);
 unsafe impl Send for Shot {}
 
 /// Takes a picture. With `zoom` 1 it has a pixel per point, unless the window is
-/// large. Also returns the scale that was used.
-fn shoot(pid: i32, zoom: f64) -> Result<(Shot, f64), String> {
+/// large. Also returns the scale that was used. `alone`: no other window of the
+/// application may be in it, such as a preview of a tab.
+fn shoot(pid: i32, zoom: f64, alone: bool) -> Result<(Shot, f64), String> {
     if !enabled() {
         return Err(
             "Window pictures are switched off. The user can allow them in the Cursorious menu."
@@ -121,12 +166,25 @@ fn shoot(pid: i32, zoom: f64) -> Result<(Shot, f64), String> {
         return Err("Cursorious has no Screen Recording permission. The user can allow it in System Settings > Privacy & Security, then restart Cursorious.".into());
     }
     let rect = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
-    let others = ax::others(pid);
+    let number = ax::window_number(pid).filter(|_| alone);
+    if alone && number.is_none() {
+        return Err(ax::no_window(pid));
+    }
+    let others = match alone {
+        true => vec![],
+        false => ax::others(pid),
+    };
     let scale = (MAX_SIDE / rect.w.max(rect.h)).min(1.0) * zoom;
     let (send, receive) = channel();
     let found = RcBlock::new(move |content: *mut SCShareableContent, _: *mut NSError| {
         let started = match unsafe { Retained::retain(content) } {
-            Some(content) => capture(&content, pid, &others, (rect, scale), send.clone()),
+            Some(content) => capture(
+                &content,
+                pid,
+                (number, &others),
+                (rect, scale),
+                send.clone(),
+            ),
             None => Err("macOS did not allow the picture.".to_string()),
         };
         if let Err(e) = started {
@@ -143,7 +201,8 @@ fn shoot(pid: i32, zoom: f64) -> Result<(Shot, f64), String> {
 fn capture(
     content: &SCShareableContent,
     pid: i32,
-    others: &[u32],
+    // Only this window, or all but these.
+    (number, others): (Option<u32>, &[u32]),
     (rect, scale): (ax::Rect, f64),
     send: Sender<Result<Shot, String>>,
 ) -> Result<(), String> {
@@ -169,14 +228,31 @@ fn capture(
             .iter()
             .filter(|w| others.contains(&w.windowID()))
             .collect();
-        let filter = SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
-            SCContentFilter::alloc(),
-            &display,
-            &NSArray::from_retained_slice(&[app]),
-            &NSArray::from_retained_slice(&hidden),
-        );
-        let origin = display.frame().origin;
         let config = SCStreamConfiguration::new();
+        let filter = match number {
+            None => SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
+                SCContentFilter::alloc(),
+                &display,
+                &NSArray::from_retained_slice(&[app]),
+                &NSArray::from_retained_slice(&hidden),
+            ),
+            Some(number) => {
+                let windows = content.windows();
+                let window = windows.iter().find(|w| w.windowID() == number);
+                let window = window.ok_or("The window is not on the screen.")?;
+                // Its bubbles and previews are windows that belong to it.
+                if !config.respondsToSelector(sel!(setIncludeChildWindows:)) {
+                    return Err("A picture of Chrome needs macOS 14.2 or later.".into());
+                }
+                config.setIncludeChildWindows(false);
+                SCContentFilter::initWithDisplay_includingWindows(
+                    SCContentFilter::alloc(),
+                    &display,
+                    &NSArray::from_retained_slice(&[window]),
+                )
+            }
+        };
+        let origin = display.frame().origin;
         config.setSourceRect(NSRect::new(
             NSPoint::new(rect.x - origin.x, rect.y - origin.y),
             NSSize::new(rect.w, rect.h),
@@ -256,6 +332,78 @@ mod tests {
     #[test]
     fn pictures_are_off_until_the_user_switches_them_on() {
         assert!(!enabled());
-        assert!(take(1, stop::count()).is_err_and(|e| e.contains("switched off")));
+        assert!(take(1, stop::count(), None).is_err_and(|e| e.contains("switched off")));
+    }
+
+    /// A picture whose every pixel tells where it is.
+    fn sample(w: usize, h: usize) -> CFRetained<CGImage> {
+        let space = CGColorSpace::new_device_rgb().unwrap();
+        let mut data: Vec<u8> = (0..w * h)
+            .flat_map(|i| [(i % w) as u8, (i / w) as u8, 200, 255])
+            .collect();
+        let alpha = CGImageAlphaInfo::PremultipliedLast.0;
+        let context = unsafe {
+            CGBitmapContextCreate(
+                data.as_mut_ptr().cast(),
+                w,
+                h,
+                8,
+                w * 4,
+                Some(&space),
+                alpha,
+            )
+        };
+        CGBitmapContextCreateImage(context.as_deref()).unwrap()
+    }
+    fn pixels(image: &CGImage) -> Vec<[u8; 4]> {
+        let data = CGDataProvider::data(CGImage::data_provider(Some(image)).as_deref()).unwrap();
+        let bytes = unsafe { data.as_bytes_unchecked() };
+        let (w, row) = (
+            CGImage::width(Some(image)),
+            CGImage::bytes_per_row(Some(image)),
+        );
+        let rows = bytes.chunks(row).map(|r| &r[..w * 4]);
+        rows.flat_map(|r| r.chunks(4).map(|p| p.try_into().unwrap()))
+            .collect()
+    }
+    #[test]
+    fn everything_but_the_pages_is_painted_over() {
+        let (w, h) = (80, 60);
+        let whole = sample(w, h);
+        assert_eq!(pixels(&whole)[w * 7 + 5], [5, 7, 200, 255]);
+        // Two pages side by side, below the tabs and the bars.
+        let parts = [(0.0, 20.0, 30.0, 40.0), (40.0, 20.0, 100.0, 30.0)];
+        let parts = parts.map(|(x, y, w, h)| ax::Rect { x, y, w, h });
+        let painted = only(&whole, &parts).unwrap();
+        let size = (
+            CGImage::width(Some(&painted)),
+            CGImage::height(Some(&painted)),
+        );
+        assert_eq!(size, (w, h));
+        for (i, pixel) in pixels(&painted).into_iter().enumerate() {
+            let (x, y) = (i % w, i / w);
+            let is_page = y >= 20 && (x < 30 || x >= 40 && y < 50);
+            match is_page {
+                true => assert_eq!(pixel, [x as u8, y as u8, 200, 255], "{x} {y}"),
+                false => assert!(pixel[0] == pixel[2] && pixel[3] == 255, "{x} {y} {pixel:?}"),
+            }
+        }
+        let nothing = pixels(&only(&whole, &[]).unwrap());
+        assert!(nothing.iter().all(|p| *p == nothing[0]));
+        // Half a pixel at the edge of a page also shows what is beside it.
+        let window = ax::Rect {
+            x: 10.0,
+            y: 10.0,
+            w: 200.0,
+            h: 200.0,
+        };
+        let page = ax::Rect {
+            x: 10.0,
+            y: 31.0,
+            w: 200.0,
+            h: 100.0,
+        };
+        let page = part(&page, &window, 0.5);
+        assert_eq!((page.x, page.y, page.w, page.h), (0.0, 11.0, 100.0, 49.0));
     }
 }

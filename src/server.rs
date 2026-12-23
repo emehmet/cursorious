@@ -122,7 +122,7 @@ fn tools() -> Value {
         json!({"type":"string","description":"Name of the application, for example Calculator"});
     let window = json!({"type":"string","description":"Title of the window to work with, as listed under windows when there are several, in the order they were opened. Add #2 for the second with the same title. Without it, the front window of the application. Send it with every call."});
     let positions = json!({"type":"boolean","description":"Also return the center of every text and control as [label, x, y], and of every area as [name, x, y, width, height]"});
-    let image = json!({"type":"boolean","description":"Also return a picture of the window. Only for applications that list no useful controls, or for something drawn such as an icon or a tooltip. The user has to switch this on. Picture pixels divided by image_scale are window points."});
+    let image = json!({"type":"boolean","description":"Also return a picture of the window. Only for applications that list no useful controls, or for something drawn such as an icon or a tooltip. The user has to switch this on. In Google Chrome everything but the page is painted over. Picture pixels divided by image_scale are window points."});
     let look_tab = json!({"type":"string","description":"Only for Google Chrome: work with one tab instead of a window. The user goes on in their own tab meanwhile, and the tab does not come to the front. \"list\" returns the tabs that show a web page as [number, site], with the title where the user has allowed the site. A number from the list returns what that tab shows. The user allows each site once; frames of other sites are only named under frames_not_read. Without window and image."});
     let do_tab = json!({"type":"string","description":"Only for Google Chrome: \"new\" opens the address in \"url\" in a new tab behind the user's, and returns its number and what it shows. Steps in a tab are not available yet. Without window, open, front and image."});
     let url = json!({"type":"string","description":"The complete http or https address for \"tab\": \"new\". The user is shown it and allows each site once."});
@@ -294,7 +294,7 @@ async fn allow_window(
         autoreleasepool(|_| {
             let chosen = window.map(|name| hands::choose_window(pid, &name, acts));
             let _chosen = chosen.transpose()?;
-            let view = hands::view(pid, acts);
+            let view = hands::view(pid)?;
             if view.asks && view.pages.is_empty() {
                 return Err(window::QUESTION.into());
             }
@@ -513,6 +513,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     if is_chrome {
         allow_window(state, told, &app, window.clone(), steps.is_some(), ticket).await?;
     }
+    let mut covered = false;
     if let Some(steps) = &steps {
         let text_focused = {
             let pid = app.pid;
@@ -524,6 +525,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                 // That window may have its focus elsewhere.
                 || window.is_some()
         };
+        covered = text_focused;
         let risky = policy::risky_steps(steps, text_focused);
         if !allow_all && !risky.is_empty() {
             let mut list = risky.join("\n");
@@ -637,7 +639,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             let mut result = match steps {
                 None => hands::look(pid, positions, Instant::now(), pages),
                 Some(steps) => {
-                    let web: Option<(_, window::Asks)> = pages.map(|pages| (pages, &asks as _));
+                    let web = pages.map(|pages| (pages, &asks as window::Asks, covered));
                     hands::run(pid, &steps, positions, front, receivers, ticket, web)
                 }
             }?;

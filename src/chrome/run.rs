@@ -166,6 +166,17 @@ pub(super) fn action_question(app: &str, name: &str, turkish: bool) -> (String, 
     };
     (action_header(app, turkish), message)
 }
+/// Return may send what a field holds.
+pub(super) fn return_question(app: &str, name: &str, turkish: bool) -> (String, String) {
+    let name = quoted(name, 160);
+    let message = match (name.is_empty(), turkish) {
+        (true, true) => "Bir yazı alanında Return tuşuna basılacak".into(),
+        (true, false) => "press return in a text field".into(),
+        (false, true) => format!("“{name}” alanında Return tuşuna basılacak"),
+        (false, false) => format!("press return in “{name}”"),
+    };
+    (action_header(app, turkish), message)
+}
 pub fn action_header(app: &str, turkish: bool) -> String {
     match turkish {
         true => format!("“{app}” içinde bu yapılsın mı?"),
