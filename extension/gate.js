@@ -173,7 +173,13 @@ export function gate(dom, hold) {
     // The guard asks the page with one of its own, and stops the one of Chrome after this.
     if (!event.isTrusted) return;
     left = null;
-    setTimeout(() => (left = performance.now()));
+    // After all others that listen. A timer would take a second in a hidden tab.
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      left = performance.now();
+      port1.close();
+    };
+    port2.postMessage(null);
     const input = inputs.at(-1);
     if (!input || input.to !== Infinity || input.isRight !== undefined) return;
     input.isLeft = true;

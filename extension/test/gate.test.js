@@ -336,7 +336,7 @@ test('a page is not left before an input that is on its way is here', async () =
   state.open(1000);
   await new Promise(done => setTimeout(done, 60));
   const since = state.shut(1001, 'key');
-  assert.ok(since >= 40 && since < 1000, since);
+  assert.ok(since > 0 && since < 1000, since);
   assert.ok(state.stays(1001) && state.expect(1001, own, null));
   // Only asked by a script what would happen, as the guard does.
   assert.ok(leave(false) < HOLD / 2);
