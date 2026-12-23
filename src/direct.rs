@@ -368,7 +368,7 @@ impl Target {
         at: (f64, f64),
         count: i64,
         gtk: bool,
-        go_on: impl Fn() -> Result<(), String>,
+        go_on: impl Fn(i64) -> Result<(), String>,
     ) -> Result<(), String> {
         let _active = self.activate(false)?;
         let gesture = self.prime(at)?;
@@ -458,16 +458,16 @@ impl Target {
     }
 }
 
-/// Presses and releases a button. `go_on` comes right before every press, `rest` is how
-/// long to wait after that one.
+/// Presses and releases a button. `go_on` comes right before every press and gets its
+/// number, `rest` is how long to wait after that one.
 pub fn presses(
     count: i64,
-    mut go_on: impl FnMut() -> Result<(), String>,
+    mut go_on: impl FnMut(i64) -> Result<(), String>,
     send: impl Fn(bool, i64) -> Result<(), String>,
     rest: impl Fn(i64) -> u64,
 ) -> Result<(), String> {
     for n in 1..=count {
-        go_on()?;
+        go_on(n)?;
         send(true, n)?;
         pause(12);
         send(false, n)?;
@@ -487,15 +487,16 @@ mod tests {
             Ok(())
         };
         // The first press opens a frame of another site there.
-        let go_on = || match sent.borrow().is_empty() {
+        let go_on = |n| match sent.borrow().is_empty() {
             true => Ok(()),
-            false => Err("a frame".to_string()),
+            false => Err(format!("a frame before press {n}")),
         };
-        assert_eq!(presses(2, go_on, send, |_| 0), Err("a frame".into()));
+        let error = presses(2, go_on, send, |_| 0).unwrap_err();
+        assert_eq!(error, "a frame before press 2");
         assert_eq!(sent.take(), [(true, 1), (false, 1)]);
-        assert!(presses(2, || Err("a frame".into()), send, |_| 0).is_err());
+        assert!(presses(2, |_| Err("a frame".into()), send, |_| 0).is_err());
         assert_eq!(sent.take(), []);
-        presses(2, || Ok(()), send, |_| 0).unwrap();
+        presses(2, |_| Ok(()), send, |_| 0).unwrap();
         assert_eq!(sent.take(), [(true, 1), (false, 1), (true, 2), (false, 2)]);
     }
     #[test]

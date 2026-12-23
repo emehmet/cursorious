@@ -1241,6 +1241,15 @@ const LEFT: &str =
     "Another application has taken the keyboard meanwhile. The rest of this step was not sent.";
 
 /// Whether the call with this number may go on.
+/// Comes before the reason why the second press of a double click was not sent.
+const HALF: &str = "The first click was sent, the second one was not. ";
+
+/// What an error becomes when another page has come, of which nothing is told.
+fn instead(error: &str, why: &str) -> String {
+    let half = if error.starts_with(HALF) { HALF } else { "" };
+    format!("{half}{why}")
+}
+
 fn check(ticket: u64) -> Result<(), String> {
     stop::keep_awake();
     if stop::count() != ticket {
@@ -1575,15 +1584,23 @@ impl<'a> Hands<'a> {
             true => mouse::press(spot.at(), n),
             false => mouse::release(spot.at(), n),
         };
-        direct::presses(count, || self.may_press(at), send, |_| 30)
+        direct::presses(count, |n| self.may_press(at, n), send, |_| 30)
     }
     /// Right before the button of the real pointer goes down. A page may have opened a
     /// frame there since it was looked at.
-    fn may_press(&mut self, at: (f64, f64)) -> Result<(), String> {
-        self.page_point(at)?;
-        self.front()?;
+    fn may_press(&mut self, at: (f64, f64), n: i64) -> Result<(), String> {
+        let looked = self.page_point(at).and_then(|_| self.front().map(drop));
+        looked.map_err(|e| self.refused(n, e))?;
         self.sent = true;
         Ok(())
+    }
+    /// The errors of a page say that nothing was sent. Before the second press of a
+    /// double click that is no longer true.
+    fn refused(&self, n: i64, error: String) -> String {
+        match n > 1 && self.web.is_some() {
+            true => HALF.to_string() + &error.replace("othing was sent", "othing more was sent"),
+            false => error,
+        }
     }
 
     /// A click that goes right to the window, whatever lies above it.
@@ -1648,8 +1665,13 @@ impl<'a> Hands<'a> {
         if takes_direct(self.pid) {
             show::point(self.pid, at, true);
             self.sent = true;
-            // A frame may have opened there meanwhile, or the user has stopped.
-            let go_on = || self.page_point(at).map(drop);
+            // A frame may have opened there meanwhile, or the user has stopped. No test
+            // notices when this look is missing, as it takes a window of another
+            // application. Then a click reaches a frame that opens within 150 ms.
+            let go_on = |n| {
+                let looked = self.page_point(at).map(drop);
+                looked.map_err(|e| self.refused(n, e))
+            };
             return target.click(spot.at(), count, self.blind, go_on);
         }
         // LibreOffice confirms a press and ignores it.
@@ -1703,6 +1725,8 @@ impl<'a> Hands<'a> {
         if self.real || !is_chromium(self.pid) || !ax::is_covered(self.pid) {
             return Ok(None);
         }
+        // No test notices when this is `false`, as it takes a covered window of Chrome. Then
+        // points and keys are refused where the only free place is low on the screen.
         let glimpse = ax::glimpse(self.pid, self.web.is_some());
         if glimpse.is_some() {
             self.pause(ms(250))?;
@@ -1783,7 +1807,7 @@ impl<'a> Hands<'a> {
         show::path(path);
         self.go(&spots[0])?;
         sleep(ms(15));
-        self.may_press(spots[0].at())?;
+        self.may_press(spots[0].at(), 1)?;
         mouse::press(spots[0].at(), 1)?;
         sleep(ms(15));
         let mut last = spots[0].at();
@@ -2962,7 +2986,8 @@ pub fn run(
             if let Some(title) = unclear(pid).filter(|_| !real && passive(step)) {
                 e = format!("{e} {}", is_unclear(&title));
             }
-            let e = format!("Step {} of {} failed: {e}", i + 1, steps.len());
+            let error = e;
+            let e = format!("Step {} of {} failed: {error}", i + 1, steps.len());
             if stop::count() != ticket {
                 return Err(e);
             }
@@ -2970,6 +2995,7 @@ pub fn run(
             ax::forget_closed(pid);
             if let Some(Err(why)) = hands.web.as_ref().map(|web| web.page()) {
                 // Nothing is told of a page that has come instead.
+                let why = instead(&error, &why);
                 return Err(format!("Step {} of {} failed: {why}", i + 1, steps.len()));
             }
             let now = settled(pid, pages).map(|w| report(&w));
@@ -3317,11 +3343,37 @@ mod tests {
         with_focus(shop(), &|_| panic!("asked"), &at, |hands| {
             hands.page_point((50.0, 50.0)).unwrap();
             // This process never comes to the front, so nothing is sent here.
-            let error = hands.may_press((50.0, 50.0)).unwrap_err();
+            let error = hands.may_press((50.0, 50.0), 1).unwrap_err();
             assert!(error != window::FRAME && !hands.sent);
             has_frame.set(true);
-            assert_eq!(hands.may_press((50.0, 50.0)).unwrap_err(), window::FRAME);
+            let error = hands.may_press((50.0, 50.0), 1).unwrap_err();
+            assert_eq!(error, window::FRAME);
         });
+    }
+
+    #[test]
+    fn a_refusal_before_the_second_press_tells_that_the_first_was_sent() {
+        let frame = || {
+            let mut there = control("AXGroup", "", None);
+            there.around.insert(0, Some("https://bank.example/".into()));
+            Some(there)
+        };
+        with_focus(shop(), &|_| panic!("asked"), &frame, |hands| {
+            let error = hands.may_press((50.0, 50.0), 2).unwrap_err();
+            assert!(error.starts_with(HALF), "{error}");
+            assert!(error.contains("so nothing more was sent."), "{error}");
+            // Outside of the web the text stays as it is.
+            hands.web.take();
+            assert_eq!(
+                hands.refused(2, "Nothing was sent.".into()),
+                "Nothing was sent."
+            );
+        });
+        assert_eq!(
+            instead(HALF, "Another site."),
+            format!("{HALF}Another site.")
+        );
+        assert_eq!(instead("It broke.", "Another site."), "Another site.");
     }
 
     #[test]
