@@ -35,6 +35,8 @@ pub const FILL_FIRST: &str = "Nothing was sent. Fill the address first, in the s
 pub const NOT_FILLED: &str = "The address bar did not take exactly this text, so it cannot be opened. Fill it again, with the whole address or the words to search for.";
 pub const DRAG: &str = "Nothing was sent. In Chrome a drag has to begin, stay and end in the same page, as Chrome opens what is dropped on its tabs and bars.";
 pub const OUT_OF_SIGHT: &str = "This window is hidden or minimized and does not tell which page it shows, so the user could not be asked about the site. Ask the user to show the window, then call again.";
+const MESSAGE: &str =
+    "That belongs to a message of Chrome itself, which is left to the user, so nothing was sent.";
 const UNKNOWN: &str =
     "It could not be checked which page that belongs to, so nothing was sent. Press a control by name.";
 const MOVED_FOCUS: &str = "The keyboard has gone to something else meanwhile, so the key was not sent. Look again before going on.";
@@ -254,19 +256,70 @@ pub trait Node: Clone {
     /// Of a page or a frame.
     fn address(&self) -> Option<String>;
     fn inner(&self) -> Vec<Self>;
+    /// Where it is on the screen.
+    fn place(&self) -> Option<Rect>;
 }
 
+const DIALOG: &str = "AXApplicationDialog";
+const ALERT: &str = "AXApplicationAlertDialog";
 /// Questions of a page and of Chrome about it, such as `confirm()` or the one for
-/// notifications. What a page draws itself is inside of it.
-///
-/// Not measured, as Chrome calls them a dialog and an alert dialog itself, and its
-/// ui/accessibility/platform/ax_platform_node_cocoa.mm makes these of them.
-fn is_question(node: &impl Node, role: &str) -> bool {
+/// notifications. What a page draws itself is inside of it. Measured, but infobars and
+/// other messages look the same, see `is_infobars` and `only_tells`.
+pub fn is_question(node: &impl Node, role: &str) -> bool {
     matches!(role, "AXGroup" | "AXWindow" | "AXUnknown")
-        && matches!(
-            &*node.subrole(),
-            "AXApplicationDialog" | "AXApplicationAlertDialog"
-        )
+        && [DIALOG, ALERT].contains(&&*node.subrole())
+}
+
+/// What may hold the infobars, such as the one that an extension is debugging the
+/// browser. They wait for no answer. Measured: a group of Chrome with nothing but alert
+/// dialogs in it, which no question stands in. See also `are_above`.
+fn is_infobars<N: Node>(node: &N, role: &str) -> bool {
+    let is_bar = |n: &N| n.role() == "AXGroup" && n.subrole() == ALERT;
+    role == "AXGroup" && node.subrole() == "AXApplicationGroup" && {
+        let inner = node.inner();
+        !inner.is_empty() && inner.iter().all(is_bar)
+    }
+}
+/// Infobars are as wide as a page and end where it begins. Questions lie over it.
+fn are_above<N: Node>(bars: &N, pages: &[N]) -> bool {
+    const NEAR: f64 = 2.0;
+    let Some(bars) = bars.place() else {
+        return false;
+    };
+    let end = bars.y + bars.h;
+    let pages: Vec<Rect> = pages.iter().filter_map(Node::place).collect();
+    let is_next = |p: &Rect| {
+        (p.y - end).abs() <= NEAR && bars.x <= p.x + NEAR && bars.x + bars.w >= p.x + p.w - NEAR
+    };
+    let inner = Rect {
+        h: bars.h - NEAR,
+        ..bars
+    };
+    pages.iter().any(is_next) && !pages.iter().any(|p| p.overlaps(&inner))
+}
+/// Whether a dialog of Chrome waits for no answer, such as the bubble after a download.
+/// Whatever is not known to be only text or a picture counts as something to answer, and
+/// so does one that has not said anything yet.
+fn only_tells(dialog: &impl Node) -> bool {
+    if dialog.subrole() != DIALOG {
+        return false;
+    }
+    let mut queue = std::collections::VecDeque::from(dialog.inner());
+    let (mut seen, mut tells) = (0, false);
+    while let Some(node) = queue.pop_front() {
+        let role = node.role();
+        seen += 1;
+        tells |= role == "AXStaticText";
+        let is_plain = matches!(
+            &*role,
+            "AXGroup" | "AXStaticText" | "AXHeading" | "AXImage" | "AXProgressIndicator"
+        );
+        if !is_plain || seen >= MOST || is_question(&node, &role) {
+            return false;
+        }
+        queue.extend(node.inner());
+    }
+    tells
 }
 
 /// What a window shows, without anything of the pages themselves.
@@ -338,6 +391,7 @@ const MOST: usize = 600;
 /// into pages, bars and tabs, so it stays quick however large they are.
 fn survey<N: Node>(windows: Vec<N>) -> View {
     let (mut view, mut pages) = (View::default(), Vec::new());
+    let mut infobars = Vec::new();
     for (i, window) in windows.into_iter().enumerate() {
         // A question inside of another browser window is one of the page there.
         let deepest = match i > 0 && window.subrole() == STANDARD {
@@ -357,18 +411,23 @@ fn survey<N: Node>(windows: Vec<N>) -> View {
             if role == "AXWebArea" {
                 pages.push((node.address(), node));
             } else if is_question(&node, &role) {
-                view.asks = true;
+                view.asks |= !only_tells(&node);
+            } else if i == 0 && is_infobars(&node, &role) {
+                infobars.push(node);
             } else if !matches!(&*role, "AXToolbar" | "AXTabGroup" | "AXList") && depth < deepest {
                 queue.extend(node.inner().into_iter().map(|n| (n, depth + 1)));
             }
         }
         if i == 0 {
+            pages.retain(|(address, _)| {
+                !matches!(address.as_deref().map(shown), Some(Shown::Suggestions))
+            });
+            let all: Vec<N> = pages.iter().map(|(_, page)| page.clone()).collect();
+            view.asks |= infobars.drain(..).any(|bars| !are_above(&bars, &all));
             for (address, page) in pages.drain(..) {
-                if !matches!(address.as_deref().map(shown), Some(Shown::Suggestions)) {
-                    // One that changes meanwhile counts as unknown.
-                    let same = page.address() == address;
-                    view.pages.push(address.filter(|_| same));
-                }
+                // One that changes meanwhile counts as unknown.
+                let same = page.address() == address;
+                view.pages.push(address.filter(|_| same));
             }
         }
         pages.clear();
@@ -415,7 +474,11 @@ pub struct Filter<'a, N> {
     refused: Vec<Option<String>>,
     /// Their site and themselves.
     pub frames: Vec<(String, N)>,
-    pub asks: bool,
+    asks: bool,
+    /// What may be the infobars. Whether it is, is only known with all pages.
+    infobars: Vec<N>,
+    /// All pages, also those that may not be read.
+    shown: Vec<N>,
     /// The pages themselves, without frames.
     pub tops: Vec<N>,
     /// What may be the suggestions of the address bar.
@@ -431,6 +494,8 @@ impl<'a, N: Node> Filter<'a, N> {
             refused: vec![],
             frames: vec![],
             asks: false,
+            infobars: vec![],
+            shown: vec![],
             tops: vec![],
             lists: vec![],
             new_tab: false,
@@ -453,12 +518,19 @@ impl<'a, N: Node> Filter<'a, N> {
                 return Err(());
             }
             if !in_page && is_question(&node, role) {
-                self.asks = true;
+                self.asks |= !only_tells(&node);
+                return Err(());
+            }
+            if !in_page && is_infobars(&node, role) {
+                self.infobars.push(node);
                 return Err(());
             }
             return Ok((node, in_page));
         };
         let kind = address.as_deref().map(shown);
+        if !in_page && !matches!(kind, Some(Shown::Suggestions)) {
+            self.shown.push(node.clone());
+        }
         if (self.pages)(address.as_deref()) {
             if !in_page {
                 self.tops.push(node.clone());
@@ -483,6 +555,31 @@ impl<'a, N: Node> Filter<'a, N> {
         let mut now = self.read.iter().map(Node::address);
         let left = now.find(|address| !(self.pages)(address.as_deref()))?;
         Some(refusal(left.as_deref()))
+    }
+    /// Whether a question is open. Once everything was entered.
+    pub fn asks(&self) -> bool {
+        self.asks || self.infobars.iter().any(|b| !are_above(b, &self.shown))
+    }
+    /// The texts of the infobars. Once everything was entered. Their buttons are for the
+    /// user, as one of them ends the debugging.
+    pub fn told(&self) -> Vec<N> {
+        let mut texts = Vec::new();
+        if self.asks() {
+            return texts;
+        }
+        let mut queue: std::collections::VecDeque<N> =
+            self.infobars.iter().flat_map(Node::inner).collect();
+        for _ in 0..MOST {
+            let Some(node) = queue.pop_front() else {
+                break;
+            };
+            match &*node.role() {
+                "AXStaticText" => texts.push(node),
+                "AXGroup" => queue.extend(node.inner()),
+                _ => {}
+            }
+        }
+        texts
     }
     /// No page at all, which is so for a moment while another one opens.
     pub fn is_empty(&self) -> bool {
@@ -551,6 +648,8 @@ pub struct Element {
     pub page: Option<Rect>,
     /// In a list of Chrome itself.
     pub in_list: bool,
+    /// In a message or a question of Chrome itself.
+    pub in_dialog: bool,
     /// A field of Chrome itself that is not the address bar, see `is_other_field`.
     pub is_other: bool,
     /// The name is that of a bookmark.
@@ -896,6 +995,9 @@ impl Web<'_> {
     }
 
     fn may_use(&self, element: &Element) -> Result<(), String> {
+        if element.in_dialog {
+            return Err(MESSAGE.into());
+        }
         let is_popup =
             |a: &Option<String>| matches!(a.as_deref().map(shown), Some(Shown::Suggestions));
         if element.in_list && element.around.is_empty() || element.around.iter().any(is_popup) {
@@ -1293,6 +1395,7 @@ mod tests {
         identifier: &'static str,
         address: Option<&'static str>,
         name: &'static str,
+        place: Option<Rect>,
         inner: Vec<Fake>,
     }
     impl Node for Fake {
@@ -1310,6 +1413,9 @@ mod tests {
         }
         fn inner(&self) -> Vec<Self> {
             self.inner.clone()
+        }
+        fn place(&self) -> Option<Rect> {
+            self.place
         }
     }
     fn node(role: &'static str, name: &'static str, inner: Vec<Fake>) -> Fake {
@@ -1560,6 +1666,178 @@ mod tests {
         assert_eq!(turn.get(), 4);
     }
 
+    fn at(x: f64, y: f64, w: f64, h: f64, node: Fake) -> Fake {
+        Fake {
+            place: Some(Rect { x, y, w, h }),
+            ..node
+        }
+    }
+    fn of(subrole: &'static str, node: Fake) -> Fake {
+        Fake { subrole, ..node }
+    }
+    /// While the extension is attached, as measured. The title is translated.
+    fn infobars() -> Fake {
+        let inside = vec![
+            node("AXStaticText", "started debugging this browser", vec![]),
+            node("AXButton", "Cancel", vec![]),
+        ];
+        let bar = of(
+            ALERT,
+            node("AXGroup", "Bilgi", vec![node("AXGroup", "", inside)]),
+        );
+        let all = node(
+            "AXGroup",
+            "Bilgiler",
+            vec![at(60.0, 241.0, 900.0, 56.0, bar)],
+        );
+        at(60.0, 241.0, 900.0, 56.0, of("AXApplicationGroup", all))
+    }
+    fn page_below() -> Fake {
+        let inside = vec![node("AXButton", "Save", vec![])];
+        at(60.0, 297.0, 900.0, 473.0, page(SHOP, inside))
+    }
+    /// Its bars and pages, and what stands beside the group of those.
+    fn with_bars(mut inside: Vec<Fake>, page: Fake) -> Fake {
+        inside.insert(
+            0,
+            node("AXGroup", "", vec![node("AXGroup", "", vec![page])]),
+        );
+        window(inside)
+    }
+
+    #[test]
+    fn an_infobar_is_no_question() {
+        let root = with_bars(vec![infobars()], page_below());
+        let view = survey_all(vec![root.clone()]);
+        assert!(!view.asks);
+        assert_eq!(view.pages, some(&[SHOP]));
+        // Its text is told, but no button, which would end the debugging.
+        let (names, filter) = read(root, &|_| true);
+        assert!(!filter.asks() && names.contains(&"Save"));
+        assert!(!names.contains(&"Cancel") && !names.contains(&"Bilgi"));
+        let told: Vec<_> = filter.told().iter().map(|n| n.name).collect();
+        assert_eq!(told, ["started debugging this browser"]);
+        // The suggestions lie over it.
+        let popup = page("chrome://omnibox-popup.top-chrome/", vec![]);
+        let popup = at(175.0, 205.0, 706.0, 170.0, popup);
+        let root = with_bars(vec![infobars(), popup], page_below());
+        assert!(!survey_all(vec![root.clone()]).asks);
+        assert!(!read(root, &|_| true).1.asks());
+    }
+
+    #[test]
+    fn a_question_stays_one_beside_an_infobar() {
+        let permission = || at(186.0, 195.0, 320.0, 178.0, dialog(ALERT));
+        for question in [permission(), at(286.0, 203.0, 448.0, 144.0, dialog(DIALOG))] {
+            let root = with_bars(vec![infobars(), question.clone()], page_below());
+            assert!(survey_all(vec![root.clone()]).asks);
+            let (names, filter) = read(root, &|_| true);
+            assert!(filter.asks() && !names.contains(&"OK"));
+            assert!(filter.told().is_empty());
+            let own = of("AXUnknown", node("AXWindow", "", vec![question]));
+            let front = with_bars(vec![infobars()], page_below());
+            assert!(survey_all(vec![front, own]).asks);
+        }
+    }
+
+    #[test]
+    fn only_a_bar_right_above_the_page_is_an_infobar() {
+        let moved = |x, y, w, h| at(x, y, w, h, infobars());
+        let mixed = |more: Fake| {
+            let mut bars = infobars();
+            bars.inner.push(more);
+            bars
+        };
+        for bars in [
+            // Over the page, narrower than it, further up, without a place.
+            moved(60.0, 260.0, 900.0, 56.0),
+            moved(186.0, 241.0, 320.0, 56.0),
+            moved(60.0, 160.0, 900.0, 56.0),
+            Fake {
+                place: None,
+                ..infobars()
+            },
+            // Not only infobars, or none that Chrome calls one.
+            mixed(dialog(DIALOG)),
+            mixed(node("AXGroup", "", vec![dialog(ALERT)])),
+            Fake {
+                subrole: "",
+                ..infobars()
+            },
+        ] {
+            let root = with_bars(vec![bars], page_below());
+            assert!(survey_all(vec![root.clone()]).asks);
+            let (names, filter) = read(root, &|_| true);
+            assert!(filter.asks() && !names.contains(&"Cancel"));
+            assert!(filter.told().is_empty());
+        }
+        // Without a page there is nothing to stand above.
+        assert!(survey_all(vec![window(vec![infobars()])]).asks);
+        // One that a page draws is a part of it, whatever it looks like.
+        let mut page = page_below();
+        page.inner.push(infobars());
+        let (names, filter) = read(with_bars(vec![], page), &|_| true);
+        assert!(names.contains(&"Cancel") && filter.told().is_empty());
+    }
+
+    #[test]
+    fn nothing_in_a_message_of_chrome_can_be_used() {
+        let user = User::that_may(SHOP);
+        let cancel = Element {
+            in_dialog: true,
+            ..control("AXButton", "Cancel", &[])
+        };
+        user.with(&showing(SHOP), &cancel, |web| {
+            assert_eq!(web.point((1.0, 1.0)).unwrap_err(), MESSAGE);
+            for combo in ["return", "space", "escape", "a"] {
+                assert_eq!(web.judge(key(combo)).unwrap_err(), MESSAGE, "{combo}");
+            }
+        });
+        assert!(user.asked().is_empty());
+    }
+
+    /// As measured after a download: a window of its own, and once more in the browser
+    /// window. What is in it was not.
+    fn bubble(inside: Vec<Fake>) -> Fake {
+        let group = node("AXGroup", "Recent Download History", inside);
+        at(562.0, 200.0, 320.0, 68.0, of(DIALOG, group))
+    }
+
+    #[test]
+    fn a_bubble_that_only_tells_something_is_no_question() {
+        let text = || node("AXStaticText", "salary.pdf", vec![]);
+        let image = || node("AXImage", "", vec![]);
+        let shown = |bubble: Fake| {
+            let own = of("AXUnknown", node("AXWindow", "", vec![bubble.clone()]));
+            let front = window(vec![page(SHOP, vec![]), bubble]);
+            let asks = survey_all(vec![front.clone(), own]).asks;
+            let (names, filter) = read(front, &|_| true);
+            assert_eq!(filter.asks(), asks);
+            // Names of files are not told either way.
+            assert!(!names.contains(&"salary.pdf") && filter.told().is_empty());
+            asks
+        };
+        let done = node("AXGroup", "", vec![image(), text()]);
+        assert!(!shown(bubble(vec![done.clone()])));
+        // Something to answer, or more than is known of such bubbles.
+        for role in ["AXButton", "AXLink", "AXCheckBox", "AXTextField", "AXTable"] {
+            let more = node("AXGroup", "", vec![node(role, "Keep", vec![])]);
+            assert!(shown(bubble(vec![done.clone(), more])), "{role}");
+        }
+        assert!(shown(bubble(vec![done.clone(), dialog(ALERT)])));
+        // One that has not described itself yet.
+        assert!(shown(bubble(vec![])));
+        assert!(shown(bubble(vec![image()])));
+        assert!(shown(of(ALERT, bubble(vec![done.clone()]))));
+        assert!(shown(bubble(vec![text(); MOST])));
+        // In front it takes the keys.
+        let own = of("AXUnknown", node("AXWindow", "", vec![bubble(vec![done])]));
+        assert!(survey_all(vec![own, browser_with(SHOP)]).asks);
+    }
+    fn browser_with(address: &'static str) -> Fake {
+        window(vec![page(address, vec![])])
+    }
+
     #[test]
     fn a_page_question_is_left_to_the_user() {
         // A confirm() is a dialog, the question for a permission an alert dialog.
@@ -1575,7 +1853,9 @@ mod tests {
             assert!(!drawn.asks);
             let root = window(vec![page(SHOP, vec![]), dialog(subrole)]);
             let (names, filter) = read(root, &|_| true);
-            assert!(filter.asks && !names.contains(&"OK") && !names.contains(&"bank.example says"));
+            assert!(
+                filter.asks() && !names.contains(&"OK") && !names.contains(&"bank.example says")
+            );
         }
         let user = User::that_may(SHOP);
         let view = View {

@@ -289,6 +289,9 @@ impl Node for Cf {
     fn inner(&self) -> Vec<Self> {
         self.children()
     }
+    fn place(&self) -> Option<Rect> {
+        self.rect()
+    }
 }
 
 /// Screen position and size in points.
@@ -1721,9 +1724,12 @@ fn describe(node: Cf, places: bool) -> Element {
         let Some(node) = at else { break };
         let role = node.role();
         around.add(&role, || node.address());
+        // What a page draws as one is left behind with the page itself.
+        element.in_dialog |= around.is_empty() && window::is_question(&node, &role);
         match &*role {
             "AXWebArea" => {
                 (element.in_list, element.is_bookmark) = (false, false);
+                element.in_dialog = false;
                 if places {
                     element.page = node.rect();
                 }
@@ -1936,6 +1942,13 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         }
     }
     cells.sort_by(|a, b| a.at.cmp(&b.at));
+    for node in filter.iter().flat_map(Filter::told) {
+        if let Some(text) = node.filled("AXValue").map(|t| visible(&t)) {
+            own_texts.push(texts.len());
+            texts.push((text, node.rect()));
+            text_elements.push(node);
+        }
+    }
     // Resting the pointer on a tab shows its title once more.
     for i in own_texts {
         let text: &mut String = &mut texts[i].0;
@@ -1949,12 +1962,12 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
             return Err(problem);
         }
         if needs_page && filter.is_empty() {
-            if !filter.asks {
+            if !filter.asks() {
                 return Err(window::NO_ADDRESS.into());
             }
             title = window::HIDDEN.into();
         }
-        (asks, new_tab) = (filter.asks, filter.new_tab);
+        (asks, new_tab) = (filter.asks(), filter.new_tab);
         frames.extend(filter.frames.into_iter().map(|(site, _)| site));
     }
     Ok(Window {
