@@ -62,6 +62,21 @@ test('a tab is held before anything can be loaded in it', async () => {
   assert.deepEqual(fetch.params, { patterns: [{ resourceType: 'Document' }] });
 });
 
+test('with a frame the frames inside it go', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  for (const [sessionId, around] of [['s', undefined], ['inside', 's'], ['t', undefined]]) {
+    happens(7, 'Target.attachedToTarget', { sessionId, targetInfo: { type: 'iframe', targetId: sessionId } }, around);
+    await until('it is prepared', () => calls.some(c => c.session === sessionId && c.method === 'Target.setAutoAttach'));
+  }
+  // Chrome does not say so for those inside.
+  happens(7, 'Target.detachedFromTarget', { sessionId: 's' });
+  calls.length = 0;
+  await ask('idle', { tab: 7 });
+  const told = calls.filter(c => c.method === 'Fetch.disable').map(c => c.session);
+  assert.deepEqual(told, [undefined, 't']);
+});
+
 test('attach after idle only switches on again, in every session', async () => {
   await start();
   await ask('attach', { tab: 7 });

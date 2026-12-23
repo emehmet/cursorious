@@ -90,7 +90,10 @@ export const command = async (tab, frame, method, params) =>
 async function tree(state, session) {
   const all = [];
   const add = ({ frame, childFrames }) => {
-    all.push({ frame: frame.id, parent: frame.parentId ?? null, session, url: frame.url });
+    all.push({
+      frame: frame.id, parent: frame.parentId ?? null, session, url: frame.url,
+      origin: frame.securityOrigin, loader: frame.loaderId,
+    });
     childFrames?.forEach(add);
   };
   add((await tell(state, session, 'Page.getFrameTree')).frameTree);
@@ -99,11 +102,18 @@ async function tree(state, session) {
 /** The page first, then every frame in it. */
 export const frames = async tab => allFrames(working(tab));
 async function allFrames(state) {
-  const [page, ...rest] = [...state.sessions.keys()].map(session => tree(state, session));
-  // A frame may go at any time, but not the page.
-  const others = await Promise.allSettled(rest);
-  return [...(await page), ...others.flatMap(o => o.value ?? [])];
+  const late = wait(PATIENCE).then(() => []);
+  const [page, ...rest] = [...state.sessions].map(async ([session, { frame, url }]) => {
+    if (!session) return tree(state, null);
+    // A frame may go at any time, or be busy. Then only its last address is known.
+    const all = await Promise.race([tree(state, session).catch(() => []), late]);
+    return all.length || !state.sessions.has(session) ? all : [{ frame, parent: null, session, url }];
+  });
+  return [...(await page), ...(await Promise.all(rest)).flat()];
 }
+/** The unique number of the page's own scripts in this frame, if any can run. */
+export const contextOf = (tab, { frame, session }) =>
+  [...working(tab).contexts].find(([, of]) => of.session === session && of.frame === frame)?.[0];
 
 /** In every frame. `undefined` stands for one that did not answer in time. */
 function everywhere(state, expression, session) {
@@ -206,8 +216,8 @@ async function prepare(state, session, still) {
   still();
 }
 
-function prepareFrame(state, session) {
-  state.sessions.set(session, {});
+function prepareFrame(state, session, { targetId, url }, around) {
+  state.sessions.set(session, { frame: targetId, url, around });
   const still = () => {
     if (state.isGone || !state.sessions.has(session)) throw new Error('gone');
   };
@@ -550,6 +560,8 @@ const on = {
   },
   'Page.frameNavigated'(state, session, { frame }) {
     if (!session && !frame.parentId) state.main = frame.id;
+    const mine = state.sessions.get(session);
+    if (session && mine?.frame === frame.id) mine.url = frame.url;
   },
   'Page.javascriptDialogOpening'(state, session, { type, message }) {
     const text = String(message).slice(0, LONGEST_TEXT);
@@ -567,12 +579,16 @@ const on = {
   },
   'Fetch.requestPaused': holdRequest,
   'Target.attachedToTarget'(state, session, { sessionId, targetInfo }) {
-    if (targetInfo.type === 'iframe') prepareFrame(state, sessionId);
+    if (targetInfo.type === 'iframe') prepareFrame(state, sessionId, targetInfo, session);
     else letRun(state, sessionId);
   },
   'Target.detachedFromTarget'(state, session, { sessionId }) {
     state.sessions.delete(sessionId);
     on['Runtime.executionContextsCleared'](state, sessionId);
+    // Measured: of the frames inside it Chrome says nothing.
+    for (const [inside, { around }] of state.sessions) {
+      if (around === sessionId) this['Target.detachedFromTarget'](state, sessionId, { sessionId: inside });
+    }
   },
 };
 chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {

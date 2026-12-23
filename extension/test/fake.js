@@ -17,6 +17,8 @@ export const answers = {};
 export const alarms = [];
 /** Which tab has opened a tab. */
 export const openers = {};
+/** What Chrome knows of a tab besides its id. */
+export const tabs = {};
 /** Tabs the debugger is attached to. */
 export const attached = new Set();
 /** Everything sent to the application since the last port was opened. */
@@ -88,7 +90,7 @@ globalThis.chrome = {
       { id: USER, windowId: WINDOW, url: 'https://user.example/', title: 'User', active: true, index: 0 },
     ],
     create: async params => (await note('tabs.create', params), { id: 100 + ++ids }),
-    get: async id => ({ id, openerTabId: openers[id] }),
+    get: async id => ({ id, openerTabId: openers[id], ...tabs[id] }),
     group: async params => (await note('tabs.group', params), params.groupId ?? 500 + ++ids),
     update: (tab, params) => note('tabs.update', params, tab),
     remove: tab => note('tabs.remove', undefined, tab),
@@ -116,7 +118,7 @@ attached.clear();
 /** Lets everything run that does not wait for a timer. */
 export const settle = () => new Promise(done => setImmediate(() => setImmediate(done)));
 export async function until(what, isThere) {
-  const end = Date.now() + 1500;
+  const end = Date.now() + 2500;
   while (!isThere()) {
     assert.ok(Date.now() < end, `never happened: ${what}`);
     await new Promise(done => setTimeout(done, 5));

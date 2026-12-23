@@ -27,6 +27,8 @@ if (!/^[a-z]+$/.test(name ?? '') || !fs.existsSync(path.join(here, `${name}.js`)
   process.exit(2);
 }
 
+/** `flags` are for Chrome. */
+const { default: test, flags = [] } = await import(`./${name}.js`);
 const started = Date.now();
 const sleep = ms => new Promise(done => setTimeout(done, ms));
 async function until(what, get, ms = 5000) {
@@ -158,7 +160,7 @@ await new Promise(done => server.listen(path.join(folder, 'chrome.sock'), done))
 
 chrome = spawn(CHROME, [
   `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--use-mock-keychain',
-  '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', '--window-size=900,650', `${site}/user.html`,
+  '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', '--window-size=900,650', ...flags, `${site}/user.html`,
 ], {
   stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
   env: { ...process.env, CURSORIOUS_FOLDER: folder },
@@ -315,5 +317,4 @@ async function begin() {
   };
 }
 
-const { default: test } = await import(`./${name}.js`);
 begin().then(test).then(() => finish(), finish);

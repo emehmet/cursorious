@@ -1,0 +1,18 @@
+<!doctype html><title>Read</title>
+<nav aria-label="Main menu"><a href="/other.html">Home</a></nav>
+<p id="out">Nothing pressed</p>
+<div style="height:1500px"></div>
+<iframe id="frame" title="Payment" width="300" height="160" style="border:7px solid;padding:11px;transform:scale(1.5);transform-origin:0 0"></iframe>
+<div style="height:1500px"></div>
+<button id="low" style="width:120px;height:40px">Low</button>
+<button disabled>Closed</button>
+<label>Name <input value="Ada"></label>
+<label><input type="checkbox" checked> News</label>
+<label>Country <select><option>Norway<option selected>Peru</select></label>
+<div style="height:900px"></div>
+<script>
+  const at = id => document.getElementById(id);
+  const [host, inside] = location.search.slice(1).split('&');
+  at('frame').src = `http://${host}:${location.port}/pay.html${inside ? `?${inside}` : ''}`;
+  at('low').onclick = e => { at('out').textContent = `pressed ${e.isTrusted}`; };
+</script>

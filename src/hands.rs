@@ -497,7 +497,7 @@ fn is_card(digits: &str) -> bool {
 }
 
 /// Window text goes to the client, so keys and card numbers are left out.
-fn hide_secrets(text: &str) -> String {
+pub(crate) fn hide_secrets(text: &str) -> String {
     const PREFIXES: &[&str] = &[
         "sk-",
         "ghp_",
@@ -530,7 +530,7 @@ fn hide_secrets(text: &str) -> String {
 }
 
 /// A name or a value.
-fn shorten(text: &str) -> String {
+pub(crate) fn shorten(text: &str) -> String {
     clean(&text.replace(['\n', '\r'], " "), 160)
 }
 
@@ -734,7 +734,7 @@ fn pick<'a>(controls: &'a [Control], query: &str) -> Result<&'a Control, String>
 }
 
 /// Whether the name was not there at all, rather than there several times.
-fn is_missing(error: &str) -> bool {
+pub(crate) fn is_missing(error: &str) -> bool {
     error.starts_with("No control")
 }
 
@@ -853,7 +853,7 @@ fn locate_seen(window: &Window, name: &str) -> Result<Rect, String> {
     }
 }
 
-fn pick_index(names: &[&str], query: &str) -> Result<usize, String> {
+pub(crate) fn pick_index(names: &[&str], query: &str) -> Result<usize, String> {
     let find = |name: &str| -> Vec<usize> {
         let wanted = name.trim().to_lowercase();
         (0..names.len())

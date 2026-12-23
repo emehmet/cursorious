@@ -174,17 +174,23 @@ function guard() {
 
   // A field that was secret once stays so, also after "show" has made it plain.
   const secrets = new WeakSet();
+  let all = [];
+  const keep = field => {
+    if (secrets.has(field)) return;
+    secrets.add(field);
+    all.push(new WeakRef(field));
+  };
   const isSecret = field =>
     field.type === 'password' ||
     /(^|\s)(current-password|new-password|one-time-code|cc-\S+)(\s|$)/i.test(field.getAttribute('autocomplete')) ||
     !['none', '', undefined].includes(getComputedStyle(field).webkitTextSecurity);
   const mark = node => {
-    if (/^(input|textarea)$/.test(node?.localName) && isSecret(node)) secrets.add(node);
+    if (/^(input|textarea)$/.test(node?.localName) && isSecret(node)) keep(node);
   };
   const markAll = root => root.querySelectorAll?.('input, textarea').forEach(mark);
   const observer = new MutationObserver(changes => {
     for (const { target, addedNodes, attributeName, oldValue } of changes) {
-      if (attributeName === 'type' && /^password$/i.test(oldValue)) secrets.add(target);
+      if (attributeName === 'type' && /^password$/i.test(oldValue)) keep(target);
       if (attributeName) mark(target);
       for (const node of addedNodes) {
         mark(node);
@@ -204,7 +210,13 @@ function guard() {
   window.addEventListener('DOMContentLoaded', look, true);
   // The observer does not see into shadow roots, but whoever types goes there.
   window.addEventListener('focusin', event => mark(event.composedPath()[0]), true);
-  state.isSecret = field => secrets.has(field);
+  const isMarked = field => secrets.has(field);
+  /** Those that are on the page now. */
+  const marked = () => {
+    all = all.filter(field => field.deref());
+    return all.map(field => field.deref()).filter(field => field?.isConnected);
+  };
+  Object.defineProperties(state, { isSecret: { value: isMarked }, secrets: { value: marked } });
 
   Object.defineProperty(window, '__cursorious', { value: state });
 }
@@ -214,4 +226,6 @@ export const GUARD = `(${guard})()`;
 export const AHEAD = 3000;
 export const ON = `if (window.__cursorious) __cursorious.until = Date.now() + ${AHEAD}`;
 export const OFF = 'if (window.__cursorious) __cursorious.until = 0';
+/** Empty also where a guard from before an update of the extension runs. */
+export const SECRETS = 'window.__cursorious?.secrets?.() ?? []';
 export const WOULD_ASK = '!!window.__cursorious?.wouldAsk()';

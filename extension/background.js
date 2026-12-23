@@ -2,6 +2,7 @@
 // application, and this carries it out.
 import { press, scroll } from './act.js';
 import { connect } from './link.js';
+import { read } from './read.js';
 import * as tabs from './tabs.js';
 import * as windows from './windows.js';
 
@@ -12,6 +13,7 @@ const commands = {
   release: ({ tab }) => tabs.release(tab),
   idle: ({ tab }) => tabs.idle(tab),
   activate: ({ tab }) => windows.activate(tab),
+  read,
   go: ({ tab, url, stop }) => tabs.go(tab, url, stop),
   held: ({ hold, allow }) => tabs.decide(hold, allow === true),
   dialog: ({ tab, dialog, accept }) => tabs.answer(tab, dialog, accept === true),

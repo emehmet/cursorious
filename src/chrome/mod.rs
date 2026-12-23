@@ -3,6 +3,7 @@
 pub mod bridge;
 pub mod channel;
 pub mod host;
+pub mod page;
 
 /// The name under which the extension asks Chrome for this application.
 pub const HOST: &str = "io.github.emehmet.cursorious";

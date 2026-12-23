@@ -1,0 +1,17 @@
+<!doctype html><title>Pay</title>
+<body style="margin:0">
+<p id="out">Total 12.50</p>
+<button id="pay" style="margin-left:40px">Öde</button>
+<script>
+  document.getElementById('pay').onclick = e => {
+    document.getElementById('out').textContent = `paid ${location.hostname} ${e.isTrusted}`;
+  };
+  // Another frame inside this one, from the host in the address.
+  if (location.search) {
+    const frame = document.createElement('iframe');
+    Object.assign(frame, { src: `http://${location.search.slice(1)}:${location.port}/pay.html`, width: 200, height: 80 });
+    frame.style = 'position:absolute;left:100px;top:60px;border:2px solid';
+    document.body.append(frame);
+  }
+  onmessage = () => { for (;;); };
+</script>
