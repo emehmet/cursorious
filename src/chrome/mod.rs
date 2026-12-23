@@ -6,6 +6,7 @@ pub mod host;
 pub mod page;
 pub mod run;
 pub mod sites;
+pub mod window;
 
 use crate::{consent, server::Told};
 use objc2::rc::autoreleasepool;

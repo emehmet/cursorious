@@ -132,6 +132,47 @@ fn tab_question(site: &Site, title: &str, turkish: bool) -> (String, String) {
     }
 }
 
+/// Words go to a search engine, so they are shown every time.
+pub(super) fn search_question(words: &str, turkish: bool) -> (String, String) {
+    const LONGEST: usize = 600;
+    let more = words.chars().count().saturating_sub(LONGEST);
+    let words = quoted(words, LONGEST);
+    let left_out = match (more, turkish) {
+        (0, _) => String::new(),
+        (_, true) => format!(" (ve {more} karakter daha)"),
+        (_, false) => format!(" (and {more} more characters)"),
+    };
+    if turkish {
+        (
+            "Yapay zekâ bunu arasın mı?".into(),
+            format!("Chrome bu sözleri arama motoruna gönderecek:\n“{words}”{left_out}"),
+        )
+    } else {
+        (
+            "Let the AI agent search for this?".into(),
+            format!("Chrome will send these words to the search engine:\n“{words}”{left_out}"),
+        )
+    }
+}
+
+/// A key is about to press the control that has the keyboard.
+pub(super) fn action_question(app: &str, name: &str, turkish: bool) -> (String, String) {
+    let name = quoted(name, 160);
+    let message = match (name.is_empty(), turkish) {
+        (true, true) => "Adı olmayan bir düğmeye basılacak".into(),
+        (true, false) => "press a control without a name".into(),
+        (false, true) => format!("“{name}” düğmesine basılacak"),
+        (false, false) => format!("press “{name}”"),
+    };
+    (action_header(app, turkish), message)
+}
+pub fn action_header(app: &str, turkish: bool) -> String {
+    match turkish {
+        true => format!("“{app}” içinde bu yapılsın mı?"),
+        false => format!("Do this in “{app}”?"),
+    }
+}
+
 /// A text of a page as part of a question. It cannot end the quotation marks
 /// around it, begin a line or turn the direction of the writing.
 fn quoted(text: &str, max: usize) -> String {

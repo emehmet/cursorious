@@ -1,7 +1,9 @@
 //! macOS Accessibility: reading a window and pressing its controls without
 //! moving the pointer. Derived from OpenDive.
 use crate::{
+    chrome::window::{self, Element, Filter, Node, View},
     direct,
+    hands::Pages,
     owners::{self, Owner, Seen},
 };
 use objc2_core_foundation::CGRect;
@@ -266,6 +268,25 @@ impl Drop for Cf {
         unsafe { CFRelease(self.0) }
     }
 }
+impl Clone for Cf {
+    fn clone(&self) -> Self {
+        self.again()
+    }
+}
+impl Node for Cf {
+    fn role(&self) -> String {
+        self.string("AXRole").unwrap_or_default()
+    }
+    fn subrole(&self) -> String {
+        self.string("AXSubrole").unwrap_or_default()
+    }
+    fn address(&self) -> Option<String> {
+        self.string("AXURL")
+    }
+    fn inner(&self) -> Vec<Self> {
+        self.children()
+    }
+}
 
 /// Screen position and size in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -281,6 +302,12 @@ impl Rect {
     }
     pub fn contains(&self, (x, y): (f64, f64)) -> bool {
         (self.x..self.x + self.w).contains(&x) && (self.y..self.y + self.h).contains(&y)
+    }
+    pub fn overlaps(&self, other: &Rect) -> bool {
+        self.x < other.x + other.w
+            && other.x < self.x + self.w
+            && self.y < other.y + other.h
+            && other.y < self.y + self.h
     }
 }
 
@@ -585,6 +612,11 @@ pub struct Window {
     pub seen: bool,
     /// Nothing was left out. A large window is read only in part.
     pub complete: bool,
+    /// The sites of frames that were left out, as the user has not been asked about
+    /// them. Only in Chrome.
+    pub frames: Vec<String>,
+    /// A question of the page is open, which is not read. Only in Chrome.
+    pub asks: bool,
 }
 
 impl Window {
@@ -875,12 +907,13 @@ pub fn raise_chosen(pid: i32) -> bool {
 }
 
 /// Why that has failed. Mostly a dialog of the same application is in the way.
-pub fn what_blocks(pid: i32) -> String {
+/// `named`: its title may be told.
+pub fn what_blocks(pid: i32, named: bool) -> String {
     let title = application(pid)
         .and_then(|app| focused_window(&app))
         .filter(|w| w.window() != window_number(pid))
         .and_then(|w| w.string("AXTitle"))
-        .filter(|t| !t.is_empty());
+        .filter(|t| named && !t.is_empty());
     match title {
         Some(title) => format!("The chosen window cannot come to the front, as \"{title}\" of the same application stays there. Finish or close that one first."),
         None => "The chosen window could not be brought to the front.".into(),
@@ -1491,8 +1524,9 @@ pub fn menus(pid: i32) -> Vec<String> {
     names.take(20).collect()
 }
 
-/// An item of the menu bar by its path, such as File, Save. No menu opens.
-pub fn menu_item(pid: i32, path: &[String]) -> Result<Control, String> {
+/// An item of the menu bar by its path, such as File, Save. No menu opens. With
+/// `private` the menus of Chrome that hold titles of pages are not listed.
+pub fn menu_item(pid: i32, path: &[String], private: bool) -> Result<Control, String> {
     let plain = |name: &str| {
         let name = name.trim().trim_end_matches('…').trim_end_matches("...");
         name.trim().to_lowercase()
@@ -1520,20 +1554,29 @@ pub fn menu_item(pid: i32, path: &[String]) -> Result<Control, String> {
         .ok_or("The application has no menu bar.")?;
     // The first one is the Apple menu, which does not belong to it.
     let mut items: Vec<Cf> = bar.children().into_iter().skip(1).collect();
+    let count = items.len() + 1;
     let mut found: Option<Cf> = None;
+    let mut unlisted = false;
     for name in path {
         if found.is_some() && items.is_empty() {
+            if unlisted {
+                return Err(window::PRIVATE_MENU.into());
+            }
             return Err(format!("\"{name}\" is not in a submenu."));
         }
         let at = items
             .iter()
             .position(|i| plain(&i.string("AXTitle").unwrap_or_default()) == plain(name))
-            .ok_or_else(|| {
-                format!(
+            .ok_or_else(|| match unlisted {
+                true => window::PRIVATE_MENU.into(),
+                false => format!(
                     "No menu item is named \"{name}\". There are: {}.",
                     list(&items)
-                )
+                ),
             })?;
+        if found.is_none() {
+            unlisted = private && window::is_private_menu(at + 1, count);
+        }
         let item = items.swap_remove(at);
         // Services belong to other applications.
         if ["services", "servisler", "hizmetler"].contains(&plain(name).as_str()) {
@@ -1544,6 +1587,9 @@ pub fn menu_item(pid: i32, path: &[String]) -> Result<Control, String> {
     }
     let item = found.ok_or("Name a menu and an item.")?;
     if !items.is_empty() || path.len() < 2 {
+        if unlisted {
+            return Err(window::PRIVATE_MENU.into());
+        }
         return Err(format!("That is a menu. It has: {}.", list(&items)));
     }
     Ok(Control {
@@ -1565,23 +1611,153 @@ pub fn window_rect(pid: i32) -> Option<Rect> {
     front_window(&application(pid)?)?.rect()
 }
 
-/// Reads the front window of one application without bringing it forward.
-pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
+/// The addresses of the pages in the window of Chrome that this call works with,
+/// and whether a question is open there.
+pub fn page_view(pid: i32) -> View {
+    let Some(app) = application(pid) else {
+        return View::default();
+    };
+    let Some(front) = front_window(&app) else {
+        return View::default();
+    };
+    let window = match front.string("AXRole").as_deref() {
+        Some("AXSheet") => front.get("AXParent").unwrap_or(front),
+        _ => front,
+    };
+    let is_dialog = window.string("AXSubrole").as_deref() != Some("AXStandardWindow");
+    let number = window.window();
+    // A question is a window of its own as well, see `is_question`.
+    let others = open_windows(&app).into_iter().map(|(_, w)| w);
+    let others = others.filter(|w| w.window() != number);
+    let mut view = window::survey(std::iter::once(window).chain(others).collect());
+    if view.pages.is_empty() && (is_dialog || view.asks) {
+        // It belongs to the window behind it.
+        let chosen = with_choice(Some(pid), |c| c.window.again());
+        let behind = chosen.or_else(|| app.get("AXMainWindow"));
+        let behind = behind.filter(|w| w.window() != number && w.rect().is_some());
+        if let Some(behind) = behind {
+            view.pages = window::survey(vec![behind]).pages;
+        }
+    }
+    view
+}
+
+/// What it is and everything around it that matters for a page.
+fn describe(node: Cf) -> Element {
+    let role = node.role();
+    let is_text = matches!(&*role, "AXTextField" | "AXTextArea" | "AXComboBox");
+    let mut element = Element {
+        name: node.name(),
+        text: is_text.then(|| node.string("AXValue").unwrap_or_default()),
+        role,
+        ..Element::default()
+    };
+    let mut at = Some(node);
+    // Pages nest deeply.
+    for _ in 0..300 {
+        let Some(node) = at else { break };
+        match &*node.role() {
+            "AXWebArea" => {
+                element.around.push(node.address());
+                element.in_list = false;
+            }
+            // A frame can be one, see `Filter::enter`.
+            "AXGroup" => element.around.extend(node.address().map(Some)),
+            "AXList" => element.in_list = true,
+            "AXWindow" | "AXSheet" | "AXApplication" => {
+                element.is_whole = true;
+                break;
+            }
+            _ => {}
+        }
+        at = node.get("AXParent");
+    }
+    element
+}
+/// What has the keyboard inside an application.
+pub fn focused_element(pid: i32) -> Option<Element> {
+    application(pid)?.get("AXFocusedUIElement").map(describe)
+}
+/// What `number` has at a point of the screen. `None` when that is in another
+/// window of the application.
+pub fn element_at(pid: i32, number: Option<u32>, x: f64, y: f64) -> Option<Element> {
+    let app = application(pid)?;
+    let mut out = ptr::null();
+    let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut out) };
+    let node = (err == OK).then(|| Cf::owned(out)).flatten()?;
+    (window_around(&node) == number).then(|| describe(node))
+}
+
+/// Where the frames are that may not be used, as far as anything of them is to be
+/// seen, and whether they are all. It reads nothing else, so it gets further in a
+/// large page than `read_window`.
+pub fn closed_frames(pid: i32, pages: Pages) -> Result<(Vec<Rect>, bool), String> {
+    let window = application(pid).and_then(|app| front_window(&app));
+    let window = window.ok_or_else(|| no_window(pid))?;
+    let started = Instant::now();
+    let mut filter = Filter::new(pages);
+    let mut queue = VecDeque::from([(window, false)]);
+    let (mut visited, mut is_all) = (0, true);
+    while let Some((node, in_page)) = queue.pop_front() {
+        visited += 1;
+        if visited > 20_000 || started.elapsed() > Duration::from_millis(1500) {
+            is_all = false;
+            break;
+        }
+        let role = node.role();
+        if let Ok((node, in_page)) = filter.enter(node, &role, in_page) {
+            if role != "AXStaticText" {
+                queue.extend(node.children().into_iter().map(|n| (n, in_page)));
+            }
+        }
+    }
+    match filter.problem() {
+        Some(problem) => Err(problem),
+        None => {
+            let frames = filter.frames.iter();
+            Ok((frames.filter_map(|(_, f)| f.rect()).collect(), is_all))
+        }
+    }
+}
+
+/// Reads the front window of one application without bringing it forward. `pages`:
+/// it is one of Chrome, and nothing is read of a page that may not be used.
+pub fn read_window(pid: i32, limit: Duration, pages: Option<Pages>) -> Result<Window, String> {
+    let Some(pages) = pages else {
+        return read_once(pid, limit, None);
+    };
+    // While another page opens there is none for a moment.
+    let until = Instant::now() + Duration::from_millis(700);
+    loop {
+        match read_once(pid, limit, Some(Filter::new(pages))) {
+            Err(e) if e == window::NO_ADDRESS && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Result<Window, String> {
     if !is_trusted() {
         return Err("Cursorious has no Accessibility permission. Turn it on in System Settings > Privacy & Security > Accessibility.".into());
     }
     let app = application(pid).ok_or("That application cannot be read.")?;
     let window = front_window(&app).ok_or_else(|| no_window(pid))?;
     let rect = window.rect().ok_or("The window has no position.")?;
-    let title = window.string("AXTitle").unwrap_or_default();
+    let mut title = window.string("AXTitle").unwrap_or_default();
+    // Its title is that of its page.
+    let needs_page =
+        filter.is_some() && window.string("AXSubrole").as_deref() == Some("AXStandardWindow");
+    let (mut tabs, mut own_texts) = (Vec::new(), Vec::new());
     let started = Instant::now();
     let (mut controls, mut texts, mut areas) = (Vec::new(), Vec::new(), Vec::new());
     let (mut cells, mut url) = (Vec::new(), None);
     let mut text_elements = Vec::new();
-    let mut queue = VecDeque::from([(window, 0, "", false)]);
+    let mut queue = VecDeque::from([(window, 0, "", false, false)]);
     let mut visited = 0;
     let mut complete = true;
-    while let Some((node, depth, parent, tool)) = queue.pop_front() {
+    while let Some((node, depth, parent, tool, in_page)) = queue.pop_front() {
         if parent == "table" && cells.len() < 3000 {
             if let Some(at) = node.filled("AXTitle").and_then(|n| cell_address(&n)) {
                 let value = node.string("AXValue").unwrap_or_default();
@@ -1599,6 +1775,15 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
             break;
         }
         let role = node.string("AXRole").unwrap_or_default();
+        let (node, in_page) = match &mut filter {
+            Some(filter) => match filter.enter(node, &role, in_page) {
+                Ok(entered) => entered,
+                Err(()) => continue,
+            },
+            None => (node, in_page),
+        };
+        // Chrome names tabs after their pages, and other things after tabs.
+        let hides = filter.is_some() && !in_page;
         if role == "AXWebArea" && url.is_none() {
             url = node.get("AXURL").and_then(|u| u.to_text());
         }
@@ -1612,11 +1797,14 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         if role == "AXStaticText" && texts.len() < 500 {
             let text = node.filled("AXValue").or_else(|| node.filled("AXTitle"));
             if let Some(text) = text.map(|t| visible(&t)).filter(|t| !t.is_empty()) {
+                if hides {
+                    own_texts.push(texts.len());
+                }
                 texts.push((text, node.rect()));
                 is_text = true;
             }
         }
-        if role == "AXGroup" && areas.len() < 40 {
+        if role == "AXGroup" && areas.len() < 40 && !hides {
             let name = node.name();
             if !name.is_empty() {
                 areas.push((name, node.rect()));
@@ -1626,7 +1814,7 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
             let parent = if role == "AXTable" { "table" } else { "" };
             let tool = tool || role == "AXToolbar";
             let children = node.children().into_iter();
-            queue.extend(children.map(|c| (c, depth + 1, parent, tool)));
+            queue.extend(children.map(|c| (c, depth + 1, parent, tool, in_page)));
         } else {
             complete = false;
         }
@@ -1636,9 +1824,15 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         if is_text {
             text_elements.push(node);
         } else if let Some(role) = role_name(&role) {
+            let mut name = node.name();
+            // Not measured: Chrome calls it a tab itself, and
+            // ax_platform_node_cocoa.mm makes a radio button of that.
+            if hides && role == "RadioButton" && !name.is_empty() {
+                tabs.push(std::mem::replace(&mut name, window::HIDDEN.into()));
+            }
             controls.push(Control {
                 role,
-                name: node.name(),
+                name,
                 enabled: node.flag("AXEnabled").unwrap_or(true),
                 value: node.value(role),
                 tool,
@@ -1647,6 +1841,27 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         }
     }
     cells.sort_by(|a, b| a.at.cmp(&b.at));
+    // Resting the pointer on a tab shows its title once more.
+    for i in own_texts {
+        let text: &mut String = &mut texts[i].0;
+        if tabs.iter().any(|tab| window::is_of_tab(text, tab)) {
+            *text = window::HIDDEN.into();
+        }
+    }
+    let (mut frames, mut asks) = (Vec::new(), false);
+    if let Some(filter) = filter {
+        if let Some(problem) = filter.problem() {
+            return Err(problem);
+        }
+        if needs_page && filter.is_empty() {
+            if !filter.asks {
+                return Err(window::NO_ADDRESS.into());
+            }
+            title = window::HIDDEN.into();
+        }
+        asks = filter.asks;
+        frames.extend(filter.frames.into_iter().map(|(site, _)| site));
+    }
     Ok(Window {
         title,
         rect,
@@ -1658,6 +1873,8 @@ pub fn read_window(pid: i32, limit: Duration) -> Result<Window, String> {
         url,
         seen: false,
         complete,
+        frames,
+        asks,
     })
 }
 

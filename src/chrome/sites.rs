@@ -89,7 +89,7 @@ impl Allowed {
     }
 
     /// A yes that comes together with a stop counts for nothing.
-    fn hears(&self, ask: impl FnOnce() -> bool) -> Result<bool, String> {
+    pub(super) fn hears(&self, ask: impl FnOnce() -> bool) -> Result<bool, String> {
         let answer = ask();
         match stop::count() == self.ticket {
             true => Ok(answer),
