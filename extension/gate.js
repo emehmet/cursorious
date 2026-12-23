@@ -59,7 +59,9 @@ export function gate(dom, hold) {
   const hasKeyboard = ({ node, inside }) => {
     const root = rootOf(node);
     const active = activeOf(root) ?? (root === document ? bodyOf(document) ?? topOf(document) : null);
-    if (active !== node) return false;
+    // The keyboard of the whole page goes to its body as soon as something is written.
+    const isWhole = root === document && node === topOf(document) && active === bodyOf(document);
+    if (active !== node && !isWhole) return false;
     const own = shadowOf(node) ?? inside;
     return !own || !activeOf(own);
   };
@@ -100,9 +102,12 @@ export function gate(dom, hold) {
     }
     if (type === 'click') return (input.isRight !== false && isCaused(event, input)) || tell(input, false);
     const isRight = isTyped(event, input);
-    // After Tab the key is let go elsewhere.
-    if (isFirst || (!isRight && type !== 'keyup')) tell(input, isRight);
-    if (isRight && WRITES.includes(type)) writing = [...writing.filter(one => one.event.eventPhase), { event, input }];
+    if (isFirst) input.isReturn = event.key === 'Enter';
+    // After Tab the key is let go elsewhere. Return may send the keyboard on, and has
+    // done what it should then.
+    if (isFirst || (!isRight && type !== 'keyup' && !input.isReturn)) tell(input, isRight);
+    // Return has nothing to write in a field, but sends its form.
+    if (isRight && (WRITES.includes(type) || (type === 'keypress' && !input.isReturn))) writing = [...writing.filter(one => one.event.eventPhase), { event, input }];
     return isRight;
   };
   const tell = (input, isRight) => {

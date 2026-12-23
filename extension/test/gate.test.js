@@ -324,6 +324,57 @@ test('Return in a field presses the button of its form', () => {
   assert.deepEqual(heard, [button]);
 });
 
+test('a character is not written once its field has gone', () => {
+  const { state, field } = page();
+  const [own, password] = [field(), field(document, 'password')];
+  chrome.focus(own);
+  let pressed;
+  chrome.onPage = event => {
+    if (event.type !== 'keypress') return;
+    pressed = event;
+    chrome.focus(password);
+  };
+  // Measured: of a field that the page has removed Chrome tells nothing after this, and writes.
+  const write = () => chrome.send('keypress', own, { key: 'a' }) && (chrome.focused().value += 'a');
+  assert.equal(during(state, 'key', own, () => (chrome.send('keydown', own, { key: 'a' }), write())), false);
+  assert.deepEqual([pressed.defaultPrevented, password.value], [true, '']);
+});
+
+test('Return that moves the keyboard on has arrived, and does nothing there', () => {
+  for (const phase of ['keydown', 'keypress']) {
+    const { state, field } = page();
+    const [own, next] = [field(), field()];
+    chrome.focus(own);
+    const heard = [];
+    chrome.onPage = ({ type }) => {
+      if (chrome.focused() === next) heard.push(type);
+      if (type === phase) chrome.focus(next);
+    };
+    const enter = () => {
+      for (const type of ['keydown', 'keypress', 'beforeinput']) chrome.send(type, chrome.focused(), { key: 'Enter' });
+      chrome.send('keyup', chrome.focused(), { key: 'Enter' });
+    };
+    assert.equal(during(state, 'key', own, enter), true, phase);
+    assert.deepEqual(heard, [], phase);
+    assert.equal(during(state, 'key', own, enter), false, 'it was elsewhere before');
+  }
+});
+
+test('the keyboard of the whole page may go to its body', () => {
+  const { state, body } = page();
+  const top = new HTMLElement(document, null, { isEdited: true });
+  Object.assign(body, { parent: top, isEdited: true });
+  Object.assign(document, { top, body });
+  chrome.focus(top);
+  chrome.onPage = ({ type }) => type === 'input' && chrome.focus(body);
+  assert.equal(during(state, 'text', top, () => {
+    for (const type of ['beforeinput', 'textInput']) chrome.send(type, top);
+    chrome.focus(body);
+    chrome.send('input', body);
+  }), true);
+  Object.assign(document, { top: null, body: null });
+});
+
 test('a picture with the name of a method does not make the gate hang', () => {
   const { state, field } = page();
   const [own, other] = [field(), field()];

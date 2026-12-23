@@ -57,6 +57,37 @@ export default async t0 => {
   }
   ok('nor right after the look', value === '', value);
 
+  // The field goes, and Chrome tells the page less of what it writes then.
+  const gone = [];
+  for (const phase of PHASES.slice(0, 4)) for (const [what, act] of Object.entries({ insert: ACTS.insert, key: ACTS.key })) {
+    await fresh(PLACES['a password beside a field'][0], `at("own").addEventListener("${phase}", () => { at("own").remove(); at("p").focus(); }); at("own").focus()`);
+    await sleep(20);
+    const answer = await orError(act());
+    const value = await js('at("p").value');
+    if (value) gone.push([what, phase, value, answer]);
+  }
+  ok('nor when the field is taken away', !gone.length, gone);
+
+  // Return often moves the keyboard on, and has done what it should then.
+  const returns = {};
+  for (const [name, html, script, then] of [
+    ['presses a button', '<button id="own">One</button>', 'at("own").onclick = () => count++', 'count === 1'],
+    ['sends a form', '<form id="f"><input id="own"><button>Go</button></form>', 'at("f").onsubmit = event => { event.preventDefault(); count++; }', 'count === 1'],
+    ...['keydown', 'keypress'].map(phase => [`moves on at ${phase}`, '<input id="own"><form id="f"><input id="p"><button>Go</button></form>',
+      `at("f").onsubmit = event => { event.preventDefault(); count++; }; at("own").on${phase} = event => { if (event.key === "Enter") at("p").focus(); }`, 'document.activeElement.id === "p" && !count']),
+  ]) {
+    await fresh(html, `window.count = 0; ${script}; at("own").focus()`);
+    await sleep(20);
+    const answer = await orError(key('return'));
+    if (!answer.sure || !(await js(then))) returns[name] = answer;
+  }
+  ok('return does what it does', !Object.keys(returns).length, returns);
+
+  await fresh('<iframe id="frame" srcdoc="<html contenteditable><body><p>a</p></body></html>"></iframe>');
+  await js('(() => { at("frame").contentWindow.focus(); at("frame").contentDocument.documentElement.focus(); })()');
+  const whole = await orError(insert('Ada'));
+  ok('a page that is an editor as a whole takes a text', whole.sure && (await js('at("frame").contentDocument.body.innerText')).includes('Ada'), whole);
+
   await fresh('<img name="host"><label>City <input id="own"></label>');
   const named = await Promise.race([orError(fill('City', 'Ankara')), sleep(4000).then(() => 'it hangs')]);
   ok('a picture with the name of a root’s property does not stop the gate', named.value === 'Ankara', named);
