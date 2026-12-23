@@ -1,9 +1,10 @@
 // What a step would reach: the innermost frame, the element there and what a
 // press or a key would do to it. `act.js` acts, after the application has decided.
-import { askGuard, find, findFrame, inspect, isReachedBy, places, reveal } from './inspect.js';
-import { check, cut } from './link.js';
-import { LONGEST_NAME, WORLD, measure, placing, roleOf, siteOf, siteOfFrame } from './read.js';
-import { command, following, frames, scriptsOf, wouldAsk } from './tabs.js';
+import { EXPECT, WORLD } from './gate.js';
+import { askGuard, find, inPage, inspect, isReachedBy, isShown, places, reveal, topOf, widest } from './inspect.js';
+import { Told, check, cut } from './link.js';
+import { LONGEST_NAME, measure, placing, roleOf, siteOf, siteOfFrame } from './read.js';
+import { command, following, frames, scriptsOf, shut, wouldAsk } from './tabs.js';
 
 /** Longest wait for a picture, and for an element to stand still. */
 const PICTURE = 500;
@@ -16,12 +17,17 @@ const wait = ms => new Promise(done => setTimeout(done, ms));
 
 /** Not what was read, or not what was looked at before. */
 export const CHANGED = 'changed';
-/** What the agent is told, unlike what Chrome says when a document has gone meanwhile. */
-export class Told extends Error {}
 const COVERED = 'Something else lies over it, so it cannot be pressed. Look again.';
 const NO_PLACE = 'It has no place on the page, so it cannot be pressed. Look again.';
 const OUTSIDE = 'This point is outside of what the page shows. Points are measured from its top left corner, and "size" is its size.';
 const MOVES = 'It does not stand still. Look again.';
+
+const texts = new Map([[askGuard, String(askGuard)]]);
+/** A function of inspect.js as Chrome takes it. */
+function textOf(work) {
+  if (!texts.has(work)) texts.set(work, inPage(work));
+  return texts.get(work);
+}
 
 /** What is needed to look at a tab once. Ends with `free`. */
 let groups = 0;
@@ -46,14 +52,20 @@ async function view(tab) {
     /** Runs a function of inspect.js. Gives its result, or with `byValue` what is in it. */
     call: async (frame, work, { objectId }, args = [], byValue = true) => {
       const result = await run(frame, 'Runtime.callFunctionOn', {
-        functionDeclaration: String(work), objectId, returnByValue: byValue,
+        functionDeclaration: textOf(work), objectId, returnByValue: byValue,
         arguments: args.map(one => (one?.objectId ? { objectId: one.objectId } : { value: one })),
       });
       return byValue ? result.value : result;
     },
     resolve: async (frame, backendNodeId, executionContextId) =>
       (await say(frame, 'DOM.resolveNode', { backendNodeId, executionContextId, objectGroup })).object,
-    describe: async (frame, { objectId }) => (await say(frame, 'DOM.describeNode', { objectId })).node,
+    describe: async (frame, { objectId }, more) => (await say(frame, 'DOM.describeNode', { objectId, ...more })).node,
+    /** Lets the input of `input` through to this node, see gate.js. */
+    expect: async (frame, world, input, { objectId }, inside) => {
+      input.from(frame.session, world);
+      const args = [{ value: input.number }, inside?.objectId ? { objectId: inside.objectId } : { value: null }];
+      return (await run(frame, 'Runtime.callFunctionOn', { functionDeclaration: EXPECT, objectId, arguments: args, returnByValue: true })).value;
+    },
     named: async (frame, { objectId }) =>
       (await say(frame, 'Accessibility.getPartialAXTree', { objectId, fetchRelatives: false })).nodes[0],
     free: () => used.forEach(frame => command(tab, frame, 'Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})),
@@ -95,30 +107,46 @@ async function innermost(at, point, from = at.all[0]) {
     const world = await at.world(frame);
     const [x, y] = point ? into(await at.place(frame), point) : [null, null];
     let root = await at.evaluate(frame, world, 'document');
-    let [hit, node] = [null, null];
+    // `inside` is a closed shadow root of what is hit, when nothing in it is.
+    let [hit, node, inside] = [null, null, null];
     while (root) {
       const found = await at.call(frame, find, root, [x, y], false);
       if (!found.objectId) break;
-      [hit, node] = [found, await at.describe(frame, found)];
-      const shut = node.shadowRoots?.find(one => one.shadowRootType === 'closed');
-      root = shut && (await at.resolve(frame, shut.backendNodeId, world));
+      [hit, node, inside] = [found, await at.describe(frame, found), null];
+      const closed = node.shadowRoots?.find(one => one.shadowRootType === 'closed');
+      root = inside = closed ? await at.resolve(frame, closed.backendNodeId, world) : null;
     }
     if (!hit) {
-      hit = await at.evaluate(frame, world, 'document.body ?? document.documentElement');
+      hit = await at.call(frame, topOf, await at.evaluate(frame, world, 'document'), [], false);
       node = await at.describe(frame, hit);
     }
-    const inside = frameIn(at, frame, node);
-    if (!inside) return { frame, world, hit, node, x, y, point };
-    frame = inside;
+    const next = frameIn(at, frame, node);
+    if (!next) return { frame, world, hit, node, inside, x, y, point };
+    frame = next;
   }
 }
 
-/** A frame that lies there under something the page has laid over it. */
-async function under(at, { frame, world, x, y, point }) {
-  if (!point) return null;
-  const found = await at.call(frame, findFrame, await at.evaluate(frame, world, 'document'), [x, y], false);
-  const inside = found.objectId && frameIn(at, frame, await at.describe(frame, found));
-  return inside ? (siteOfFrame((await innermost(at, point, inside)).frame) ?? 'unknown') : null;
+/**
+ * The sites of all other frames that lie at a point, whatever the page has laid
+ * over them or done to them. They are found by their places, as nothing in the
+ * page can be asked: a closed shadow root hides a frame, and `pointer-events` too.
+ */
+async function under(at, { frame, point }) {
+  if (!point) return [];
+  const chain = new Set();
+  for (let one = frame; one; one = at.all.find(f => f.frame === one.parent)) chain.add(one);
+  const sites = await Promise.all(at.all.filter(one => !chain.has(one)).map(async one => {
+    // One without a place is not drawn.
+    const place = await at.place(one).catch(() => null);
+    const [left, top, width, height] = place?.seen ?? [0, 0, 0, 0];
+    const [x, y] = point;
+    if (!(x >= left && y >= top && x < left + width && y < top + height)) return null;
+    const parent = at.all.find(f => f.frame === one.parent);
+    const { backendNodeId } = await at.say(parent, 'DOM.getFrameOwner', { frameId: one.frame });
+    const owner = await at.resolve(parent, backendNodeId, await at.world(parent));
+    return (await at.call(parent, isShown, owner)) ? siteOfFrame(one) ?? 'unknown' : null;
+  }));
+  return [...new Set(sites.filter(Boolean))].sort();
 }
 
 /** The node that was read, if it still is what it was. */
@@ -158,19 +186,37 @@ async function reach(at, query) {
   }
   const read = await known(at, query);
   if (query.fill) {
-    return { ...read, hit: read.object, node: await at.describe(read.frame, read.object), x: null, y: null, point: null };
+    const node = await at.describe(read.frame, read.object);
+    return { ...read, hit: read.object, node, inside: null, x: null, y: null, point: null };
   }
   const points = await pointsOf(at, read);
   for (const point of points) {
     const found = await innermost(at, point);
-    if (found.frame === read.frame && (await at.call(read.frame, isReachedBy, read.object, [found.hit]))) return found;
+    if (found.frame !== read.frame) continue;
+    const closed = await closedAround(at, found);
+    if (await at.call(read.frame, isReachedBy, read.object, [found.hit, ...closed])) return found;
   }
   throw new Told(points.length ? COVERED : NO_PLACE);
 }
 
-/** All sites that have to be allowed. */
-const sitesOf = (at, frame, covers) =>
-  ({ page: siteOfFrame(at.all[0]) ?? 'unknown', site: siteOfFrame(frame) ?? 'unknown', under: covers });
+/** All sites that have to be allowed. Of those `under` it the first that is not. */
+const sitesOf = (at, frame, covers, allowed) => ({
+  page: siteOfFrame(at.all[0]) ?? 'unknown', site: siteOfFrame(frame) ?? 'unknown',
+  under: covers.find(site => !allowed?.has(site)) ?? null,
+});
+
+/** The closed shadow roots around an element and beside it. Nothing in the page can find them. */
+async function closedAround(at, { frame, world, hit }) {
+  const element = await at.call(frame, widest, hit, [], false);
+  if (!element.objectId) return [];
+  const all = [];
+  const look = ({ shadowRoots = [], children = [] }) => {
+    all.push(...shadowRoots.filter(root => root.shadowRootType === 'closed'));
+    [...shadowRoots, ...children].forEach(look);
+  };
+  look(await at.describe(frame, element, { depth: -1, pierce: true }));
+  return Promise.all(all.map(root => at.resolve(frame, root.backendNodeId, world)));
+}
 
 /** Whole or not at all, as the rest could be what matters. */
 const whole = text => (typeof text === 'string' && text.length <= LONGEST ? text.toWellFormed() : undefined);
@@ -178,27 +224,30 @@ const whole = text => (typeof text === 'string' && text.length <= LONGEST ? text
 /**
  * The element as `judge` knows it, see policy.rs. What cannot be found out is
  * left out, and then the most careful value counts. Names and state are asked for
- * in one go and last of all, so that the input can follow at once. `guarded`: a
- * number and a kind for the guard, which then waits for the input.
+ * in one go and last of all, so that the input can follow at once. `input` is one
+ * of `shut`, and from then on only this node gets it.
  */
-async function describe(tab, at, found, isKey, guarded) {
-  const { frame, world, hit, node, x, y, point } = found;
-  const list = await at.call(frame, inspect, hit, [null, isKey, x, y], false);
+async function describe(tab, at, found, isKey, allowed, input) {
+  const { frame, world, hit, node, inside, x, y, point } = found;
+  const closed = await closedAround(at, found);
+  const list = await at.call(frame, inspect, hit, [null, isKey, x, y, ...closed], false);
   const { result } = await at.say(frame, 'Runtime.getProperties', { objectId: list.objectId, ownProperties: true });
   const [target, main, own, item, leaves, ...around] = result.filter(p => /^\d+$/.test(p.name)).map(p => p.value);
   const nodes = await Promise.all([target, main, own, item].map(one => one.objectId && at.describe(frame, one)));
   const [targetId, mainId, ownId, itemId] = nodes.map(one => one?.backendNodeId ?? null);
-  const covers = await under(at, found);
-  const asks = leaves.value ? await wouldAsk(tab) : [false];
+  const [covers, asks] = await Promise.all([under(at, found), leaves.value ? wouldAsk(tab) : [false]]);
   const page = scriptsOf(tab, frame);
-  const inPage = page && (await Promise.all([targetId, ownId].map(id => at.resolve(frame, id, page))));
+  const field = page && (await at.resolve(frame, ownId, page));
 
-  const guard = inPage && at.call(frame, askGuard, inPage[0], [inPage[1], guarded?.number ?? null, guarded?.kind ?? null]);
+  const isExpected = input && at.expect(frame, world, input, isKey ? own : target, inside);
+  const guard = field && at.call(frame, askGuard, field);
   const names = [main, ...around].map(one => at.named(frame, one));
   // The last one, so nothing is older than this.
-  const rest = at.call(frame, inspect, hit, [list, isKey, x, y]);
-  const [marks, facts, mainNow, ...aroundNow] = await Promise.all([guard, rest, ...names]);
-  if (!facts) throw new Error(CHANGED);
+  const rest = at.call(frame, inspect, hit, [list, isKey, x, y, ...closed]);
+  const [isOpen, said, facts, mainNow, ...aroundNow] = await Promise.all([isExpected, guard, rest, ...names]);
+  if (!facts || (input && isOpen !== true)) throw new Error(CHANGED);
+  // It comes from the world of the page, which can answer anything.
+  const marks = Array.isArray(said) && said.length === 2 && said.every(one => typeof one === 'boolean') ? said : null;
 
   const roleFor = (one, tag) => roleOf(one) ?? (one.ignored ? tag : one.role?.value || tag);
   const nameOf = one => whole(String(one?.name?.value ?? '').trim());
@@ -223,17 +272,21 @@ async function describe(tab, at, found, isKey, guarded) {
     canvas: facts.canvas,
     href: facts.href === null ? null : whole(facts.href),
     download: facts.download,
+    action: facts.action === null ? null : whole(facts.action),
+    disabled: facts.isDisabled,
     would_ask: asks.includes(undefined) ? undefined : asks.includes(true),
   };
   // Input for a session is measured from the frame it begins with.
   const base = at.all.find(f => f.session === frame.session);
   return {
-    ...found, element, target, sites: sitesOf(at, frame, covers), opens: facts.opens, takes: facts.takes, isGuarded: !!marks, call: at.call,
+    ...found, element, target, sites: sitesOf(at, frame, covers, allowed), opens: facts.opens, takes: facts.takes, call: at.call,
+    /** The same as long as it is the same element. */
+    place: `${frame.loader}:${frame.frame}:${node.backendNodeId}`,
     local: point && into(await at.place(base), point),
     /** What must be the same between a question and the input. */
     token: {
       document: frame.loader, frame: frame.frame, node: node.backendNodeId, target: targetId, main: mainId, item: itemId,
-      center: point?.map(Math.round) ?? null, ...sitesOf(at, frame, covers), opens: facts.opens, takes: facts.takes, ...element,
+      center: point?.map(Math.round) ?? null, ...sitesOf(at, frame, []), under: covers, opens: facts.opens, takes: facts.takes, ...element,
     },
   };
 }
@@ -266,7 +319,7 @@ async function sure(tab, stop, work) {
 export async function look(tab, { sites, stop, ...query }, point) {
   const allowed = new Set(sites.map(siteOf));
   const missing = (at, { frame }, covers) => {
-    const all = sitesOf(at, frame, covers);
+    const all = sitesOf(at, frame, covers, allowed);
     return Object.values(all).every(site => site === null || allowed.has(site)) ? null : all;
   };
   const once = async work => {
@@ -280,7 +333,7 @@ export async function look(tab, { sites, stop, ...query }, point) {
       const found = await reach(at, query).catch(async error => {
         if (!(error instanceof Told) || query.ref === undefined) throw error;
         const read = await known(at, query);
-        if (missing(at, read, null)) return missing(at, read, null);
+        if (missing(at, read, [])) return missing(at, read, []);
         await at.call(read.frame, reveal, read.object);
         await painted(at, read.frame);
         return null;
@@ -312,28 +365,40 @@ export async function look(tab, { sites, stop, ...query }, point) {
   return once(async at => {
     const found = await reach(at, query);
     const covers = await under(at, found);
-    return missing(at, found, covers) ?? describe(tab, at, found, !!query.focus);
+    return missing(at, found, covers) ?? describe(tab, at, found, !!query.focus, allowed);
   });
 }
 
 /**
  * The same again right before the input. `act` is called with it when it is what
- * the token says, and nothing is awaited in between.
+ * the token says, and nothing is awaited in between. Until `act` has ended no
+ * other part of the tab gets any input. `kind` is press, key, text or null for
+ * something that needs no input.
  */
-export async function again(tab, stop, { query, token }, guarded, isSame, act) {
+export async function again(tab, stop, { query, token }, kind, isSame, act) {
+  let input = null;
   const [found, free] = await sure(tab, stop, async at => {
-    if (query.fill || query.focus) return describe(tab, at, await reach(at, query), !!query.focus, guarded);
-    const frame = at.all.find(f => f.frame === token.frame && f.loader === token.document);
-    if (!frame) throw new Error(CHANGED);
-    await painted(at, frame);
-    return describe(tab, at, await reach(at, query).catch(error => {
+    const isAtPoint = !query.fill && !query.focus;
+    if (isAtPoint) {
+      const frame = at.all.find(f => f.frame === token.frame && f.loader === token.document);
+      if (!frame) throw new Error(CHANGED);
+      await painted(at, frame);
+      check(stop);
+    }
+    if (kind) input = await shut(tab, kind);
+    const reached = reach(at, query);
+    return describe(tab, at, await (isAtPoint ? reached.catch(error => {
       throw new Error(CHANGED, { cause: error });
-    }), false, guarded);
+    }) : reached), !!query.focus, null, input);
+  }).catch(async error => {
+    await input?.open();
+    throw error;
   });
   try {
     if (!isSame(token, found.token)) throw new Error(CHANGED);
-    return await act(found);
+    return await act({ ...found, input });
   } finally {
+    await input?.open();
     free();
   }
 }

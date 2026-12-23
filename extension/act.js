@@ -1,15 +1,17 @@
 // Real input for a tab, also while it is not visible. What is aimed at is told
 // first, see aim.js. After the application has decided, the input goes there only
 // if nothing about it has changed.
-import { CHANGED, Told, again, look, redrawn } from './aim.js';
-import { choose, hasKeyboard, setValue, takeKeyboard, valueOf } from './inspect.js';
+import { CHANGED, again, look, redrawn } from './aim.js';
+import { choose, hasKeyboard, holds, setValue, takeKeyboard, valueOf } from './inspect.js';
 import { keyOf } from './keys.js';
-import { check } from './link.js';
-import { awaiting, command, pressing } from './tabs.js';
+import { Told, check } from './link.js';
+import { command, pressing } from './tabs.js';
 
 /** What Chrome scrolls for one line of a wheel. */
 const LINE = 40;
-/** Until the guard has said that a press or a key has arrived. */
+/** Beside everything, so that nothing else is let go on. */
+const BESIDE = [-1, -1];
+/** Until the gate has said that an input has arrived. */
 const ARRIVES = 300;
 /** Of a text, before the field is looked at again. */
 const PART = 200;
@@ -17,6 +19,7 @@ const TWICE = 'It changed after the first click, so there was no second one. Loo
 const NO_FIELD = 'This is neither a text field nor a list with options. Press it instead.';
 const NO_OPTION = 'There is not exactly one option with this text. Look again.';
 const NO_FOCUS = 'It did not take the keyboard. Nothing was typed.';
+const PARTLY = 'It changed while the text was typed, so only a part of it may be there. Look again.';
 
 /** What was aimed at last in each tab. Its number is the token. */
 const aims = new Map();
@@ -42,7 +45,8 @@ export async function aim({ tab, sites, stop, id, cmd, ...query }) {
   if (!found.token) return found;
   const number = ++numbers;
   aims.set(tab, { number, query, token: found.token });
-  return { ...found.sites, ...found.element, opens: found.opens, takes: found.takes, point: found.point, token: number };
+  const { element, opens, takes, place, point } = found;
+  return { ...found.sites, ...element, opens, takes, place, point, token: number };
 }
 
 /** Every part, so that nobody can say yes to one thing and get another. */
@@ -51,27 +55,47 @@ const isSame = (one, other) => JSON.stringify(one) === JSON.stringify(other);
 const isSameField = (one, other) =>
   ['document', 'frame', 'node', 'page', 'site', 'secret', 'editable', 'canvas'].every(key => one[key] === other[key]);
 
-/** The answer says whether the input has arrived. Where no guard runs nobody knows. */
+/**
+ * Sends an input. From the first message on nobody can say that nothing has
+ * happened, so whatever goes wrong then only leaves it open whether it arrived.
+ */
+async function sending(tab, stop, work) {
+  check(stop);
+  pressing(tab);
+  try {
+    return (await work()) === true;
+  } catch {
+    check(stop);
+    return false;
+  }
+}
+
+/** The answer says whether the input has arrived. */
 export async function press({ tab, aim: number, count, stop }) {
   if (![1, 2].includes(count)) throw new Error('A press has 1 or 2 clicks.');
   const aim = aimedAt(tab, number);
   let sure = true;
   for (let clickCount = 1; sure && clickCount <= count; clickCount++) {
-    const input = awaiting(tab);
-    const click = async ({ frame, local, isGuarded }) => {
-      const send = (type, buttons, at = local) => {
+    const click = ({ frame, local, input }) => sending(tab, stop, async () => {
+      const send = (of, type, buttons, at) => {
         check(stop);
-        return mouse(tab, frame, type, at, { button: 'left', buttons, clickCount });
+        return mouse(tab, of, type, at, { button: 'left', buttons, clickCount });
       };
+      let isRight;
+      try {
+        await send(frame, 'mousePressed', 1, local);
+        isRight = await input.arrived(ARRIVES);
+        await send(frame, 'mouseReleased', 0, isRight ? local : BESIDE);
+      } catch (error) {
+        // The frame may have gone with the button still down.
+        await send(null, 'mouseReleased', 0, BESIDE);
+        throw error;
+      }
+      return isRight;
+    });
+    sure = await again(tab, stop, aim, 'press', isSame, click).catch(error => {
       check(stop);
-      pressing(tab);
-      await send('mousePressed', 1);
-      sure = isGuarded && (await input.arrived(ARRIVES)) === true;
-      // Let go beside everything, so that nothing else is pressed.
-      await send('mouseReleased', 0, sure || !isGuarded ? local : [-1, -1]);
-    };
-    await again(tab, stop, aim, { number: input.number, kind: 'press' }, isSame, click).catch(error => {
-      throw clickCount > 1 && error.message === CHANGED ? new Error(TWICE) : error;
+      throw clickCount > 1 ? new Told(TWICE) : error;
     });
   }
   return { sure };
@@ -79,16 +103,14 @@ export async function press({ tab, aim: number, count, stop }) {
 
 export async function key({ tab, aim: number, key: combo, stop }) {
   const params = keyOf(combo);
-  const input = awaiting(tab);
-  let sure = false;
-  await again(tab, stop, aimedAt(tab, number), { number: input.number, kind: 'key' }, isSame, async ({ frame, isGuarded }) => {
-    check(stop);
-    pressing(tab);
-    await stroke(tab, frame, params, stop);
-    sure = isGuarded && (await input.arrived(ARRIVES)) === true;
-  });
+  const sure = await again(tab, stop, aimedAt(tab, number), 'key', isSame, found => strike(tab, stop, found, params));
   return { sure };
 }
+const strike = (tab, stop, { frame, input }, params) =>
+  sending(tab, stop, async () => {
+    await stroke(tab, frame, params, stop);
+    return input.arrived(ARRIVES);
+  });
 async function stroke(tab, frame, params, stop) {
   await command(tab, frame, 'Input.dispatchKeyEvent', { type: params.text ? 'keyDown' : 'rawKeyDown', ...params });
   check(stop);
@@ -99,16 +121,24 @@ async function stroke(tab, frame, params, stop) {
 /** Types where the keyboard is, without line breaks. */
 export async function insert({ tab, aim: number, text, stop }) {
   if (typeof text !== 'string' || text.length > PART) throw new Error(`Text comes in parts of ${PART} characters.`);
-  await again(tab, stop, aimedAt(tab, number), null, isSameField, ({ frame }) => {
-    check(stop);
-    return command(tab, frame, 'Input.insertText', { text });
-  });
+  return { sure: await put(tab, stop, aimedAt(tab, number).token, text) };
 }
+/**
+ * One part of a text, for the field of this token and only while it has the
+ * keyboard. That is looked for from the page down through all frames.
+ */
+const put = (tab, stop, token, text) =>
+  again(tab, stop, { query: { focus: true }, token }, 'text', isSameField, ({ frame, hit, call, input }) =>
+    sending(tab, stop, async () => {
+      await command(tab, frame, 'Input.insertText', { text });
+      return (await input.arrived(ARRIVES)) && call(frame, holds, hit, [text]);
+    }));
 
 /** Replaces what a field holds, or chooses an option. Gives what it holds then. */
 export async function set({ tab, aim: number, text, stop }) {
   if (typeof text !== 'string') throw new Error('The text is missing.');
-  return again(tab, stop, aimedAt(tab, number), null, isSame, async ({ frame, hit, takes, element, call }) => {
+  const { query, token } = aimedAt(tab, number);
+  return again(tab, stop, { query, token }, null, isSame, async ({ frame, hit, takes, element, call }) => {
     check(stop);
     if (takes === 'option') {
       const isChosen = await call(frame, choose, hit, [text]);
@@ -121,17 +151,19 @@ export async function set({ tab, aim: number, text, stop }) {
     }
     if (!element.editable) throw new Told(NO_FIELD);
     await call(frame, takeKeyboard, hit);
-    const holder = async () => {
-      const now = await call(frame, hasKeyboard, hit);
-      check(stop);
-      return now;
-    };
-    const first = await holder();
+    const first = await call(frame, hasKeyboard, hit);
+    check(stop);
     if (!first) throw new Told(NO_FOCUS);
-    if (!text && !first.isEmpty) await stroke(tab, frame, keyOf('backspace'), stop);
-    for (const part of partsOf(text)) {
-      if (!(await holder())) throw new Error(CHANGED);
-      await command(tab, frame, 'Input.insertText', { text: part });
+    if (!text && !first.isEmpty) {
+      const clear = found => strike(tab, stop, found, keyOf('backspace'));
+      await again(tab, stop, { query: { focus: true }, token }, 'key', isSameField, clear);
+    }
+    for (const [i, part] of partsOf(text).entries()) {
+      const sure = await put(tab, stop, token, part).catch(error => {
+        check(stop);
+        throw i ? new Told(PARTLY) : error;
+      });
+      if (!sure) return { value: '', sure };
     }
     return { value: await call(frame, valueOf, hit) };
   });

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { keyOf } from '../keys.js';
-import { ask, calls, methods, start } from './fake.js';
+import { answers, ask, calls, happens, methods, start, until } from './fake.js';
 import { SITE, aim, begin, page } from './page.js';
 
 const inputs = () => calls.filter(c => /^Input\./.test(c.method) && c.params.type !== 'mouseMoved').map(c => c.params);
@@ -17,14 +17,15 @@ test('aim tells what a press would reach', async () => {
   Object.assign(page, { around: [['link', 'More'], ['generic', '']] });
   Object.assign(page.facts, { around: ['Read more', 'City'], labels: [false, true], href: 'https://b.example/', submits: true });
   const { ok } = await aim();
-  const { token, point, ...told } = ok;
+  const { token, point, place, ...told } = ok;
   assert.ok(token);
+  assert.equal(place, 'L1:main 7:5');
   assert.deepEqual(point, [50, 40]);
   assert.deepEqual(told, {
     page: SITE, site: SITE, under: null, role: 'Button', name: 'Save', text: 'Save',
     around: [['Link', 'More'], ['Link', 'Read more'], ['Label', ''], ['Label', 'City']],
     submits: true, search: false, secret: false, secret_form: false, editable: false, canvas: false,
-    href: 'https://b.example/', download: false, would_ask: false, opens: null, takes: 'text',
+    href: 'https://b.example/', download: false, action: null, disabled: false, would_ask: false, opens: null, takes: 'text',
   });
   assert.deepEqual(inputs(), [], 'the pointer goes there, and nothing is pressed');
 });
@@ -140,9 +141,9 @@ test('a press is one press, and two are looked at twice', async () => {
 });
 
 test('a press that did not arrive is told and not repeated', async () => {
-  for (const [arrives, marks, last] of [[false, [false, false], [-1, -1]], [null, [false, false], [-1, -1]], [true, null, [50, 40]]]) {
+  for (const [arrives, from, last] of [[false, 9, [-1, -1]], [null, 9, [-1, -1]], [true, 1, [-1, -1]]]) {
     await open();
-    Object.assign(page, { arrives, marks });
+    Object.assign(page, { arrives, from });
     const { ok } = await aim();
     assert.deepEqual(await ask('press', { tab: 7, aim: ok.token, count: 2 }), { ok: { sure: false } });
     assert.deepEqual(inputs().map(p => p.type), ['mousePressed', 'mouseReleased']);
@@ -150,15 +151,103 @@ test('a press that did not arrive is told and not repeated', async () => {
   }
 });
 
+/** What was said to the gates, with the session: shut or open. */
+const gates = () => calls.flatMap(({ method, params, session }) => {
+  const what = method === 'Runtime.evaluate' && /\)\.(shut|open)\(\d/.exec(params.expression)?.[1];
+  return what ? [[what, session]] : method === 'Input.dispatchMouseEvent' && params.type === 'mousePressed' ? [['press', session]] : [];
+});
+const frame = (sessionId, more) =>
+  happens(7, 'Target.attachedToTarget', { sessionId, targetInfo: { type: 'iframe', targetId: sessionId, url: SITE }, ...more });
+const isRunning = session => () => calls.some(c => c.session === session && c.method === 'Runtime.runIfWaitingForDebugger');
+
+test('every frame is shut before a press and open after it', async () => {
+  await open();
+  frame('s');
+  await until('it is prepared', isRunning('s'));
+  answers['DOM.getFrameOwner'] = () => ({ backendNodeId: 99 });
+  const { ok } = await aim();
+  calls.length = 0;
+  assert.ok((await ask('press', { tab: 7, aim: ok.token, count: 1 })).ok);
+  const all = gates().map(([what, session]) => `${what} ${session ?? 'page'}`);
+  assert.deepEqual(all.slice(0, 2).toSorted(), ['shut page', 'shut s']);
+  assert.deepEqual([all[2], ...all.slice(3).toSorted()], ['press page', 'open page', 'open s']);
+  // Documents that come only now are shut as well, and later ones are not.
+  const scripts = method => calls.filter(c => c.method === `Page.${method}ScriptToEvaluateOnNewDocument`).length;
+  assert.deepEqual([scripts('add'), scripts('remove')], [2, 2]);
+});
+
+test('without a gate that is shut nothing is sent, and it is opened again', async () => {
+  await open();
+  const { ok } = await aim();
+  calls.length = 0;
+  page.isShut = false;
+  assert.deepEqual(await ask('press', { tab: 7, aim: ok.token, count: 1 }), { error: 'changed' });
+  assert.deepEqual(inputs(), []);
+  assert.equal(gates().at(-1)[0], 'open');
+  // A page that stands still.
+  const evaluate = answers['Runtime.evaluate'];
+  answers['Runtime.evaluate'] = params => (/\.shut\(/.test(params.expression) ? new Promise(() => {}) : evaluate(params));
+  assert.match((await ask('press', { tab: 7, aim: ok.token, count: 1 })).error, /does not answer, so nothing was sent/);
+  assert.deepEqual(inputs(), []);
+});
+
+test('a frame that comes during a press waits for its end', async () => {
+  await open();
+  const { ok } = await aim();
+  const answer = answers['Input.dispatchMouseEvent'];
+  let goOn;
+  answers['Input.dispatchMouseEvent'] = async params => {
+    if (params.type === 'mousePressed') await new Promise(done => (goOn = done));
+    return answer(params);
+  };
+  const press = ask('press', { tab: 7, aim: ok.token, count: 1 });
+  await until('it is pressed', () => goOn);
+  frame('new', { waitingForDebugger: true });
+  await until('it is prepared', () => calls.some(c => c.session === 'new' && c.method === 'Target.setAutoAttach'));
+  await new Promise(done => setTimeout(done, 20));
+  assert.ok(!isRunning('new')());
+  goOn();
+  assert.deepEqual(await press, { ok: { sure: true } });
+  await until('it goes on', isRunning('new'));
+});
+
+test('an error after a press was sent only leaves it open', async () => {
+  await open();
+  const { ok } = await aim();
+  const answer = answers['Input.dispatchMouseEvent'];
+  answers['Input.dispatchMouseEvent'] = params => {
+    if (params.type === 'mousePressed') throw new Error('Session with given id not found.');
+    return answer(params);
+  };
+  assert.deepEqual(await ask('press', { tab: 7, aim: ok.token, count: 2 }), { ok: { sure: false } });
+  const { type, x, y } = inputs().at(-1);
+  assert.deepEqual([type, x, y], ['mouseReleased', -1, -1], 'no button stays down');
+});
+
+test('what is asked of a frame that goes fails with it', async () => {
+  await open();
+  frame('s');
+  await until('it is prepared', isRunning('s'));
+  answers['Page.getFrameTree'] = (_, tab, session) => {
+    if (session) return new Promise(() => {});
+    return { frameTree: { frame: { id: 'main 7', url: page.url, securityOrigin: SITE, loaderId: page.loader } } };
+  };
+  const from = Date.now();
+  const aimed = aim();
+  happens(7, 'Target.detachedFromTarget', { sessionId: 's' });
+  assert.ok((await aimed).ok);
+  assert.ok(Date.now() - from < 250);
+});
+
 test('text goes only where the keyboard was', async () => {
   await open();
   Object.assign(page.facts, { isInput: true, editable: true });
   const { ok } = await aim({ focus: true });
   const insert = text => ask('insert', { tab: 7, aim: ok.token, text });
-  assert.deepEqual(await insert('Ada'), { ok: {} });
+  assert.deepEqual(await insert('Ada'), { ok: { sure: true } });
   // Suggestions are no other field.
   Object.assign(page, { item: 8, name: 'Ada Lovelace' });
-  assert.deepEqual(await insert(' L'), { ok: {} });
+  assert.deepEqual(await insert(' L'), { ok: { sure: true } });
   assert.equal(page.value, 'Ada L');
   assert.ok((await insert('x'.repeat(201))).error);
   for (const change of [() => (page.hit = 6), () => (page.loader = 'L2'), () => (page.marks = [true, false]), () => (page.facts.editable = false)]) {
@@ -178,10 +267,9 @@ test('a field is filled in parts, each after a look at the keyboard', async () =
   const text = `${'x'.repeat(199)}😀${'y'.repeat(250)}`;
   assert.deepEqual(await set(text), { ok: { value: text } });
   assert.deepEqual(inputs().map(p => p.text.length), [199, 200, 52]);
-  let looks = 0;
   page.value = '';
-  page.asked = name => name === 'hasKeyboard' && ++looks === 3 && (page.keyboard = false);
-  assert.deepEqual(await set(text), { error: 'changed' });
+  page.asked = name => name === 'holds' && (page.hit = 6);
+  assert.match((await set(text)).error, /only a part/);
   assert.equal(page.value.length, 199);
   begin();
   Object.assign(page.facts, { isInput: true, editable: true });

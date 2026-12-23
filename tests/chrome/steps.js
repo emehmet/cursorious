@@ -2,9 +2,8 @@
 export const isReal = true;
 
 export default async t => {
-  const { agent, ok, page, site, otherSite, sleep, until, hits, inWorker, isUserShown } = t;
-  let shown = true;
-  const watch = setInterval(() => isUserShown().then(is => (shown &&= is), () => {}), 100);
+  const { agent, ok, page, site, otherSite, sleep, until, hits, inWorker, watching } = t;
+  const watched = watching();
   const list = () => agent.call('look', { tab: 'list' });
 
   // Without an answer everything is a no.
@@ -106,6 +105,6 @@ export default async t => {
   agent.say(...chromeToo, shop, ['in your tab', true], ['senin', true]);
   const left = await user([{ go: `${site}/other.html` }]);
   ok('and leaving it another one', /did not allow this action/.test(left.error) && /leave “The user's tab” and open/.test(agent.asked().at(-1)), left);
-  clearInterval(watch);
-  ok('the tab of the user was shown all the time', shown && (await isUserShown()));
+  const seen = await watched();
+  ok('the tab of the user was shown all the time, and Chrome did not come to the front', seen.looks > 20 && !seen.inFront && !seen.notShown, seen);
 };

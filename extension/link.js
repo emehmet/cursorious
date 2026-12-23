@@ -18,6 +18,9 @@ export function check(stop) {
   if (isStale(stop)) throw new Error('stopped');
 }
 
+/** What the agent is told, unlike what Chrome says when a document has gone meanwhile. */
+export class Told extends Error {}
+
 /**
  * For every text of a page that is shortened. The application refuses a line
  * with half a character, and then nobody gets an answer.

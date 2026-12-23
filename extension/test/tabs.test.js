@@ -583,6 +583,7 @@ test('when the port closes everything is let go within a second', async () => {
 test('only the page itself is held', async () => {
   await start();
   await ask('attach', { tab: 7 });
+  happens(7, 'Target.attachedToTarget', { sessionId: 's', targetInfo: { type: 'iframe', targetId: 's' } });
   pauses('frame', 'other frame');
   pauses('target', 'main 7', 's');
   await settle();

@@ -1,6 +1,7 @@
 // The tabs the debugger is attached to.
 import { AHEAD, BINDING, GUARD, OFF, ON, WOULD_ASK } from './guard.js';
-import { check, cut, send } from './link.js';
+import { ARRIVED, GATE, WORLD } from './gate.js';
+import { Told, check, cut, send } from './link.js';
 import { begun, isShown } from './windows.js';
 
 const DEBUGGER = '1.3';
@@ -10,6 +11,7 @@ const SOON = 3000;
 const PATIENCE = 300;
 /** The same for all frames of a page together. */
 const FRAMES = 1000;
+const BUSY = 'A part of the page does not answer, so nothing was sent to it. Look again.';
 const LONGEST_PAYLOAD = 64 * 1024;
 const LONGEST_TEXT = 10_000;
 const MOST_TOLD = 50;
@@ -71,13 +73,25 @@ const newState = tab => ({
   reports: new Map(),
   /** Called with the next report. */
   onReport: [],
-  /** Input that is on its way, by its number. */
+  /** Input that is on its way, by its number: from which frame its arrival counts, and what was said. */
   inputs: new Map(),
+  /** Until its end no new frame begins to run. */
+  shut: null,
   timer: 0,
 });
 
-const tell = ({ tab }, session, method, params) =>
+const say = (tab, session, method, params) =>
   chrome.debugger.sendCommand(session ? { tabId: tab, sessionId: session } : { tabId: tab }, method, params);
+/** Measured: what was sent to a frame that goes meanwhile is never answered. So it fails with the frame. */
+async function tell({ tab, sessions }, session, method, params) {
+  if (!session) return say(tab, null, method, params);
+  const waiting = sessions.get(session)?.waiting;
+  if (!waiting) throw new Error('The frame is gone.');
+  return new Promise((done, fail) => {
+    waiting.add(fail);
+    say(tab, session, method, params).then(done, fail).finally(() => waiting.delete(fail));
+  });
+}
 
 function working(tab) {
   const state = attached.get(tab);
@@ -149,7 +163,7 @@ const attachFrames = (state, session) =>
   tell(state, session, 'Target.setAutoAttach', {
     autoAttach: true, waitForDebuggerOnStart: state.isOn, flatten: true,
   });
-/** Frames and workers wait for this. After a `detach` they go on by themselves. */
+/** Frames wait for this, and workers too. After a `detach` they go on by themselves. */
 const letRun = (state, session) => tell(state, session, 'Runtime.runIfWaitingForDebugger').catch(() => {});
 
 /** Holds page loads back and catches new tabs from now on. */
@@ -212,10 +226,18 @@ async function prepare(state, session, still) {
   await say('Page.enable');
   await say('Runtime.enable');
   await say('Runtime.addBinding', { name: BINDING });
+  await say('Runtime.addBinding', { name: ARRIVED, executionContextName: WORLD });
   await say('Page.addScriptToEvaluateOnNewDocument', { source: GUARD });
+  await say('Page.addScriptToEvaluateOnNewDocument', { source: GATE, worldName: WORLD });
   await everywhere(state, GUARD, session);
   still();
   if (!session) state.main = (await tree(state, null))[0].frame;
+  still();
+  // As early as possible, as whoever listens first hears of an event first. A frame
+  // that waits has no document yet, and the script above comes first there.
+  if (!state.sessions.get(session).isWaiting) {
+    await briefly(tree(state, session).then(all => Promise.allSettled(all.map(frame => inWorld(state, frame, GATE)))));
+  }
   still();
   await say('Network.enable');
   // Measured: a page load answered by a service worker is never held.
@@ -230,13 +252,13 @@ async function prepare(state, session, still) {
   still();
 }
 
-function prepareFrame(state, session, { targetId, url }, around) {
-  state.sessions.set(session, { frame: targetId, url, around });
+function prepareFrame(state, session, { targetId, url }, isWaiting, around) {
+  state.sessions.set(session, { frame: targetId, url, around, isWaiting, waiting: new Set() });
   const still = () => {
     if (state.isGone || !state.sessions.has(session)) throw new Error('gone');
   };
   // It fails when the frame goes, and then there is nothing to hold.
-  const work = prepare(state, session, still).catch(() => {}).then(() => letRun(state, session));
+  const work = prepare(state, session, still).catch(() => {}).then(() => state.shut).then(() => letRun(state, session));
   state.preparing.add(work);
   work.then(() => state.preparing.delete(work));
 }
@@ -538,16 +560,91 @@ async function forgetEmpty(tab) {
 /** Notes a press, as a new tab right after it is wanted. */
 export const pressing = tab => (working(tab).pressedAt = Date.now());
 
+/** Runs in the world of its own that a frame has. */
+async function inWorld(state, { session, frame }, expression) {
+  const { executionContextId } = await tell(state, session, 'Page.createIsolatedWorld', { frameId: frame, worldName: WORLD });
+  const params = { expression, contextId: executionContextId, returnByValue: true };
+  const { result, exceptionDetails } = await tell(state, session, 'Runtime.evaluate', params);
+  if (exceptionDetails) throw new Error('The gate does not answer.');
+  return result?.value;
+}
+
 /**
- * A number for the guard, which then says where the next input has arrived.
- * `arrived` gives true or false, or undefined if nothing came in time.
+ * From now on no frame of the tab lets any input through, see gate.js. Then one
+ * node is named with `expect`, and at the end, whatever has happened, `open` is
+ * called. `kind` is press, key or text.
  */
-export function awaiting(tab) {
-  const { inputs } = working(tab);
+export async function shut(tab, kind) {
+  const state = working(tab);
   const number = ++numbers;
-  const answer = new Promise(done => inputs.set(number, done));
-  const arrived = ms => Promise.race([answer, wait(ms)]).finally(() => inputs.delete(number));
-  return { number, arrived };
+  const input = { from: null, isRight: undefined, isSaid: null };
+  const isSaid = new Promise(done => (input.isSaid = done));
+  state.inputs.set(number, input);
+  let goOn;
+  state.shut = new Promise(done => (goOn = done));
+  const shutting = `${GATE}.shut(${number}, ${JSON.stringify(kind)})`;
+  const scripts = [];
+  let all = [];
+  let isOver = false;
+
+  const open = async () => {
+    isOver = true;
+    state.inputs.delete(number);
+    goOn();
+    const openIn = frames => Promise.allSettled(frames.map(frame => inWorld(state, frame, `${GATE}.open(${number})`)));
+    const removed = scripts.map(([session, script]) => script.then(({ identifier }) => removeScript(state, session, identifier)));
+    // Documents that came meanwhile have shut themselves.
+    const isNew = ({ loader }) => !all.some(one => one.loader === loader);
+    const late = Promise.allSettled(removed).then(() => allFrames(state)).then(now => openIn(now.filter(isNew)));
+    await briefly([openIn(all), late]);
+  };
+  /** Frames come and go, so one that fails is looked for once more. */
+  const shutAll = async mayFail => {
+    // One that waits for its guard cannot get any input yet.
+    const isRunning = ({ session }) => {
+      const { isPrepared, isWaiting } = state.sessions.get(session) ?? {};
+      return isPrepared || !isWaiting;
+    };
+    all = (await allFrames(state)).filter(isRunning);
+    const done = await Promise.all(all.map(frame => inWorld(state, frame, shutting).catch(() => false)));
+    if (isOver || done.every(isShut => isShut === true)) return;
+    if (!mayFail) throw new Error('changed');
+    await shutAll(false);
+  };
+  try {
+    // First for the documents that are still to come, so that none is left out.
+    for (const session of state.sessions.keys()) {
+      const script = tell(state, session, 'Page.addScriptToEvaluateOnNewDocument', { source: shutting, worldName: WORLD });
+      scripts.push([session, script]);
+    }
+    const work = Promise.allSettled(scripts.map(([, script]) => script)).then(() => shutAll(true));
+    work.catch(() => {});
+    const isLate = await Promise.race([work.then(() => false), wait(FRAMES).then(() => true)]);
+    if (isLate) throw new Told(BUSY);
+  } catch (error) {
+    await open();
+    throw error;
+  }
+  return {
+    number, open,
+    /** Only what this context says of its own counts as a yes. */
+    from: (session, context) => (input.from = { session, context }),
+    /** True or false, or undefined if nothing came in time. */
+    async arrived(ms) {
+      await Promise.race([isSaid, wait(ms)]);
+      return input.isRight;
+    },
+  };
+}
+/** A no counts from anywhere, and stays. */
+function hearArrival(state, session, payload, context) {
+  const { number, isRight } = JSON.parse(payload);
+  const input = state.inputs.get(number);
+  if (!input) return;
+  const { from } = input;
+  const isItsOwn = from?.session === session && from.context === context;
+  input.isRight = input.isRight !== false && isRight === true && isItsOwn;
+  input.isSaid();
 }
 
 /** The page can say this too, so it is checked like any other input. */
@@ -564,7 +661,6 @@ function hear(state, session, payload, context) {
     state.reports.set(of?.frame ?? null, { asks: said.asks === true, at: Date.now() });
     state.onReport.splice(0).forEach(done => done());
   }
-  if (said?.what === 'input') state.inputs.get(said.number)?.(said.isRight === true);
   // An empty one is often a window for signing in that gets its address later.
   const url = said?.what === 'popup' && (said.url === EMPTY ? EMPTY : typeof said.url === 'string' && web(said.url));
   if (!url || !state.isOn || Date.now() - state.pressedAt > SOON) return;
@@ -587,6 +683,7 @@ const on = {
   },
   'Runtime.bindingCalled'(state, session, { name, payload, executionContextId }) {
     if (name === BINDING) hear(state, session, payload, executionContextId);
+    if (name === ARRIVED) hearArrival(state, session, payload, executionContextId);
   },
   'Page.frameNavigated'(state, session, { frame }) {
     if (!session && !frame.parentId) state.main = frame.id;
@@ -608,12 +705,14 @@ const on = {
     if (state.isOn) everywhere(state, ON);
   },
   'Fetch.requestPaused': holdRequest,
-  'Target.attachedToTarget'(state, session, { sessionId, targetInfo }) {
-    if (targetInfo.type === 'iframe') prepareFrame(state, sessionId, targetInfo, session);
-    else letRun(state, sessionId);
+  'Target.attachedToTarget'(state, session, { sessionId, targetInfo, waitingForDebugger }) {
+    if (targetInfo.type === 'iframe') prepareFrame(state, sessionId, targetInfo, waitingForDebugger, session);
+    else say(state.tab, sessionId, 'Runtime.runIfWaitingForDebugger').catch(() => {});
   },
   'Target.detachedFromTarget'(state, session, { sessionId }) {
+    const waiting = state.sessions.get(sessionId)?.waiting ?? [];
     state.sessions.delete(sessionId);
+    for (const fail of waiting) fail(new Error('The frame is gone.'));
     on['Runtime.executionContextsCleared'](state, sessionId);
     // Measured: of the frames inside it Chrome says nothing.
     for (const [inside, { around }] of state.sessions) {

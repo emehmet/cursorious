@@ -33,33 +33,6 @@ function guard() {
     };
   }
 
-  // Input of the agent. When the page has just moved, Chrome may lead it to
-  // something else, and there it does nothing.
-  let aim = null;
-  const isAt = (event, node) => {
-    const path = event.composedPath();
-    if (path.includes(node)) return true;
-    // Of a closed shadow root only what it belongs to is told.
-    let { host } = node.getRootNode();
-    while (host && host !== path[0]) ({ host } = host.getRootNode());
-    return !!host;
-  };
-  const receive = event => {
-    if (!aim || !event.isTrusted) return;
-    if (Date.now() > aim.until) return void (aim = null);
-    if (aim.isRight === undefined && event.type === { press: 'pointerdown', key: 'keydown' }[aim.kind]) {
-      aim.isRight = isAt(event, aim.node);
-      tell({ what: 'input', number: aim.number, isRight: aim.isRight });
-    }
-    if (aim.isRight === false) {
-      event.stopImmediatePropagation();
-      event.preventDefault();
-    }
-  };
-  for (const type of [
-    'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'keydown', 'keypress', 'beforeinput', 'keyup',
-  ]) window.addEventListener(type, receive, { capture: true, passive: false });
-
   // Leaving with unsaved text. The extension holds the request instead.
   let trial = null;
   let olderAsks = false;
@@ -132,8 +105,14 @@ function guard() {
     if (link.hasAttribute('download') && (url?.origin === location.origin || url?.protocol === 'data:')) return null;
     return { url: url?.href, post: false };
   };
+  // A form gives its fields in place of its own properties.
+  const { getAttribute, querySelectorAll } = Element.prototype;
+  const [parentOf, isIn] = ['parentNode', 'isConnected'].map(key => {
+    const { get } = Object.getOwnPropertyDescriptor(Node.prototype, key);
+    return node => get.call(node);
+  });
   const ofForm = (form, button) => {
-    const get = name => button?.getAttribute(`form${name}`) ?? form.getAttribute(name);
+    const get = name => button?.getAttribute(`form${name}`) ?? getAttribute.call(form, name);
     const target = get('target') || baseTarget();
     const method = (get('method') ?? '').toLowerCase();
     if (!target || method === 'dialog' || !opensTab(target)) return null;
@@ -196,7 +175,7 @@ function guard() {
   };
   const submit = HTMLFormElement.prototype.submit;
   HTMLFormElement.prototype.submit = function () {
-    const popup = isOn() && this.isConnected && ofForm(this);
+    const popup = isOn() && isIn(this) && ofForm(this);
     if (popup) tell({ what: 'popup', sized: false, ...popup });
     else submit.call(this);
   };
@@ -216,7 +195,9 @@ function guard() {
   const mark = node => {
     if (/^(input|textarea)$/.test(node?.localName) && isSecret(node)) keep(node);
   };
-  const markAll = root => root.querySelectorAll?.('input, textarea').forEach(mark);
+  const markAll = root => {
+    if (root instanceof Element) querySelectorAll.call(root, 'input, textarea').forEach(mark);
+  };
   const observer = new MutationObserver(changes => {
     for (const { target, addedNodes, attributeName, oldValue } of changes) {
       if (attributeName === 'type' && /^password$/i.test(oldValue)) keep(target);
@@ -228,7 +209,7 @@ function guard() {
     }
   });
   const look = () => {
-    markAll(document);
+    Document.prototype.querySelectorAll.call(document, 'input, textarea').forEach(mark);
     observer.observe(document, {
       subtree: true, childList: true, attributeOldValue: true,
       attributeFilter: ['type', 'autocomplete', 'class', 'style'],
@@ -260,16 +241,19 @@ function guard() {
     all = all.filter(field => field.deref());
     return all.map(field => field.deref()).filter(Boolean);
   };
-  /**
-   * Whether a field is or was secret, and whether there is such a one beside it.
-   * With a number the next input is awaited at `node`.
-   */
-  const aimed = (node, field, number, kind) => {
+  /** The form around a field, also when it is in the shadow root of a component. */
+  const formOf = field => {
+    if (field.form) return field.form;
+    for (let node = field; node; node = node.assignedSlot ?? parentOf(node) ?? node.host) if (node instanceof HTMLFormElement) return node;
+    return null;
+  };
+  /** Whether a field is or was secret, and whether there is such a one beside it. */
+  const aimed = field => {
     const all = marked();
     if (!all) return null;
-    if (number !== undefined) aim = { node, number, kind, until: Date.now() + 1000 };
+    const form = formOf(field);
     const isBeside = one =>
-      one.isConnected && (field.form ? one.form === field.form : !one.form && one.checkVisibility({ visibilityProperty: true }));
+      one.isConnected && formOf(one) === form && (!!form || one.checkVisibility({ visibilityProperty: true }));
     return [isMarked(field), all.some(isBeside)];
   };
   Object.defineProperties(state, {

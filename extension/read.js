@@ -1,5 +1,6 @@
 // A page and its frames as a short list: what can be used, what is written
 // there and how it is divided. The full tree of a long page has many megabytes.
+import { WORLD } from './gate.js';
 import { SECRETS } from './guard.js';
 import { check, cut } from './link.js';
 import { command, contextOf, frames } from './tabs.js';
@@ -32,7 +33,6 @@ const SPARE = 1000;
 /** A shorter secret is part of too many words. */
 const SHORTEST_SECRET = 4;
 const MASK = '-webkit-text-security';
-export const WORLD = 'cursorious';
 
 const wait = ms => new Promise(done => setTimeout(done, ms));
 

@@ -328,8 +328,27 @@ async function begin() {
   };
   const isUserShown = () => inWorker(`chrome.tabs.get(${user.tab}).then(t => t.active)`);
 
+  /** Looks all the time until `check()` ends it: the tab of the user is shown and Chrome is not in front. */
+  const watching = () => {
+    const seen = { inFront: 0, notShown: 0, looks: 0 };
+    let isOver = false;
+    const work = (async () => {
+      while (!isOver) {
+        const [{ pid }, isShown] = await Promise.all([inFront(), isUserShown(), sleep(50)]);
+        seen.looks++;
+        if (pid === chrome.pid) seen.inFront++;
+        if (!isShown) seen.notShown++;
+      }
+    })();
+    return async () => {
+      isOver = true;
+      await work;
+      return seen;
+    };
+  };
+
   return {
-    agent, app, devtools, dialogs, downloads, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, place, pressAt, sessions, site, sleep, until,
+    agent, app, watching, devtools, dialogs, downloads, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, place, pressAt, sessions, site, sleep, until,
     user: user.tab,
     press: async (tab, selector) => pressAt(tab, await place(tab, selector)),
     /** Loads a page through the application and allows what is held for it. */
@@ -350,12 +369,9 @@ async function begin() {
      */
     async quiet(what, act, check) {
       const result = await act();
-      const seen = { inFront: 0, notShown: 0 };
-      for (const last = Date.now() + WATCHED; Date.now() < last;) {
-        const [{ pid }, isShown] = await Promise.all([inFront(), isUserShown(), sleep(50)]);
-        if (pid === chrome.pid) seen.inFront++;
-        if (!isShown) seen.notShown++;
-      }
+      const end = watching();
+      await sleep(WATCHED);
+      const seen = await end();
       const checked = await check(result);
       ok(what, checked === true && !seen.inFront && !seen.notShown, checked, seen);
     },

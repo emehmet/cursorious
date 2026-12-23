@@ -6,43 +6,41 @@ const NODE = 5;
 
 /**
  * What Chrome says of it. A test changes this, also between two commands. `hit`
- * is the node on top, `facts` what `inspect` finds and `arrives` where the guard
- * sees the input: true, false or null for nowhere.
+ * is the node on top, `facts` what `inspect` finds and `arrives` where the gate
+ * sees the input: true, false or null for nowhere. `from` is the context that says so.
  */
 export const page = {};
 export function begin(tab = 7) {
   Object.assign(page, {
     hit: NODE, loader: 'L1', role: 'button', name: 'Save', item: null, leaves: false, around: [], marks: [false, false],
-    arrives: true, rect: [10, 20, 100, 40], isReached: true, url: `${SITE}/`, frame: null, keyboard: true, value: '',
+    arrives: true, from: 9, isShut: true, rect: [10, 20, 100, 40], isReached: true, url: `${SITE}/`, frame: null, keyboard: true, value: '',
     facts: {
-      tag: 'button', isEditor: false, isLabel: false, isInput: false, isLost: false, opens: null, takes: 'text',
-      editable: false, canvas: false, href: null, submits: false, search: false, download: false, secret: false,
+      tag: 'button', isEditor: false, isLabel: false, isInput: false, isLost: false, opens: null, takes: 'text', isDisabled: false,
+      editable: false, canvas: false, href: null, action: null, submits: false, search: false, download: false, secret: false,
       secretForm: false, hasInputs: false, text: 'Save', around: [], labels: [],
     },
   });
-  let armed = null;
+  let [shut, expected] = [null, null];
   const object = node => (node === null ? { type: 'object', subtype: 'null', value: null } : { objectId: `node ${node}` });
   const nodeOf = id => Number(/\d+/.exec(id)?.[0]);
   const parts = () => [page.hit, page.hit, page.hit, page.item, null, ...page.around.map((_, i) => 100 + i)];
   const functions = {
     find: () => ({ result: object(page.hit) }),
-    findFrame: () => ({ result: object(null) }),
     places: () => ({ result: { value: page.rect ? [page.rect] : [] } }),
     isReachedBy: () => ({ result: { value: page.isReached } }),
     inspect: ([known]) => ({ result: known.objectId ? { value: page.facts } : { objectId: 'list' } }),
-    askGuard: ([, number]) => {
-      if (number.value !== null && page.marks) armed = number.value;
-      return { result: { value: page.marks } };
-    },
+    askGuard: () => ({ result: { value: page.marks } }),
+    expect: ([number]) => ({ result: { value: number.value === shut && !!(expected = shut) } }),
+    holds: ([text]) => ({ result: { value: page.value.includes(text.value) } }),
     choose: ([text]) => ({ result: text.value === page.option ? { value: true } : {} }),
     hasKeyboard: () => ({ result: { value: page.keyboard ? { isEmpty: !page.value } : null } }),
     valueOf: () => ({ result: { value: page.value } }),
   };
   const arrives = () => {
-    if (armed === null || page.arrives === null) return;
-    const payload = JSON.stringify({ what: 'input', number: armed, isRight: page.arrives });
-    armed = null;
-    happens(tab, 'Runtime.bindingCalled', { name: 'cursoriousAsk', executionContextId: 1, payload });
+    if (expected === null || page.arrives === null) return;
+    const payload = JSON.stringify({ number: expected, isRight: page.arrives });
+    expected = null;
+    happens(tab, 'Runtime.bindingCalled', { name: 'cursoriousArrived', executionContextId: page.from, payload });
   };
   Object.assign(answers, {
     'Page.getFrameTree': () => ({
@@ -51,6 +49,11 @@ export function begin(tab = 7) {
     'Page.createIsolatedWorld': () => ({ executionContextId: 9 }),
     'Runtime.evaluate': ({ expression }) => {
       if (expression.startsWith('[innerWidth')) return { result: { value: [900, 600, 2] } };
+      const number = /\.shut\((\d+), /.exec(expression)?.[1];
+      if (number) {
+        shut = Number(number);
+        return { result: { value: page.isShut } };
+      }
       return expression === 'document' ? { result: { objectId: 'document' } } : { result: { value: false } };
     },
     'Runtime.callFunctionOn': ({ functionDeclaration, arguments: args }) => {
@@ -69,7 +72,10 @@ export function begin(tab = 7) {
     },
     'Input.dispatchMouseEvent': ({ type }) => type === 'mousePressed' && arrives(),
     'Input.dispatchKeyEvent': ({ type }) => type !== 'keyUp' && arrives(),
-    'Input.insertText': ({ text }) => void (page.value += text),
+    'Input.insertText': ({ text }) => {
+      if (page.arrives) page.value += text;
+      arrives();
+    },
   });
 }
 

@@ -1,57 +1,70 @@
 // What runs in the page to find out what a step would reach. It runs in a world
 // of its own, so nothing the page has changed is used, and is handed over as
-// text. So every function stands alone. Only `askGuard` runs among the page's
-// own scripts. An argument that is null arrives as undefined.
+// text. So a function uses nothing from outside but the parts named in `inPage`.
+// Only `askGuard` runs among the page's own scripts. An argument that is null
+// arrives as undefined.
+import { dom } from './dom.js';
+
+/** A function as text, together with the parts it uses. */
+export const inPage = work => {
+  return `function ${work.name}(...args) { const dom = ${dom}; return (${work}).apply(this, args); }`;
+};
 
 /** The innermost element at a point, or without one what has the keyboard. `this` is a document or a shadow root. */
 export function find(x, y) {
+  const { activeOf, hitIn, shadowOf } = dom();
   let found = null;
-  for (let root = this; root; root = found.shadowRoot) {
-    const next = x === undefined ? root.activeElement : root.elementFromPoint(x, y);
-    if (!next || next === found) break;
+  for (let root = this; root; root = shadowOf(found)) {
+    const next = x === undefined ? activeOf(root) : hitIn(root, x, y);
+    if (next === undefined) throw new Error('unclear');
+    if (!next) break;
     found = next;
   }
   return found;
 }
 
-/** The uppermost frame at a point, whatever lies over it. */
-export function findFrame(x, y) {
-  const seen = new Set();
-  const look = root => {
-    seen.add(root);
-    for (const element of root.elementsFromPoint(x, y)) {
-      if (/^(iframe|frame|fencedframe)$/.test(element.localName)) return element;
-      const inside = element.shadowRoot;
-      const frame = inside && !seen.has(inside) && look(inside);
-      if (frame) return frame;
-    }
-    return null;
-  };
-  return look(this);
+/** The largest part of the page around it that is not too much to look for closed shadow roots in. */
+export function widest() {
+  const { pathOf, all } = dom();
+  return pathOf(this).findLast(e => all(e, '*').length <= 5000) ?? null;
+}
+
+/** What a document has the keyboard in when nothing else has it. */
+export function topOf() {
+  const { bodyOf, topOf } = dom();
+  return bodyOf(this) ?? topOf(this);
+}
+
+/** Whether an element that holds a frame can be seen at all. */
+export function isShown() {
+  return Element.prototype.checkVisibility.call(this, { visibilityProperty: true });
 }
 
 /** Where this node can be pressed: its own place, then those of its labels. */
 export function places() {
-  const range = document.createRange();
-  return [this, ...(this.labels ?? [])].flatMap(node => {
-    if (node.nodeType === 3) range.selectNode(node);
-    const all = [...(node.nodeType === 3 ? range : node).getClientRects()];
+  const { typeOf, rectsOf, is } = dom();
+  const range = new Range();
+  const labels = typeOf(this) === 1 && is(this, 'button, input, select, textarea, meter, output, progress') ? this.labels ?? [] : [];
+  return [this, ...labels].flatMap(node => {
+    const isText = typeOf(node) === 3;
+    if (isText) range.selectNode(node);
+    const all = [...(isText ? range.getClientRects() : rectsOf(node))];
     const { x, y, width, height } = all.find(r => r.width > 0 && r.height > 0) ?? {};
     return width ? [[x, y, width, height]] : [];
   });
 }
 
 /** Whether a press on `hit` is one on this node. */
-export function isReachedBy(hit) {
-  for (let node = hit; node; node = node.assignedSlot ?? node.parentNode ?? node.host) {
-    if (node === this || (this.nodeType === 3 && node === this.parentNode)) return true;
-    if (node.localName === 'label' && node.control === this) return true;
-  }
-  return false;
+export function isReachedBy(hit, ...closed) {
+  const { typeOf, parentOf, is, pathOf } = dom(closed);
+  const me = typeOf(this) === 3 ? parentOf(this) : this;
+  return pathOf(hit).some(e => e === me || (is(e, 'label') && e.control === this));
 }
 
 export function reveal() {
-  (this.nodeType === 3 ? this.parentElement : this).scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+  const { typeOf, parentOf, isElement, scrollTo } = dom();
+  const element = typeOf(this) === 3 ? parentOf(this) : this;
+  if (isElement(element)) scrollTo(element, { block: 'center', inline: 'nearest', behavior: 'instant' });
 }
 
 /**
@@ -194,9 +207,9 @@ export function inspect(known, isKey, x, y) {
   };
 }
 
-/** What only the guard knows. With a number it also waits for the input, see guard.js. */
-export function askGuard(own, number, kind) {
-  return window.__cursorious?.aimed?.(this, own, number, kind) ?? null;
+/** What only the guard knows, see guard.js. */
+export function askGuard() {
+  return window.__cursorious?.aimed?.(this) ?? null;
 }
 
 // --- Filling in
@@ -209,10 +222,16 @@ export function takeKeyboard() {
 }
 /** Whether it still has the keyboard, and whether it holds anything. */
 export function hasKeyboard() {
-  return this.isConnected && this.getRootNode().activeElement === this ? { isEmpty: !(this.value ?? this.innerText).length } : null;
+  const { rootOf, activeOf } = dom();
+  return activeOf(rootOf(this)) === this ? { isEmpty: !(this.value ?? this.innerText).length } : null;
 }
 export function valueOf() {
   return (this.value ?? this.innerText).slice(0, 5000);
+}
+/** Whether a text is in it. Spaces do not count, as an editor writes some of them as others. */
+export function holds(text) {
+  const plain = one => one.replace(/\s+/g, '');
+  return plain(this.value ?? this.innerText).includes(plain(text));
 }
 /** Kinds without a text that could be typed. */
 export function setValue(text) {
