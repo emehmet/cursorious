@@ -155,6 +155,21 @@ pub(super) fn search_question(words: &str, turkish: bool) -> (String, String) {
     }
 }
 
+/// Return in the address bar of Chrome, for a site that is allowed already.
+pub(super) fn address_question(address: &str, turkish: bool) -> (String, String) {
+    let address = address_shown(address, turkish);
+    match turkish {
+        true => (
+            "Yapay zekâ bu adresi açsın mı?".into(),
+            format!("Chrome şu adresi açacak. Adres, siteye bilgi de taşıyabilir:\n{address}"),
+        ),
+        false => (
+            "Let the AI agent open this address?".into(),
+            format!("Chrome will open this address. It may carry data to the site:\n{address}"),
+        ),
+    }
+}
+
 /// A key is about to press the control that has the keyboard.
 pub(super) fn action_question(app: &str, name: &str, turkish: bool) -> (String, String) {
     let name = quoted(name, 160);

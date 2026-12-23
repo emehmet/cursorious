@@ -437,6 +437,9 @@ fn describe(pid: i32, window: &Window, positions: bool, started: Instant) -> Val
             window::QUESTION
         ));
     }
+    if window.new_tab {
+        result["new_tab"] = json!(window::NEW_TAB);
+    }
     if window.seen {
         result["note"] = json!("This application describes nothing, so the texts were recognized in a picture: [text, x, y]. Press, click and double_click take these texts as names, and fill takes the caption in front of a field.");
     }
@@ -655,7 +658,7 @@ fn has_framework(pid: i32, name: &str) -> bool {
 /// The page in the window has not described itself.
 fn is_silent(window: &Window, browser: bool) -> bool {
     match browser {
-        true => window.url.is_none(),
+        true => window.url.is_none() && !window.new_tab,
         false => window.controls.iter().all(|c| c.name.is_empty()),
     }
 }
@@ -696,7 +699,8 @@ pub fn picture(pid: i32, ticket: u64, pages: Option<Pages>) -> Result<image::Pic
         let window = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
         let areas = ax::page_areas(pid, pages)?;
         let view = ax::page_view(pid);
-        if view.pages.iter().any(|a| !pages(a.as_deref())) {
+        let is_fine = |a: Option<&str>| pages(a) || window::is_new_tab(a);
+        if view.pages.iter().any(|a| !is_fine(a.as_deref())) {
             return Err(CHANGED.to_string());
         }
         Ok((window, areas.for_picture(view.asks, &window)?))
@@ -2730,6 +2734,7 @@ pub fn run(
             focus: &focus,
             at: &at,
             areas: &areas,
+            behind: !real,
             typed: Cell::new(text_focused),
             filled: Filled::default(),
             moves: Cell::new(true),
@@ -3074,6 +3079,7 @@ mod tests {
             focus: &|| Some(element.clone()),
             at: &|_| Some(element.clone()),
             areas: &|| Ok(areas.clone()),
+            behind: false,
             typed: Cell::new(false),
             filled: Filled::default(),
             moves: Cell::new(true),
@@ -3126,6 +3132,19 @@ mod tests {
             hands.web = None;
             assert!(hands.page_point((5.0, 5.0)).is_ok());
         });
+    }
+
+    #[test]
+    fn a_new_tab_is_told_and_does_not_count_as_silent() {
+        let window = |new_tab| {
+            let mut window = Window::default();
+            window.new_tab = new_tab;
+            window
+        };
+        assert!(is_silent(&window(false), true) && !is_silent(&window(true), true));
+        let told = |new_tab| describe(0, &window(new_tab), false, Instant::now());
+        assert_eq!(told(true)["new_tab"], json!(window::NEW_TAB));
+        assert_eq!(told(false).get("new_tab"), None);
     }
 
     #[test]

@@ -1,7 +1,10 @@
 //! Chrome through its window, for calls without `tab`. The same sites are asked
 //! for as in a tab, or an agent would only have to leave that field out.
 use super::{
-    run::{action_question, return_question, search_question, Ask, Dialogs, Questions},
+    run::{
+        action_question, address_question, return_question, search_question, Ask, Dialogs,
+        Questions,
+    },
     sites::{web, Allowed, Site},
 };
 use crate::{
@@ -12,6 +15,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
+    sync::Arc,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -20,7 +24,9 @@ use url::Url;
 pub const QUESTION: &str = "Only the user can answer this question of the page.";
 pub const NO_ADDRESS: &str = "The page in this window does not tell its address, so its site cannot be checked and nothing is shown. It may still be loading.";
 pub const NO_PAGE: &str =
-    "This window shows no page of the web, and only those and a new tab can be used in Chrome.";
+    "This window shows neither a page of the web nor a new tab, so it cannot be used.";
+/// It has a search box of its own, and shows what the user often visits.
+pub const NEW_TAB: &str = "This is a new tab, whose page is neither read nor used here. To open a page, fill the address bar and send Return in the same call, or send \"tab\": \"new\" with \"url\".";
 pub const FRAME: &str = "That is in a frame of a site that the user has not been asked about, so nothing was sent. Such frames are listed under frames_not_read.";
 pub const SUGGESTION: &str = "Suggestions of the address bar cannot be used. Type the whole address or the words, then send Return.";
 pub const PRIVATE_MENU: &str = "This menu lists private titles. Name the whole path of the item.";
@@ -98,10 +104,14 @@ enum Shown {
     Other,
 }
 fn shown(address: &str) -> Shown {
+    let url = Url::parse(address).ok();
+    if url.as_ref().is_some_and(is_new_tab_of_google) {
+        return Shown::Empty;
+    }
     if let Ok(site) = Site::of(address) {
         return Shown::Site(site);
     }
-    let url = Url::parse(address).ok().filter(|u| u.scheme() == "chrome");
+    let url = url.filter(|u| u.scheme() == "chrome");
     match url.as_ref().and_then(Url::host_str) {
         // Measured: a new tab calls itself new-tab-page. The last one is there when
         // another search engine is set (chrome/common/webui_url_constants.h).
@@ -109,6 +119,17 @@ fn shown(address: &str) -> Shown {
         Some("omnibox-popup.top-chrome") => Shown::Suggestions,
         _ => Shown::Other,
     }
+}
+/// Some profiles get the new tab from Google, under an address of its search
+/// (chrome/browser/search/search.cc, not measured).
+fn is_new_tab_of_google(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let is_web = matches!(url.scheme(), "http" | "https");
+    is_web && host.starts_with("www.google.") && url.path().starts_with("/_/chrome/newtab")
+}
+/// The page of a new tab. The window can be used, but not that page.
+pub fn is_new_tab(address: Option<&str>) -> bool {
+    matches!(address.map(shown), Some(Shown::Empty))
 }
 
 /// The sites that have to be allowed for these pages. Other applications need none.
@@ -146,7 +167,6 @@ pub fn allow_sites(
 pub fn may(allowed: &Allowed, address: Option<&str>) -> bool {
     match address.map(shown) {
         Some(Shown::Site(site)) => allowed.may(&site),
-        Some(Shown::Empty) => true,
         _ => false,
     }
 }
@@ -156,6 +176,7 @@ fn refusal(address: Option<&str>) -> String {
         Some(Shown::Site(site)) => {
             format!("The page is now on {site}. Call again, so that the user can be asked.")
         }
+        Some(Shown::Empty) => NEW_TAB.into(),
         Some(_) => NO_PAGE.into(),
         None => NO_ADDRESS.into(),
     }
@@ -260,6 +281,25 @@ const STANDARD: &str = "AXStandardWindow";
 pub fn is_panel(window: &impl Node) -> bool {
     ["open-panel", "save-panel"].contains(&&*window.identifier())
 }
+/// The same for a window with what lies over it, such as the field for the name of a new
+/// folder. A sheet that only has buttons asks something. `parent`: its window if it is
+/// a sheet.
+pub fn is_of_panel<N: Node>(window: &N, parent: Option<&N>) -> bool {
+    is_panel(window) || parent.is_some_and(is_panel) && has_field(window)
+}
+fn has_field(window: &impl Node) -> bool {
+    let mut queue = std::collections::VecDeque::from([window.clone()]);
+    for _ in 0..MOST {
+        let Some(node) = queue.pop_front() else {
+            return false;
+        };
+        if is_field(&node.role()) {
+            return true;
+        }
+        queue.extend(node.inner());
+    }
+    false
+}
 /// Whether a window without a page is only still loading.
 pub fn needs_page(window: &impl Node) -> bool {
     window.subrole() == STANDARD && !is_panel(window)
@@ -273,7 +313,7 @@ pub fn view_of<N: Node>(
     others: Vec<N>,
     behind: impl FnOnce() -> Option<N>,
 ) -> View {
-    let is_panel = is_panel(&front);
+    let is_panel = is_of_panel(&front, parent.as_ref());
     let is_plain = parent.is_none() && front.subrole() == STANDARD;
     let is_sheet = parent.is_some();
     let first = parent.unwrap_or(front);
@@ -288,11 +328,12 @@ pub fn view_of<N: Node>(
     view
 }
 
+/// How much of a window is looked through. Of the window itself Chrome has a few dozen.
+const MOST: usize = 600;
+
 /// Looks at the first window, and at the others only for questions. It does not go
 /// into pages, bars and tabs, so it stays quick however large they are.
 fn survey<N: Node>(windows: Vec<N>) -> View {
-    /// Of the window itself Chrome has a few dozen.
-    const MOST: usize = 600;
     let (mut view, mut pages) = (View::default(), Vec::new());
     for (i, window) in windows.into_iter().enumerate() {
         // A question inside of another browser window is one of the page there.
@@ -376,6 +417,8 @@ pub struct Filter<'a, N> {
     pub tops: Vec<N>,
     /// What may be the suggestions of the address bar.
     pub lists: Vec<N>,
+    /// The page of a new tab was left out.
+    pub new_tab: bool,
     read: Vec<N>,
 }
 impl<'a, N: Node> Filter<'a, N> {
@@ -387,6 +430,7 @@ impl<'a, N: Node> Filter<'a, N> {
             asks: false,
             tops: vec![],
             lists: vec![],
+            new_tab: false,
             read: vec![],
         }
     }
@@ -423,6 +467,7 @@ impl<'a, N: Node> Filter<'a, N> {
             Some(Shown::Site(site)) if in_page => self.frames.push((site.to_string(), node)),
             _ if in_page => self.frames.push(("unknown".into(), node)),
             Some(Shown::Suggestions) => self.lists.push(node),
+            Some(Shown::Empty) => self.new_tab = true,
             _ => self.refused.push(address),
         }
         Err(())
@@ -438,7 +483,7 @@ impl<'a, N: Node> Filter<'a, N> {
     }
     /// No page at all, which is so for a moment while another one opens.
     pub fn is_empty(&self) -> bool {
-        self.tops.is_empty()
+        self.tops.is_empty() && !self.new_tab
     }
 }
 /// Whether a text of Chrome itself tells the title of a tab. Tabs add to it what
@@ -458,6 +503,8 @@ pub struct Areas {
     pub is_all: bool,
     /// Suggestions of the address bar are open.
     pub suggests: bool,
+    /// There is a new tab, whose page is not one of `pages`.
+    pub new_tab: bool,
 }
 impl Areas {
     /// The parts of the window that a picture of it may show.
@@ -479,6 +526,7 @@ impl Areas {
             return Err("This page is too large to look through for frames of other sites, so no picture was made.".into());
         }
         match pages.is_empty() {
+            true if self.new_tab => Err(NEW_TAB.into()),
             true => Err("The window shows no page, so no picture was made.".into()),
             false => Ok(pages),
         }
@@ -643,8 +691,9 @@ impl Spot {
 /// What needs a yes in the middle of the steps.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wish {
-    /// Return with this text in the address bar.
-    Open(String),
+    /// Return with this text in the address bar. `behind`: of a window that is not
+    /// the one in front.
+    Open { text: String, behind: bool },
     /// Return in the field with this name.
     Return(String),
     /// A key that presses the control with this name.
@@ -655,25 +704,36 @@ pub type Asks<'a> = &'a dyn Fn(&Wish) -> Result<(), String>;
 pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result<(), String> {
     let ticket = allowed.ticket;
     let ((header, message), refused) = match wish {
-        Wish::Open(text) => {
-            let words = match typed(text)? {
-                Typed::Address(url) => {
-                    let (site, ask) = (Site::from(&url), ask.clone());
+        Wish::Open { text, behind } => match typed(text)? {
+            Typed::Address(url) => {
+                let site = Site::from(&url);
+                // What stands before a space may be a keyword. Behind other windows one
+                // may have been left in the bar: not measured that the keys which
+                // `Web::fill_bar` sends against that arrive there.
+                let may_differ = *behind || text.trim().contains(char::is_whitespace);
+                if !may_differ || !allowed.may(&site) {
+                    let plain = ask.clone();
+                    let ask: Ask = Arc::new(move |header, message, ticket| match may_differ {
+                        true => {
+                            let (header, message) =
+                                with_keyword((header.into(), message.into()), true, turkish());
+                            plain(&header, &message, ticket)
+                        }
+                        false => plain(header, message, ticket),
+                    });
                     let mut dialogs = Dialogs { ask, ticket };
-                    allowed.site(&site, || dialogs.site(&site, Some(url.as_str())))?;
-                    // What stands before a space may be a keyword.
-                    if !text.trim().contains(char::is_whitespace) {
-                        return Ok(());
-                    }
-                    text.trim().into()
+                    return allowed.site(&site, || dialogs.site(&site, Some(url.as_str())));
                 }
-                Typed::Search(words) => words,
-            };
-            (
-                bar_question(&words, turkish()),
+                (
+                    with_keyword(address_question(url.as_str(), turkish()), true, turkish()),
+                    "The user did not allow this address.",
+                )
+            }
+            Typed::Search(words) => (
+                with_keyword(search_question(&words, turkish()), false, turkish()),
                 "The user did not allow this search.",
-            )
-        }
+            ),
+        },
         Wish::Return(name) => (
             return_question(app, name, turkish()),
             "The user did not allow this action.",
@@ -689,14 +749,14 @@ pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result
     Err(refused.into())
 }
 
-/// A keyword of a site or an extension at the beginning takes the other words.
-fn bar_question(words: &str, turkish: bool) -> (String, String) {
-    let (header, message) = search_question(words, turkish);
-    let more = match turkish {
-        true => "Önlerinde bir sitenin ya da eklentinin anahtar kelimesi varsa oraya gider.",
-        false => {
-            "If the keyword of a site or an extension stands before them, they go there instead."
-        }
+/// A keyword of a site or an extension at the beginning takes the rest of the text.
+fn with_keyword(question: (String, String), is_address: bool, turkish: bool) -> (String, String) {
+    let (header, message) = question;
+    let more = match (is_address, turkish) {
+        (true, true) => "Adres çubuğunda önünde bir sitenin ya da eklentinin anahtar kelimesi varsa bu metin oraya gider.",
+        (true, false) => "If the keyword of a site or an extension stands before it in the address bar, the text goes there instead.",
+        (false, true) => "Önlerinde bir sitenin ya da eklentinin anahtar kelimesi varsa oraya gider.",
+        (false, false) => "If the keyword of a site or an extension stands before them, they go there instead.",
     };
     (header, format!("{message}\n\n{more}"))
 }
@@ -723,6 +783,8 @@ pub struct Web<'a> {
     /// What the window has at a point of the screen.
     pub at: &'a dyn Fn((f64, f64)) -> Option<Element>,
     pub areas: &'a dyn Fn() -> Result<Areas, String>,
+    /// The window is not the one in front, so keys are sent right to it.
+    pub behind: bool,
     /// Something was typed, or a text had the focus from the beginning.
     pub typed: Cell<bool>,
     pub filled: Filled,
@@ -734,7 +796,10 @@ impl Web<'_> {
     /// there. An error tells whether it may only be there while a page is loading.
     fn now(&self) -> Result<bool, (String, bool)> {
         let view = (self.view)();
-        let left = view.pages.iter().find(|a| !(self.pages)(a.as_deref()));
+        // Nothing goes to the page of a new tab, see `may_use`, but the address bar of
+        // that window can be filled.
+        let is_fine = |a: Option<&str>| is_new_tab(a) || (self.pages)(a);
+        let left = view.pages.iter().find(|a| !is_fine(a.as_deref()));
         let problem = match left {
             Some(address) => refusal(address.as_deref()),
             // The question may be a window of its own.
@@ -801,6 +866,13 @@ impl Web<'_> {
             |a: &Option<String>| matches!(a.as_deref().map(shown), Some(Shown::Suggestions));
         if element.in_list && element.around.is_empty() || element.around.iter().any(is_popup) {
             return Err(SUGGESTION.into());
+        }
+        if element
+            .around
+            .last()
+            .is_some_and(|a| is_new_tab(a.as_deref()))
+        {
+            return Err(NEW_TAB.into());
         }
         if !element.around.iter().all(|a| (self.pages)(a.as_deref())) {
             return Err(FRAME.into());
@@ -985,7 +1057,8 @@ impl Web<'_> {
             if self.filled.opens.borrow().as_deref() != Some(text.trim()) {
                 return Err(FILL_FIRST.into());
             }
-            Some(Wish::Open(text))
+            let behind = self.behind;
+            Some(Wish::Open { text, behind })
         } else if element.text.is_some() {
             let is_covered = match key.covered {
                 Covered::Always => true,
@@ -1102,6 +1175,7 @@ mod tests {
                 focus,
                 at: &|_| focus(),
                 areas: &|| Ok(areas.clone()),
+                behind: false,
                 typed: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
@@ -1134,7 +1208,10 @@ mod tests {
         web.still(&element)
     }
     fn open(text: &str) -> Wish {
-        Wish::Open(text.into())
+        Wish::Open {
+            text: text.into(),
+            behind: false,
+        }
     }
     fn step(value: serde_json::Value) -> Step {
         serde_json::from_value(value).unwrap()
@@ -1272,8 +1349,20 @@ mod tests {
         for bundle in [CHROME, "com.google.Chrome.app.abcdef", "com.google.chrome"] {
             let sites = needed(bundle, &some(&[SHOP])).unwrap();
             assert_eq!(sites, [Site::of(SHOP).unwrap()], "{bundle}");
-            for own in ["chrome://newtab/", "chrome://new-tab-page/"] {
+            for own in [
+                "chrome://newtab/",
+                "chrome://new-tab-page/",
+                "https://www.google.com/_/chrome/newtab?ie=UTF-8",
+            ] {
                 assert_eq!(needed(bundle, &some(&[own])).unwrap(), [], "{own}");
+            }
+            // Nobody else can call a page like that.
+            for site in [
+                "https://www.google.com/search?q=/_/chrome/newtab",
+                "https://shop.example/_/chrome/newtab",
+                "https://google.shop.example/_/chrome/newtab",
+            ] {
+                assert_eq!(needed(bundle, &some(&[site])).unwrap().len(), 1, "{site}");
             }
             for refused in [
                 "chrome://settings/",
@@ -1414,6 +1503,7 @@ mod tests {
             focus: &|| None,
             at: &|_| None,
             areas: &|| Ok(all()),
+            behind: false,
             typed: Cell::new(false),
             filled: Filled::default(),
             moves: Cell::new(true),
@@ -1899,6 +1989,7 @@ mod tests {
                     })
                 },
                 areas: &|| Ok(areas.clone()),
+                behind: false,
                 typed: Cell::new(false),
                 filled: Filled::default(),
                 moves: Cell::new(true),
@@ -2065,8 +2156,202 @@ mod tests {
             });
             assert_eq!(user.asked().len() - before, questions, "{text}");
         }
-        assert!(bar_question("words", false).1.contains("keyword of a site"));
-        assert!(bar_question("words", true).1.contains("anahtar kelime"));
+        for is_address in [false, true] {
+            let more = |turkish| with_keyword(Default::default(), is_address, turkish).1;
+            assert!(more(false).contains("keyword of a site"));
+            assert!(more(true).contains("anahtar kelime"));
+        }
+    }
+
+    #[test]
+    fn behind_others_an_address_of_an_allowed_site_is_asked_for_too() {
+        let opens = |behind: bool, user: &User, text: &str| {
+            let before = user.asked().len();
+            let view = showing(SHOP);
+            let bar = bar(text);
+            let web = Web {
+                pages: &|address| user.may(address),
+                asks: &|wish| user.grant(wish),
+                view: &|| view.clone(),
+                focus: &|| Some(bar.clone()),
+                at: &|_| None,
+                areas: &|| Ok(all()),
+                behind,
+                typed: Cell::new(false),
+                filled: Filled::default(),
+                moves: Cell::new(true),
+            };
+            fill(&web, text);
+            let result = send(&web, key("return"));
+            (result, user.asked().split_off(before))
+        };
+        let user = User::that_may(SHOP);
+        assert_eq!(
+            opens(false, &user, "shop.example/a"),
+            (Ok(()), vec![]),
+            "in front"
+        );
+        let (result, asked) = opens(true, &user, "shop.example/a");
+        result.unwrap();
+        let more = with_keyword(Default::default(), true, turkish()).1;
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("https://shop.example/a") && asked[0].contains(more.trim()));
+        // Those are no words for a search.
+        let (_, words) = address_question("https://shop.example/a", turkish());
+        assert!(asked[0].contains(&words));
+        // One question is enough for a new site, and it tells the same.
+        for (behind, text) in [(true, "bank.example"), (false, "news.example/a b")] {
+            let (result, asked) = opens(behind, &user, text);
+            result.unwrap();
+            assert_eq!(asked.len(), 1, "{text}");
+            let host = text.split('/').next().unwrap();
+            assert!(asked[0].contains(&format!("“https://{host}”")), "{text}");
+            assert!(asked[0].contains(more.trim()), "{text}");
+        }
+        let (_, asked) = opens(false, &user, "plain.example");
+        assert!(asked.len() == 1 && !asked[0].contains(more.trim()));
+        // With everything allowed nothing is asked.
+        user.allowed.borrow_mut().all = true;
+        for text in ["shop.example/a", "other.example", "words"] {
+            assert_eq!(opens(true, &user, text), (Ok(()), vec![]), "{text}");
+        }
+        drop(user);
+
+        let user = User::new(|| false);
+        let site = Site::of(SHOP).unwrap();
+        user.allowed.borrow_mut().sites.insert(site);
+        assert!(opens(true, &user, "shop.example/a").0.is_err());
+        assert!(opens(true, &user, "bank.example").0.is_err());
+        assert!(!user.may(Some(BANK)));
+    }
+
+    #[test]
+    fn a_new_tab_is_neither_read_nor_used_but_its_address_bar_is() {
+        let user = User::that_may(SHOP);
+        let google = "https://www.google.com.tr/_/chrome/newtab?ie=UTF-8";
+        let search = Site::of(google).unwrap();
+        user.allowed.borrow_mut().sites.insert(search);
+        for (all, address) in [
+            (false, "chrome://newtab/"),
+            (false, "chrome://new-tab-page/"),
+            (false, "chrome://new-tab-page-third-party/"),
+            (false, google),
+            (true, "chrome://new-tab-page/"),
+            (true, google),
+        ] {
+            user.allowed.borrow_mut().all = all;
+            assert!(!user.may(Some(address)), "{address}");
+            // Its search box takes an address as well, and its tiles tell the history.
+            let search = Element {
+                text: Some("bank.example".into()),
+                ..control("AXComboBox", "Search", &[address])
+            };
+            let tile = control("AXLink", "My bank", &[address]);
+            for element in [&search, &tile] {
+                assert!(!element.is_address_bar());
+                user.with(&showing(address), element, |web| {
+                    web.before(&step(json!({"key": "return"}))).unwrap();
+                    for pressed in [key("return"), key("a"), Pressed::of_text("a")] {
+                        assert_eq!(web.judge(pressed).unwrap_err(), NEW_TAB, "{address}");
+                    }
+                    assert_eq!(web.writes("a").unwrap_err(), NEW_TAB);
+                    assert_eq!(web.point((1.0, 1.0)).unwrap_err(), NEW_TAB);
+                    let drag = web.path(&[(1.0, 1.0), (2.0, 2.0)], true);
+                    assert_eq!(drag.unwrap_err(), NEW_TAB);
+                });
+            }
+            // The address bar leads on from there.
+            user.with(&showing(address), &bar("shop.example"), |web| {
+                assert_eq!(web.page(), Ok(false));
+                fill(web, "shop.example");
+                assert_eq!(
+                    web.judge(key("return")).unwrap().1,
+                    Some(open("shop.example"))
+                );
+            });
+        }
+        user.allowed.borrow_mut().all = false;
+        let pages = |address: Option<&str>| user.may(address);
+        let tile = || vec![node("AXLink", "My bank", vec![])];
+        let (names, filter) = read(window(vec![page("chrome://new-tab-page/", tile())]), &pages);
+        assert!(!names.contains(&"My bank") && names.contains(&"Address and search bar"));
+        assert!(filter.new_tab && !filter.is_empty() && filter.tops.is_empty());
+        assert_eq!(filter.problem(), None);
+        // Beside another page.
+        let both = vec![
+            page(SHOP, vec![node("AXButton", "Buy", vec![])]),
+            page("chrome://new-tab-page/", tile()),
+        ];
+        let (names, filter) = read(window(both), &pages);
+        assert!(names.contains(&"Buy") && !names.contains(&"My bank"));
+        assert!(filter.new_tab && filter.tops.len() == 1 && filter.problem().is_none());
+        // One that a page has in a frame is a frame.
+        let framed = control("AXLink", "My bank", &["chrome://new-tab-page/", SHOP]);
+        user.with(&showing(SHOP), &framed, |web| {
+            assert_eq!(web.point((1.0, 1.0)).unwrap_err(), FRAME);
+        });
+        // A page that has become one while it was read.
+        assert_eq!(refusal(Some("chrome://newtab/")), NEW_TAB);
+
+        let screen = rect(0.0, 0.0, 800.0, 600.0);
+        let alone = Areas {
+            new_tab: true,
+            ..all()
+        };
+        assert_eq!(alone.for_picture(false, &screen).unwrap_err(), NEW_TAB);
+        let shop = rect(0.0, 80.0, 400.0, 520.0);
+        let beside = Areas {
+            pages: vec![shop],
+            ..alone
+        };
+        assert_eq!(beside.for_picture(false, &screen), Ok(vec![shop]));
+    }
+
+    #[test]
+    fn a_field_whose_window_is_unknown_gets_no_key() {
+        let user = User::that_may(SHOP);
+        let field = Element {
+            is_whole: false,
+            ..bar("notes.txt")
+        };
+        user.with(&showing(SHOP), &field, |web| {
+            let filled = web.fill_bar("notes.txt", |_| panic!("sent"));
+            assert_eq!(filled.unwrap_err(), UNKNOWN);
+        });
+    }
+
+    #[test]
+    fn a_sheet_with_a_field_on_a_panel_for_files_is_part_of_it() {
+        let browser = || window(vec![page(SHOP, vec![])]);
+        let button = || node("AXButton", "Go", vec![]);
+        let sheet = |inner| node("AXSheet", "", vec![node("AXGroup", "", inner)]);
+        let folder = || sheet(vec![button(), node("AXTextField", "Name", vec![])]);
+        let panel = |identifier| Fake {
+            identifier,
+            subrole: STANDARD,
+            ..node("AXWindow", "", vec![button()])
+        };
+        for identifier in ["open-panel", "save-panel"] {
+            let over = |front: Fake| {
+                view_of(front, Some(panel(identifier)), vec![browser()], || {
+                    Some(browser())
+                })
+            };
+            let view = over(folder());
+            assert!(!view.asks, "{identifier}");
+            assert_eq!(view.pages, some(&[SHOP]));
+            assert!(is_of_panel(&folder(), Some(&panel(identifier))));
+            // Such as whether a file is to be replaced.
+            let replace = sheet(vec![button(), button()]);
+            assert!(over(replace).asks, "{identifier}");
+            // One that is too large to look through.
+            let large =
+                sheet([vec![button(); 700], vec![node("AXTextField", "", vec![])]].concat());
+            assert!(over(large).asks);
+        }
+        // Over the browser itself a field makes no difference.
+        assert!(view_of(folder(), Some(browser()), vec![], || None).asks);
+        assert!(!is_of_panel(&folder(), Some(&browser())) && !is_of_panel(&folder(), None));
     }
 
     #[test]

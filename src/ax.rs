@@ -293,6 +293,7 @@ impl Node for Cf {
 
 /// Screen position and size in points.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -576,11 +577,11 @@ impl Control {
             unsafe { AXUIElementSetAttributeValue(self.element.0, key.0, kCFBooleanTrue) };
         }
     }
-    /// Some controls give the focus to an element inside them.
     /// Only for Chrome: what is around it.
     pub fn element(&self) -> Element {
         describe(self.element.again(), false)
     }
+    /// Some controls give the focus to an element inside them.
     pub fn is_focused(&self, pid: i32) -> bool {
         let Some(focus) = application(pid).and_then(|a| a.get("AXFocusedUIElement")) else {
             return false;
@@ -602,6 +603,7 @@ impl Control {
     }
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct Window {
     pub title: String,
     pub rect: Rect,
@@ -624,6 +626,8 @@ pub struct Window {
     pub frames: Vec<String>,
     /// A question of the page is open, which is not read. Only in Chrome.
     pub asks: bool,
+    /// It shows a new tab, whose page is not read. Only in Chrome.
+    pub new_tab: bool,
 }
 
 impl Window {
@@ -1657,8 +1661,7 @@ pub fn page_view(pid: i32) -> View {
     let Some(front) = front_window(&app) else {
         return View::default();
     };
-    let is_sheet = front.string("AXRole").as_deref() == Some("AXSheet");
-    let parent = is_sheet.then(|| front.get("AXParent")).flatten();
+    let parent = sheet_parent(&front);
     let number = parent.as_ref().unwrap_or(&front).window();
     // A question is a window of its own as well, see `is_question`.
     let others = open_windows(&app).into_iter().map(|(_, w)| w);
@@ -1669,6 +1672,32 @@ pub fn page_view(pid: i32) -> View {
         behind.filter(|w| w.window() != number && w.rect().is_some())
     })
 }
+
+/// The window that a sheet lies over.
+fn sheet_parent(window: &Cf) -> Option<Cf> {
+    let is_sheet = window.string("AXRole").as_deref() == Some("AXSheet");
+    is_sheet.then(|| window.get("AXParent")).flatten()
+}
+fn is_of_panel(window: &Cf) -> bool {
+    window::is_of_panel(window, sheet_parent(window).as_ref())
+}
+/// Whether the nearest window around something is a panel for files, see `describe`.
+fn in_panel(node: &Cf) -> bool {
+    let mut at = Some(node.again());
+    for _ in 0..DEEPEST {
+        let Some(node) = at else { break };
+        if is_window(&node.role()) {
+            return is_of_panel(&node);
+        }
+        at = node.get("AXParent");
+    }
+    false
+}
+fn is_window(role: &str) -> bool {
+    matches!(role, "AXWindow" | "AXSheet" | "AXApplication")
+}
+/// Pages nest deeply.
+const DEEPEST: usize = 300;
 
 /// What it is and everything around it that matters for a page. `places`: also where
 /// that is.
@@ -1687,8 +1716,7 @@ fn describe(node: Cf, places: bool) -> Element {
         ..Element::default()
     };
     let mut at = Some(node);
-    // Pages nest deeply.
-    for _ in 0..300 {
+    for _ in 0..DEEPEST {
         let Some(node) = at else { break };
         match &*node.role() {
             "AXWebArea" => {
@@ -1705,9 +1733,9 @@ fn describe(node: Cf, places: bool) -> Element {
                 in_toolbar = true;
                 element.is_bookmark = !is_text && window::holds_bookmarks(&node);
             }
-            "AXWindow" | "AXSheet" | "AXApplication" => {
+            role if is_window(role) => {
                 element.is_whole = true;
-                in_panel = is_text && window::is_panel(&node);
+                in_panel = is_text && element.around.is_empty() && is_of_panel(&node);
                 break;
             }
             _ => {}
@@ -1765,6 +1793,7 @@ pub fn page_areas(pid: i32, pages: Pages) -> Result<Areas, String> {
                 frames: frames.filter_map(|(_, f)| f.rect()).collect(),
                 is_all,
                 suggests: lists.any(|r| r.w > 1.0 && r.h > 1.0),
+                new_tab: filter.new_tab,
             })
         }
     }
@@ -1798,7 +1827,6 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
     let mut title = window.string("AXTitle").unwrap_or_default();
     // Its title is that of its page.
     let needs_page = filter.is_some() && window::needs_page(&window);
-    let in_panel = filter.is_some() && window::is_panel(&window);
     let (mut tabs, mut own_texts) = (Vec::new(), Vec::new());
     let started = Instant::now();
     let (mut controls, mut texts, mut areas) = (Vec::new(), Vec::new(), Vec::new());
@@ -1846,7 +1874,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
             continue;
         }
         // Labels beside the address bar complete what it holds.
-        if role == "AXStaticText" && hides && tool && !marks && !in_panel {
+        if role == "AXStaticText" && hides && tool && !marks && !in_panel(&node) {
             continue;
         }
         let mut is_text = false;
@@ -1895,8 +1923,9 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
                 name,
                 enabled: node.flag("AXEnabled").unwrap_or(true),
                 value: match hides {
+                    // By the same rule as `fill`.
                     true => window::told(node.value(role), &node.role(), || {
-                        window::is_other_field(&node.subrole(), tool, in_panel)
+                        describe(node.again(), false).is_other
                     }),
                     false => node.value(role),
                 },
@@ -1913,7 +1942,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
             *text = window::HIDDEN.into();
         }
     }
-    let (mut frames, mut asks) = (Vec::new(), false);
+    let (mut frames, mut asks, mut new_tab) = (Vec::new(), false, false);
     if let Some(filter) = filter {
         if let Some(problem) = filter.problem() {
             return Err(problem);
@@ -1924,7 +1953,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
             }
             title = window::HIDDEN.into();
         }
-        asks = filter.asks;
+        (asks, new_tab) = (filter.asks, filter.new_tab);
         frames.extend(filter.frames.into_iter().map(|(site, _)| site));
     }
     Ok(Window {
@@ -1940,6 +1969,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         complete,
         frames,
         asks,
+        new_tab,
     })
 }
 
