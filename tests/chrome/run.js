@@ -230,6 +230,19 @@ function end(pid, signal) {
   }
 }
 
+/** What this Chrome shows on the screen, menus and panels too, as `[width, height]`. */
+const WINDOWS = `ObjC.import('CoreGraphics'); run = ([pid]) => JSON.stringify(
+  ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)))
+    .filter(w => w.kCGWindowOwnerPID == pid).map(w => [w.kCGWindowBounds.Width, w.kCGWindowBounds.Height]))`;
+const windows = async () => JSON.parse((await run('osascript', ['-l', 'JavaScript', '-e', WINDOWS, String(chrome.pid)])).stdout);
+/** The one Chrome has started. */
+const endBridge = () => {
+  const command = pid => execFileSync('ps', ['-ww', '-o', 'command=', '-p', pid], { encoding: 'utf8' });
+  const pid = family().find(one => isAlive(one) && /target\/debug\/cursorious chrome-extension:/.test(command(one)));
+  if (!pid) throw new Error('there is no bridge');
+  end(pid, 'SIGKILL');
+};
+
 async function finish(error) {
   if (isEnding) return;
   isEnding = true;
@@ -348,7 +361,7 @@ async function begin() {
   };
 
   return {
-    agent, app, watching, devtools, dialogs, downloads, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, place, pressAt, sessions, site, sleep, until,
+    agent, app, endBridge, watching, windows, devtools, dialogs, downloads, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, place, pressAt, sessions, site, sleep, until,
     user: user.tab,
     press: async (tab, selector) => pressAt(tab, await place(tab, selector)),
     /** Loads a page through the application and allows what is held for it. */

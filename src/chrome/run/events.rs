@@ -1032,6 +1032,19 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_that_chrome_lets_go_ends_the_call_without_a_stop() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        let before = stop::count();
+        let mut client = client(|_| true);
+        let gone = json!({"event": "detached", "reason": "target_closed"});
+        let error = do_while(&mut client, &mut chrome, gone).unwrap_err();
+        assert!(error.contains(LET_GO), "{error}");
+        assert_eq!(stop::count(), before);
+        assert_eq!(chrome.commands().last(), Some(&"idle"));
+    }
+
+    #[test]
     fn a_question_ends_with_the_tab() {
         let place = Place::new();
         let gone = || json!({"event": "detached", "tab": 7, "reason": "target_closed"});

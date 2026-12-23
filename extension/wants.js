@@ -103,7 +103,7 @@ export function downloadBegins(state, { url, suggestedFilename, frameId }) {
   else if (!isShown(state.tab)) keep(state, { ...message, late: true });
 }
 
-/** No panel of macOS comes up in front of the user, and the page hears that nothing was chosen. */
+/** No panel of macOS comes up in front of the user. For the page nothing was chosen. */
 export const catchFiles = (state, session) =>
   tell(state, session, 'Page.setInterceptFileChooserDialog', { enabled: state.catchesFiles, mode: 'cancel' }).catch(() => {});
 /**

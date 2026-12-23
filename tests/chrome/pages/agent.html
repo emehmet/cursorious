@@ -12,6 +12,7 @@
 <button id="nothing">window.open('')</button>
 <button id="twice">Opens two</button>
 <button id="sized">Window</button>
+<button id="written">document.open</button>
 <button id="detached">A link outside the document</button>
 <form id="get" target="_blank" action="other.html?gone=1"><input name="q" value="a b&amp;c"><button id="getter" name="b" value="1">GET</button></form>
 <form id="post" target="_blank" action="other.html?post" method="post"><input name="q" value="1"><button id="poster">POST</button></form>
@@ -34,6 +35,7 @@
   at('nothing').onclick = () => window.open('');
   at('twice').onclick = () => { window.open('other.html?1'); window.open('other.html?2'); };
   at('sized').onclick = () => window.open('other.html?sized', 'x', 'width=300,height=300');
+  at('written').onclick = () => document.open('other.html?written', '_blank', '');
   at('detached').onclick = () => {
     Object.assign(document.createElement('a'), { target: '_blank', href: 'other.html?detached' }).click();
   };

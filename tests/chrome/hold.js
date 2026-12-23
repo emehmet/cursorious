@@ -9,7 +9,7 @@ export default async t => {
   const said = () => page(tab, 'document.getElementById("out").textContent');
   /** Exactly one pop-up, and no tab. */
   const popup = async expected => {
-    const all = app.events('popup').map(({ event, tab, ...rest }) => rest);
+    const all = app.events('popup').map(({ event, tab, page, ...rest }) => rest);
     app.lines.splice(0, Infinity, ...app.lines.filter(line => line.event !== 'popup'));
     const isRight = JSON.stringify(all) === JSON.stringify(expected ? [{ sized: false, post: false, ...expected }].map(
       ({ url, ...rest }) => ({ url: url[0] === '?' ? `${site}/other.html${url}` : url, ...rest })) : []);
@@ -28,6 +28,7 @@ export default async t => {
     ['window.open without an address is told', '#empty', { url: 'about:blank' }],
     ['and with an empty one', '#nothing', { url: 'about:blank' }],
     ['a window is told as one', '#sized', { url: '?sized', sized: true }],
+    ['document.open opens nothing', '#written', { url: '?written' }],
     ['a link outside the document opens nothing', '#detached', { url: '?detached' }],
     ['a form comes with its address', '#getter', { url: '?q=a+b%26c&b=1' }],
     ['a form with a body is only named', '#poster', { url: '?post', post: true }],
