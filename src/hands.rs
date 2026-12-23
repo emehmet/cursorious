@@ -1240,6 +1240,15 @@ const BACKSPACE: u16 = 51;
 const LEFT: &str =
     "Another application has taken the keyboard meanwhile. The rest of this step was not sent.";
 
+/// Whether the call with this number may go on.
+fn check(ticket: u64) -> Result<(), String> {
+    stop::keep_awake();
+    if stop::count() != ticket {
+        return Err("Stopped by the user.".into());
+    }
+    Ok(())
+}
+
 impl<'a> Hands<'a> {
     fn pages(&self) -> Option<Pages<'a>> {
         self.web.as_ref().map(|web| web.pages)
@@ -1251,11 +1260,16 @@ impl<'a> Hands<'a> {
         settled(self.pid, self.pages())
     }
 
-    // The next ones do nothing in other applications.
+    // The next ones do nothing in other applications. They may wait for a page that loads,
+    // and nothing goes out if the user has stopped meanwhile.
 
     /// The page is still one the user has allowed, and asks nothing itself.
     fn page_free(&self) -> Result<(), String> {
-        self.web.as_ref().map_or(Ok(()), |web| web.free())
+        let Some(web) = &self.web else {
+            return Ok(());
+        };
+        web.free()?;
+        self.check()
     }
     /// A reading may have failed only as another page is still loading.
     fn page_loads(&self) -> bool {
@@ -1264,27 +1278,38 @@ impl<'a> Hands<'a> {
     }
     /// Whether a point may be used.
     fn page_point(&self, at: (f64, f64)) -> Result<Spot, String> {
-        let web = self.web.as_ref();
-        web.map_or(Ok(Spot::elsewhere(at)), |web| web.point(at))
+        let Some(web) = &self.web else {
+            return Ok(Spot::elsewhere(at));
+        };
+        let spot = web.point(at)?;
+        self.check()?;
+        Ok(spot)
     }
     /// The same for all points of a stroke.
     fn page_path(&self, path: &[(f64, f64)], receiver: i32) -> Result<Vec<Spot>, String> {
-        match &self.web {
-            Some(web) => web.path(path, receiver == self.pid),
-            None => Ok(path.iter().copied().map(Spot::elsewhere).collect()),
-        }
+        let Some(web) = &self.web else {
+            return Ok(path.iter().copied().map(Spot::elsewhere).collect());
+        };
+        let spots = web.path(path, receiver == self.pid)?;
+        self.check()?;
+        Ok(spots)
     }
     /// Whether this text may go on into the field that has the keyboard.
     fn page_writes(&self, text: &str) -> Result<(), String> {
-        self.web.as_ref().map_or(Ok(()), |web| web.writes(text))
+        let Some(web) = &self.web else {
+            return Ok(());
+        };
+        web.writes(text)?;
+        self.check()
     }
     /// Whether the next letter may go on. It was decided about the text before.
     fn page_letters(&self) -> impl Fn() -> Result<(), String> + 'a {
-        let web = self.web.clone();
+        let (web, ticket) = (self.web.clone(), self.ticket);
         move || match &web {
             Some(web) => {
                 sleep(window::LETTER);
-                web.goes_on()
+                web.goes_on()?;
+                check(ticket)
             }
             None => Ok(()),
         }
@@ -1308,6 +1333,7 @@ impl<'a> Hands<'a> {
             return Ok(None);
         };
         let (element, wish) = web.judge(key)?;
+        self.check()?;
         let Some(wish) = wish else {
             return Ok(None);
         };
@@ -1316,7 +1342,11 @@ impl<'a> Hands<'a> {
         Ok(Some(element))
     }
     fn page_still(&self, element: &window::Element) -> Result<(), String> {
-        self.web.as_ref().map_or(Ok(()), |web| web.still(element))
+        let Some(web) = &self.web else {
+            return Ok(());
+        };
+        web.still(element)?;
+        self.check()
     }
     /// After `keyboard`: whether this key may be sent there.
     fn take_for(&mut self, key: Pressed) -> Result<(), String> {
@@ -1348,11 +1378,7 @@ impl<'a> Hands<'a> {
     }
 
     fn check(&self) -> Result<(), String> {
-        stop::keep_awake();
-        if stop::count() != self.ticket {
-            return Err("Stopped by the user.".into());
-        }
-        Ok(())
+        check(self.ticket)
     }
 
     fn pause(&self, time: Duration) -> Result<(), String> {
@@ -3170,6 +3196,7 @@ mod tests {
         focus: &dyn Fn() -> Option<window::Element>,
         run: impl FnOnce(&mut Hands),
     ) {
+        let _alone = stop::ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let shop = "https://shop.example/";
         let areas = window::Areas {
             frames: vec![Rect {
@@ -3272,6 +3299,76 @@ mod tests {
             let key = Pressed::of_keys(&keys::parse("a").unwrap());
             let element = hands.page_key(key, || is_free.set(true)).unwrap();
             assert!(element.is_none() && !is_free.get());
+        });
+    }
+
+    #[test]
+    fn nothing_is_sent_after_a_stop_while_the_page_was_looked_at() {
+        let shown = |address: &str| vec![Some(address.to_string())];
+        // The bars wait for a page that loads, and the user stops meanwhile.
+        let looks = Cell::new(0);
+        let bars = |role: &str, text| {
+            let look = looks.replace(looks.get() + 1);
+            if look == 1 {
+                stop::stop();
+            }
+            let is_old = look < 3;
+            Some(window::Element {
+                around: vec![],
+                outside: shown(["https://shop.example/", "https://bank.example/"][is_old as usize]),
+                ..control(role, "", text)
+            })
+        };
+        let bar = || bars("AXTextField", Some("x"));
+        let stopped = |focus: &dyn Fn() -> _, sends: &dyn Fn(&Hands) -> Result<(), String>| {
+            looks.set(0);
+            with_focus(shop(), &|_| panic!("asked"), focus, |hands| {
+                assert_eq!(sends(hands).unwrap_err(), "Stopped by the user.");
+            });
+        };
+        let escape = || Pressed::of_keys(&keys::parse("escape").unwrap());
+        stopped(&bar, &|hands| hands.page_key(escape(), || {}).map(drop));
+        let button = || bars("AXButton", None);
+        stopped(&button, &|hands| hands.page_point((50.0, 50.0)).map(drop));
+        // Behind the yes to a question it is looked at once more.
+        let expected = control("AXTextField", "", Some("x"));
+        let expected = window::Element {
+            around: vec![],
+            ..expected
+        };
+        stopped(&bar, &|hands| hands.page_still(&expected));
+        stopped(&bar, &|hands| hands.page_writes("x"));
+        // Between two letters there is only a short look.
+        let field = || control("AXTextField", "Name", Some("Ada"));
+        let left = || {
+            stop::stop();
+            Some(field())
+        };
+        stopped(&left, &|hands| {
+            let web = hands.web.as_ref().unwrap();
+            web.begun.replace(Some(field()));
+            hands.page_letters()()
+        });
+        // A drag only goes from page to page, which does not wait.
+        let page = || {
+            stop::stop();
+            Some(window::Element {
+                page: Some(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 100.0,
+                    h: 100.0,
+                }),
+                ..control("AXButton", "", None)
+            })
+        };
+        stopped(&page, &|hands| {
+            let path = hands.page_path(&[(20.0, 20.0), (50.0, 50.0)], hands.pid);
+            path.map(drop)
+        });
+        stopped(&|| None, &|hands| {
+            stop::stop();
+            hands.page_free()
         });
     }
 
