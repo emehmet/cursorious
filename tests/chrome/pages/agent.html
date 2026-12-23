@@ -1,0 +1,38 @@
+<!doctype html><title>Agent</title>
+<base href="/">
+<p id="out"></p>
+<button id="button">Press</button>
+<a id="blank" target="_blank" href="other.html?blank">New tab</a>
+<a id="stopped" target="_blank" href="other.html?stopped">Stops the event</a>
+<a id="prevented" target="_blank" href="other.html?prevented">Prevents it</a>
+<a id="late" target="_blank" href="other.html?late">Stops, then prevents</a>
+<a id="inframe" target="inner" href="other.html?inner">Into the frame</a>
+<button id="open">window.open</button>
+<button id="twice">Opens two</button>
+<button id="sized">Window</button>
+<button id="detached">A link outside the document</button>
+<form id="get" target="_blank" action="other.html?gone=1"><input name="q" value="a b&amp;c"><button id="getter" name="b" value="1">GET</button></form>
+<form id="post" target="_blank" action="other.html?post" method="post"><input name="q" value="1"><button id="poster">POST</button></form>
+<button id="submits">form.submit()</button>
+<a id="same" href="other.html?same">Same tab</a>
+<a id="away">Other site</a>
+<button id="asks">Asks later</button>
+<iframe name="inner" width="200" height="50"></iframe>
+<div id="box" style="height:100px;overflow:auto"><div style="height:2000px">Scroll</div></div>
+<script>
+  const at = id => document.getElementById(id);
+  const say = text => (at('out').textContent = text);
+  at('away').href = `http://localhost:${location.port}/other.html`;
+  at('button').onclick = e => say(`pressed ${e.isTrusted}`);
+  at('stopped').onclick = e => e.stopPropagation();
+  at('prevented').onclick = e => { e.preventDefault(); say('prevented'); };
+  at('late').onclick = e => { e.stopPropagation(); e.preventDefault(); say('late'); };
+  at('open').onclick = () => say(`open ${window.open('other.html?open')}`);
+  at('twice').onclick = () => { window.open('other.html?1'); window.open('other.html?2'); };
+  at('sized').onclick = () => window.open('other.html?sized', 'x', 'width=300,height=300');
+  at('detached').onclick = () => {
+    Object.assign(document.createElement('a'), { target: '_blank', href: 'other.html?detached' }).click();
+  };
+  at('submits').onclick = () => at('get').submit();
+  at('asks').onclick = () => setTimeout(() => say(`answer ${confirm('Sure?')}`), 700);
+</script>

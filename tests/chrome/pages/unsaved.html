@@ -1,0 +1,9 @@
+<!doctype html><title>Unsaved</title>
+<textarea id="text"></textarea>
+<a id="leave" href="/other.html">Leave</a>
+<button id="script">Leave by script</button>
+<a id="blank" target="_blank" href="/other.html?blank">New tab</a>
+<script>
+  addEventListener('beforeunload', e => { if (document.getElementById('text').value) e.preventDefault(); });
+  document.getElementById('script').onclick = () => { location.href = '/other.html'; };
+</script>

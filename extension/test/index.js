@@ -1,0 +1,3 @@
+// `node --test extension/test/` starts only this file.
+import './link.test.js';
+import './tabs.test.js';

@@ -1,0 +1,303 @@
+// End-to-end tests of the extension in a Chrome of its own:
+//   cargo build && node tests/chrome/run.js NAME
+// runs NAME.js from this folder and prints `ok` and `FAILED` lines. It plays the
+// application: Chrome starts the real bridge, which connects to a socket here.
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const HOST = 'io.github.emehmet.cursorious';
+const EXTENSION = 'micgjhnmnjmbghcgalblmeeekkdnbklf';
+const LIMIT = 50_000;
+/** This long after each act nothing may have come to the front. */
+const WATCHED = 900;
+
+const here = import.meta.dirname;
+const root = path.resolve(here, '../..');
+const name = process.argv[2];
+if (!/^[a-z]+$/.test(name ?? '') || !fs.existsSync(path.join(here, `${name}.js`))) {
+  console.log('Usage: node tests/chrome/run.js NAME');
+  process.exit(2);
+}
+
+const started = Date.now();
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+async function until(what, get, ms = 5000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const value = await get();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`never happened: ${what}`);
+    await sleep(20);
+  }
+}
+
+let failed = 0;
+function ok(what, isTrue, ...detail) {
+  if (!isTrue) failed++;
+  console.log(isTrue ? 'ok    ' : 'FAILED', what, ...(isTrue ? [] : detail.map(d => JSON.stringify(d))));
+}
+
+// --- Which application is in front
+
+const run = promisify(execFile);
+async function inFront() {
+  const { stdout: asn } = await run('lsappinfo', ['front']);
+  const { stdout } = await run('lsappinfo', ['info', '-only', 'pid,bundlepath', asn.trim()]);
+  return {
+    pid: Number(/pid"?\s*=\s*(\d+)/.exec(stdout)?.[1]),
+    bundle: /bundle ?path"?\s*=\s*"([^"]+)"/i.exec(stdout)?.[1],
+  };
+}
+const before = await inFront();
+/** Behind the lock screen nothing comes to the front, so nothing can be seen. */
+const isLocked = /\/loginwindow\.app$/.test(before.bundle);
+async function giveBack() {
+  if (isLocked || !before.bundle) return;
+  await run('open', ['-a', before.bundle]);
+  await until('the front goes back', async () => (await inFront()).pid !== chrome.pid);
+}
+
+// --- Folders, pages and the socket
+
+// Short, as the path of a socket may have only 104 bytes.
+const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cu-'));
+const profile = path.join(temporary, 'p');
+const folder = path.join(temporary, 'c');
+fs.mkdirSync(path.join(profile, 'NativeMessagingHosts'), { recursive: true });
+fs.mkdirSync(folder, { mode: 0o700 });
+fs.writeFileSync(path.join(profile, 'NativeMessagingHosts', `${HOST}.json`), JSON.stringify({
+  name: HOST,
+  description: 'Cursorious',
+  path: path.join(root, 'target/debug/cursorious'),
+  type: 'stdio',
+  allowed_origins: [`chrome-extension://${EXTENSION}/`],
+}));
+
+/** Every page load and what it was asked of, as `host/path`. */
+const hits = [];
+const pages = http.createServer((request, response) => {
+  const url = new URL(request.url, `http://${request.headers.host}`);
+  hits.push(url.hostname + url.pathname + url.search);
+  if (url.pathname === '/redirect') {
+    return response.writeHead(302, { location: `http://localhost:${url.port}/other.html` }).end();
+  }
+  const file = path.join(here, 'pages', path.basename(url.pathname));
+  if (!fs.existsSync(file) || url.pathname === '/') return response.writeHead(404).end();
+  const type = file.endsWith('.js') ? 'text/javascript' : 'text/html; charset=utf-8';
+  response.writeHead(200, { 'content-type': type }).end(fs.readFileSync(file));
+});
+await new Promise(done => pages.listen(0, '127.0.0.1', done));
+const { port } = pages.address();
+const site = `http://127.0.0.1:${port}`;
+const otherSite = `http://localhost:${port}`;
+
+/** The application. `lines` is everything the extension has said on this connection. */
+const app = {
+  socket: null, lines: [], stop: 0, id: 0, connections: 0,
+  send(cmd, fields = {}) {
+    const id = ++app.id;
+    app.socket.write(`${JSON.stringify({ id, stop: app.stop, cmd, ...fields })}\n`);
+    return id;
+  },
+  async ask(cmd, fields) {
+    const id = app.send(cmd, fields);
+    const { lines } = app;
+    const answer = await until(`an answer to ${cmd}`, () => lines.find(line => line.id === id));
+    if (!('ok' in answer)) throw new Error(answer.error);
+    return answer.ok;
+  },
+  events: event => app.lines.filter(line => line.event === event),
+  /** Takes the next one out. */
+  async next(event, ms) {
+    const found = await until(event, () => app.events(event)[0], ms);
+    app.lines.splice(app.lines.indexOf(found), 1);
+    return found;
+  },
+};
+const server = net.createServer(socket => {
+  Object.assign(app, { socket, lines: [], id: 0, connections: app.connections + 1 });
+  const { lines } = app;
+  let rest = '';
+  socket.setEncoding('utf8').on('error', () => {}).on('data', data => {
+    const parts = (rest + data).split('\n');
+    rest = parts.pop();
+    lines.push(...parts.map(part => JSON.parse(part)));
+  });
+});
+await new Promise(done => server.listen(path.join(folder, 'chrome.sock'), done));
+
+// --- Chrome
+
+const chrome = spawn(CHROME, [
+  `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', '--use-mock-keychain',
+  '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', '--window-size=900,650', `${site}/user.html`,
+], {
+  stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+  env: { ...process.env, CURSORIOUS_FOLDER: folder },
+});
+
+/** Everything this run has started, helpers that have left their parent included. */
+function family() {
+  const rows = execFileSync('ps', ['-axwwo', 'pid=,ppid=,command='], { encoding: 'utf8', maxBuffer: 1 << 26 })
+    .split('\n').map(row => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(row)).filter(Boolean);
+  const all = new Set([chrome.pid]);
+  for (let size = 0; size !== all.size;) {
+    size = all.size;
+    for (const [, pid, parent, command] of rows) {
+      if (all.has(Number(parent)) || command.includes(temporary)) all.add(Number(pid));
+    }
+  }
+  return [...all];
+}
+const isAlive = pid => {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+};
+const end = (pid, signal) => {
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Already gone.
+  }
+};
+
+let isEnding = false;
+async function finish(error) {
+  if (isEnding) return;
+  isEnding = true;
+  if (error) ok(error.message ?? String(error), false);
+  const all = family();
+  end(chrome.pid, 'SIGTERM');
+  const isOver = () => !all.some(isAlive);
+  await until('Chrome ends', isOver, 3000).catch(() => {
+    all.forEach(pid => end(pid, 'SIGKILL'));
+    return until('Chrome is killed', isOver, 1000);
+  }).catch(() => {});
+  ok('no process and no folder is left', isOver() && remove(), all.filter(isAlive));
+  if (isLocked) console.log('NOT MEASURED: the screen is locked, so Chrome could not be seen coming to the front');
+  console.log(`${name}: ${failed} failed, ${((Date.now() - started) / 1000).toFixed(1)} s`);
+  process.exit(failed ? 1 : 0);
+}
+function remove() {
+  fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  return !fs.existsSync(temporary);
+}
+// Whatever happens to this process, nothing stays behind.
+process.on('exit', () => {
+  if (!isEnding) family().forEach(pid => end(pid, 'SIGKILL'));
+  remove();
+});
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => finish(new Error(signal)));
+process.on('uncaughtException', finish);
+process.on('unhandledRejection', finish);
+setTimeout(() => finish(new Error(`not done after ${LIMIT / 1000} s`)), LIMIT - (Date.now() - started));
+
+/** Chrome's own protocol, for what neither the application nor a page can do. */
+const waiting = new Map();
+let calls = 0;
+let input = '';
+chrome.stdio[3].on('error', () => {});
+chrome.stdio[4].setEncoding('utf8').on('data', data => {
+  const parts = (input + data).split('\0');
+  input = parts.pop();
+  for (const message of parts.map(part => JSON.parse(part))) {
+    waiting.get(message.id)?.(message);
+    waiting.delete(message.id);
+    if (message.method === 'Page.javascriptDialogOpening') dialogs.push(message.params.type);
+  }
+});
+/** Those a session of `page()` with `Page.enable` has seen. */
+const dialogs = [];
+async function devtools(method, params = {}, sessionId) {
+  const id = ++calls;
+  const answer = new Promise(done => waiting.set(id, done));
+  chrome.stdio[3].write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
+  const { result, error } = await answer;
+  if (error) throw new Error(`${method}: ${error.message}`);
+  return result;
+}
+async function evaluate(expression, session) {
+  const params = { expression, awaitPromise: true, returnByValue: true };
+  const { result, exceptionDetails } = await devtools('Runtime.evaluate', params, session);
+  if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+  return result.value;
+}
+const connectTo = async targetId => (await devtools('Target.attachToTarget', { targetId, flatten: true })).sessionId;
+
+async function begin() {
+  await until('the page of the user', () => hits.length, 15_000);
+  const { id } = await devtools('Extensions.loadUnpacked', { path: path.join(root, 'extension') });
+  if (id !== EXTENSION) throw new Error(`the extension has the id ${id}`);
+  const worker = await until('the service worker', async () => {
+    const { targetInfos } = await devtools('Target.getTargets');
+    return targetInfos.find(t => t.type === 'service_worker' && t.url.includes(id));
+  });
+  const session = await connectTo(worker.targetId);
+  /** In the service worker, past the application. */
+  const inWorker = expression => evaluate(expression, session);
+  await until('hello', () => app.events('hello').length);
+  const [user] = await app.ask('tabs');
+  await giveBack();
+
+  /** A page as its own scripts see it, also while nothing of ours is attached. */
+  const sessions = new Map();
+  const page = async (tab, expression) => {
+    if (!sessions.has(tab)) {
+      const target = `chrome.debugger.getTargets().then(all => all.find(t => t.tabId === ${tab}).id)`;
+      sessions.set(tab, await connectTo(await inWorker(target)));
+    }
+    return expression === undefined ? sessions.get(tab) : evaluate(expression, sessions.get(tab));
+  };
+  const place = (tab, selector) => page(tab, `(() => {
+    const e = document.querySelector(${JSON.stringify(selector)});
+    e.scrollIntoView({ block: 'center' });
+    const r = e.getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  })()`);
+  const isUserShown = () => inWorker(`chrome.tabs.get(${user.tab}).then(t => t.active)`);
+
+  return {
+    app, devtools, dialogs, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, place, sessions, site, sleep, until,
+    user: user.tab,
+    press: async (tab, selector) => app.ask('press', { tab, count: 1, ...(await place(tab, selector)) }),
+    /** Loads a page through the application and allows what is held for it. */
+    async load(tab, url) {
+      const id = app.send('go', { tab, url });
+      const { lines } = app;
+      const answer = await until(`${url} is loaded`, () => {
+        for (const { hold } of app.events('held')) app.send('held', { hold, allow: true });
+        app.lines.splice(0, Infinity, ...app.lines.filter(line => line.event !== 'held'));
+        return lines.find(line => line.id === id);
+      });
+      if (answer.error) throw new Error(answer.error);
+      await until('it is ready', () => page(tab, 'document.readyState === "complete"'));
+    },
+    /**
+     * Does something, then watches for a while: the user's tab stays the active
+     * one and Chrome does not come to the front.
+     */
+    async quiet(what, act, check) {
+      const result = await act();
+      const seen = { inFront: 0, notShown: 0 };
+      for (const last = Date.now() + WATCHED; Date.now() < last;) {
+        const [{ pid }, isShown] = await Promise.all([inFront(), isUserShown(), sleep(50)]);
+        if (pid === chrome.pid) seen.inFront++;
+        if (!isShown) seen.notShown++;
+      }
+      const checked = await check(result);
+      ok(what, checked === true && !seen.inFront && !seen.notShown, checked, seen);
+    },
+  };
+}
+
+const { default: test } = await import(`./${name}.js`);
+begin().then(test).then(() => finish(), finish);

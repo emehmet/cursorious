@@ -1,0 +1,6 @@
+<!doctype html><title>Worker</title>
+<a id="leave" href="/other.html">Leave</a>
+<script>
+  navigator.serviceWorker.register('/worker.js');
+  navigator.serviceWorker.oncontrollerchange = () => { document.title = 'Controlled'; };
+</script>

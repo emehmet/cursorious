@@ -1,0 +1,37 @@
+// Starts everything. Decides nothing: what may be done is decided by the
+// application, and this carries it out.
+import { press, scroll } from './act.js';
+import { connect } from './link.js';
+import * as tabs from './tabs.js';
+
+const commands = {
+  tabs: () => tabs.list(),
+  open: ({ group, stop }) => tabs.open(group, stop),
+  attach: ({ tab, stop }) => tabs.attach(tab, stop),
+  release: ({ tab }) => tabs.release(tab),
+  idle: ({ tab }) => tabs.idle(tab),
+  activate: ({ tab }) => tabs.activate(tab),
+  go: ({ tab, url, stop }) => tabs.go(tab, url, stop),
+  held: ({ hold, allow }) => tabs.decide(hold, allow === true),
+  dialog: ({ tab, dialog, accept }) => tabs.answer(tab, dialog, accept === true),
+  stop: () => tabs.releaseAll(),
+  press,
+  scroll,
+};
+
+const handle = {
+  opened: () => tabs.tellShown(),
+  closed: () => tabs.releaseAll(),
+  run(command) {
+    if (!Object.hasOwn(commands, command.cmd)) throw new Error(`Unknown command: ${command.cmd}`);
+    tabs.tellAnswered(command.tab);
+    return commands[command.cmd](command);
+  },
+};
+
+// The listeners are what makes Chrome start this file, which connects anyway.
+const start = () => connect(handle);
+chrome.runtime.onInstalled.addListener(start);
+chrome.runtime.onStartup.addListener(start);
+chrome.alarms.onAlarm.addListener(start);
+start();
