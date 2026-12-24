@@ -98,19 +98,25 @@ working agent, all 986 letters arrived and the cursor never left its place. Mean
 agent added 37 notes to a page, each in about 0.9 seconds.
 
 **To connect Chrome,** choose "Connect Chrome…" in the menu. The Finder shows a folder
-named `extension`, and a dialog tells the three steps:
+named `extension`, and a dialog tells the four steps:
 
 1. Open `chrome://extensions` in Chrome.
 2. Switch on "Developer mode" at the top right. It has to stay on, as Chrome switches the
    extension off without it.
 3. Put both windows side by side and drag the folder onto that page.
+4. A page of the extension opens. It says what is used and where it goes. Press "Agree and
+   connect". Before that the extension reads nothing and connects to nothing.
 
 The menu then says "Disconnect Chrome". That ends the connection; to remove the extension
 too, use `chrome://extensions`. While Chrome is closed the menu says "Connect Chrome…"
 again, but there is nothing to set up anew. It needs Chrome 125 or later. After an update of
-Cursorious, restart Chrome once so that it loads the new extension.
+Cursorious, restart Chrome once so that it loads the new extension. After the update from
+version 1.2.0 the page of step 4 opens once too, and nothing is connected until you agree.
 
-Every Chrome profile needs the three steps. If one is connected already, choose "Disconnect
+**To take your consent back,** click Cursorious in Chrome's "Extensions" menu and press
+"Withdraw and disconnect". The connection ends at once.
+
+Every Chrome profile needs the four steps. If one is connected already, choose "Disconnect
 Chrome" and then "Connect Chrome…" to see the folder again. The first one comes back by
 itself within about half a minute, and the dialog closes then. The folder stays in view.
 
@@ -492,6 +498,7 @@ No notes were used in the benchmark runs above.
 cargo test
 cargo clippy --all-targets -- -D warnings
 node --test extension/test/
+scripts/store.sh   # the zip for the Chrome Web Store, in dist/
 cargo build && node tests/chrome/run.js shot   # in a Chrome of its own, which shows a window
 ```
 

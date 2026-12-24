@@ -22,6 +22,12 @@ export const attached = new Set();
 /** Everything sent to the application since the last port was opened. */
 export let sent = [];
 export let port = null;
+/** What the extension keeps. With the yes from before, unless a test has begun without. */
+export const stored = globalThis.stored ?? { agreed: true };
+/** Whatever tells of tabs that nobody has named. */
+export const looks = [];
+/** What the page of the extension was told. */
+export const told = [];
 let shown = USER;
 let ids = 0;
 
@@ -38,9 +44,27 @@ globalThis.setInterval = (...args) => setInterval(...args).unref();
 attached.add(77);
 const targets = [{ tabId: 77, attached: true }, { tabId: 78, attached: true }, { tabId: 79, attached: false }, { attached: true }];
 
+const look = (what, answer) => async () => (looks.push(what), answer());
+
 globalThis.chrome = {
+  storage: {
+    ...events(['onChanged']),
+    local: {
+      get: async () => ({ ...stored }),
+      async set(values) {
+        const changes = Object.fromEntries(Object.entries(values).filter(([key, value]) => stored[key] !== value)
+          .map(([key, newValue]) => [key, { oldValue: stored[key], newValue }]));
+        Object.assign(stored, values);
+        if (Object.keys(changes).length) chrome.storage.onChanged.fire(changes, 'local');
+      },
+      remove: async key => void delete stored[key],
+    },
+  },
+  action: events(['onClicked']),
   runtime: {
-    ...events(['onInstalled', 'onStartup']),
+    ...events(['onInstalled', 'onStartup', 'onMessage']),
+    openOptionsPage: () => note('openOptionsPage'),
+    sendMessage: async message => void told.push(message),
     getManifest: () => ({ version: '1.2.0' }),
     connectNative(host) {
       assert.equal(host, 'io.github.emehmet.cursorious');
@@ -50,13 +74,15 @@ globalThis.chrome = {
         if (!mine.isOpen) throw new Error('Attempting to use a disconnected port object');
         if (port === mine) sent.push(structuredClone(message));
       };
+      // The one who ends it hears nothing of it.
+      mine.disconnect = () => (mine.isOpen = false);
       return (port = mine);
     },
   },
   alarms: { ...events(['onAlarm']), create: (name, when) => alarms.push({ name, ...when }) },
   debugger: {
     ...events(['onEvent', 'onDetach']),
-    getTargets: async () => targets,
+    getTargets: look('getTargets', () => targets),
     async attach({ tabId }) {
       await note('attach', undefined, tabId);
       if (attached.has(tabId)) throw new Error('Another debugger is already attached');
@@ -84,9 +110,9 @@ globalThis.chrome = {
   },
   tabs: {
     ...events(['onActivated', 'onCreated']),
-    query: async () => [
+    query: look('tabs', () => [
       { id: USER, windowId: WINDOW, url: 'https://user.example/', title: 'User', active: true, index: 0 },
-    ],
+    ]),
     create: async params => (await note('tabs.create', params), { id: 100 + ++ids }),
     get: async id => ({ id, ...tabs[id] }),
     group: async params => (await note('tabs.group', params), params.groupId ?? 500 + ++ids),
@@ -99,9 +125,9 @@ globalThis.chrome = {
   },
   windows: {
     WINDOW_ID_NONE: -1,
-    ...events(['onFocusChanged', 'onRemoved']),
+    ...events(['onCreated', 'onFocusChanged', 'onRemoved']),
     getLastFocused: async () => ({ id: WINDOW }),
-    getAll: async () => [{ id: WINDOW, focused: true, tabs: [{ id: shown, active: true }] }],
+    getAll: look('windows', () => [{ id: WINDOW, focused: true, tabs: [{ id: shown, active: true }] }]),
   },
 };
 

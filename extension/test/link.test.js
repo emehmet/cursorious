@@ -37,11 +37,13 @@ test('after a disconnect one alarm is set', async () => {
   // Whoever wakes it first, there is one port.
   const old = port;
   chrome.alarms.onAlarm.fire({ name: alarms[0].name });
+  await settle();
   const next = port;
   assert.notEqual(next, old);
   chrome.alarms.onAlarm.fire({ name: alarms[0].name });
   chrome.runtime.onStartup.fire();
   chrome.runtime.onInstalled.fire({ reason: 'update' });
+  await settle();
   assert.equal(port, next);
   assert.equal(alarms.length, 1);
 });

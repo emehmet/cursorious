@@ -338,7 +338,7 @@ export function attach(tab, stop) {
     if (state?.isGone) throw new Error('Chrome has let the tab go.');
   };
   // After everything else that attaches this tab or lets it go.
-  return occupy(tab, Promise.all([turns.get(tab), cleaned]).then(async () => {
+  return occupy(tab, Promise.all([turns.get(tab), cleanUp()]).then(async () => {
     still();
     const before = attached.get(tab);
     if (before?.isOn) return;
@@ -439,7 +439,7 @@ async function rest(state) {
  * A service worker that was ended leaves its tabs attached, together with what
  * it has held. Nobody can decide that any more, so the page stays.
  */
-async function cleanUp() {
+async function leftBehind() {
   for (const { tabId, attached } of await chrome.debugger.getTargets()) {
     if (!attached || tabId === undefined) continue;
     const say = (method, params) => chrome.debugger.sendCommand({ tabId }, method, params);
@@ -453,7 +453,9 @@ async function cleanUp() {
     await detach(tabId);
   }
 }
-const cleaned = cleanUp().catch(() => {});
+let cleaned = null;
+/** Once, and not before the user has agreed, as Chrome names all tabs for it. */
+export const cleanUp = () => (cleaned ??= leftBehind().catch(() => {}));
 
 // --- Dialogs of the page
 

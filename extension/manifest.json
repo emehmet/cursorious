@@ -2,8 +2,12 @@
   "manifest_version": 3,
   "name": "Cursorious",
   "version": "1.2.0",
+  "description": "Lets an AI agent that you have connected to the Cursorious app on your Mac read and use the tabs you allow.",
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
   "minimum_chrome_version": "125",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAshZXhSNEa38AzFwRjIYCXM5xMcQOlia3GF6xbqrZ54rcufaGaMXSb2IigjyokqE7fuy3Ulhs2BXcIQcVikscP+tfBaAMqnGiZ+ZrYGLenXO8lWLcC6e9cwIdZk2Kptm620SOL9Walb22FcBcGaWF9iDADXm1rU51w1I6CqGhpTSJZKWf0cE888zN3vkWUTW+iU3m8025vx5xck3X5ZKM74SKl58aD8AK0cqdJkUHZHCZ6sN6+Xw9VQw2v+MeQF0n51/OM1QoTnf7DA81rFW2cMg6CwIfseL+V6vE83t9rrZzKCQa6azKY6sbO5PsDwvpAvuqyB0gdqUzxWBoxgexHQIDAQAB",
-  "permissions": ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms"],
+  "permissions": ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"],
+  "action": { "default_title": "Cursorious" },
+  "options_ui": { "page": "welcome.html", "open_in_tab": true },
   "background": { "service_worker": "background.js", "type": "module" }
 }
