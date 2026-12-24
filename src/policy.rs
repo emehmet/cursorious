@@ -113,8 +113,10 @@ const RISKY_PHRASES: &[&str] = &[
     "çıkış yap",
     "don't save",
     "kaydetme",
-    // Chrome's viewer for a PDF uploads it with "Save to Google Drive".
-    "google drive",
+    // Chrome's viewer for a PDF uploads it with this.
+    "save to google drive",
+    "save to drive",
+    "drive'a kaydet",
 ];
 
 pub fn is_risky_name(name: &str) -> bool {
@@ -890,7 +892,8 @@ struct Phrase {
 static RISKY: LazyLock<Risky> = LazyLock::new(|| {
     let phrases = |list: &'static [&'static str], goes_on| {
         list.iter().map(move |shown| Phrase {
-            words: fold(shown, false),
+            // As in the names: the "a" of "Drive'a" looks like one.
+            words: without_fillers(&fold(shown, false)),
             shown: shown.to_string(),
             goes_on,
         })
@@ -2110,8 +2113,19 @@ mod tests {
             ),
         ]);
         // The viewer for a PDF uploads it with this, and is only used in a window.
-        for name in ["Save to Google Drive", "Google Drive’a Kaydet"] {
+        for name in [
+            "Save to Google Drive",
+            "Save to Drive",
+            "Google Drive’a Kaydet",
+            "Google Drive'a Kaydet",
+        ] {
             assert!(is_risky_name(name), "{name}");
+            check(vec![(button(name), Press, Ask)]);
+        }
+        // Such as a folder in the Finder.
+        for name in ["Google Drive", "Open in Drive", "Drive'da aç", "My Drive"] {
+            assert!(!is_risky_name(name), "{name}");
+            check(vec![(button(name), Press, Go)]);
         }
         // Windows do not know them.
         for name in ["Silin", "Discard", "Cancel subscription", "Hesabı kapat"] {
