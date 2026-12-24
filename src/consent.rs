@@ -145,6 +145,8 @@ fn allow_all_question(turkish: bool) -> Texts {
 
 const ALTERNATE: usize = 1;
 const WAIT: Duration = Duration::from_secs(45);
+/// A yes that comes sooner was meant for the question before, or for a window.
+const SOON: Duration = Duration::from_millis(700);
 /// For something to read and do, not a question.
 const READING: Duration = Duration::from_secs(30 * 60);
 
@@ -158,11 +160,13 @@ pub fn explain(
     is_over: &dyn Fn() -> bool,
 ) -> bool {
     let (other, ticket) = (other.unwrap_or_default(), stop::count());
-    show(header, message, other, ok, ticket, is_over, READING) == Some(true)
+    let limits = (READING, Duration::ZERO);
+    show(header, message, other, ok, ticket, is_over, limits) == Some(true)
 }
 
 /// Blocks until the user answers, 45 seconds pass, the user stops everything or
 /// `is_over` says that there is nothing left to ask about.
+/// A yes that comes at once does not count, and the question is shown again.
 /// Return presses the default button, which refuses. macOS ignores Escape in
 /// this dialog, so it is watched here: one press refuses and closes it.
 pub fn ask(
@@ -185,10 +189,32 @@ pub fn answer(
     ticket: u64,
     is_over: &dyn Fn() -> bool,
 ) -> Option<bool> {
-    show(header, message, allow, deny, ticket, is_over, WAIT)
+    show(header, message, allow, deny, ticket, is_over, (WAIT, SOON))
 }
 
-/// An empty `allow` leaves that button out.
+/// Asks `once` again while its yes comes too `soon`, for `wait` in total. `once` gets the
+/// time that is left, and returns the answer and how long it was open until then.
+fn insist(
+    wait: Duration,
+    soon: Duration,
+    passed: impl Fn() -> Duration,
+    is_over: impl Fn() -> bool,
+    mut once: impl FnMut(Duration) -> Option<(bool, Duration)>,
+) -> Option<bool> {
+    loop {
+        // Without a time limit macOS would leave it open.
+        let left = wait.checked_sub(passed()).filter(|left| !left.is_zero())?;
+        let (is_yes, after) = once(left)?;
+        if !is_yes || after >= soon {
+            return Some(is_yes);
+        }
+        if is_over() {
+            return None;
+        }
+    }
+}
+
+/// An empty `allow` leaves that button out. The limits are `wait` and `soon` of `insist`.
 fn show(
     header: &str,
     message: &str,
@@ -196,7 +222,7 @@ fn show(
     deny: &str,
     ticket: u64,
     is_over: &dyn Fn() -> bool,
-    wait: Duration,
+    (wait, soon): (Duration, Duration),
 ) -> Option<bool> {
     // Nobody could click the answer.
     crate::lock::release_for_question();
@@ -228,20 +254,44 @@ fn show(
             &kCFTypeDictionaryKeyCallBacks,
             &kCFTypeDictionaryValueCallBacks,
         );
+        for value in values {
+            CFRelease(value);
+        }
+        let is_stopped = || stop::escapes() != escapes || stop::count() != ticket;
+        let is_done = || is_stopped() || is_over();
+        let once = |left: Duration| {
+            let (is_yes, after) = open(dictionary, left, &mut before, &is_done)?;
+            // The key press is reported separately and may arrive a little later. Also a
+            // click that does not count was none in a tab.
+            std::thread::sleep(Duration::from_millis(150));
+            before.take_back();
+            Some((is_yes, after))
+        };
+        let start = Instant::now();
+        let answer = insist(wait, soon, || start.elapsed(), is_done, once);
+        if !dictionary.is_null() {
+            CFRelease(dictionary);
+        }
+        answer.filter(|_| !is_stopped())
+    }
+}
+
+/// Shows the question once. Returns the answer and how long after the question it came.
+unsafe fn open(
+    dictionary: Ref,
+    wait: Duration,
+    before: &mut presence::Before,
+    is_over: &dyn Fn() -> bool,
+) -> Option<(bool, Duration)> {
+    unsafe {
         let mut error = 0;
         // 1: caution icon.
         let dialog =
             CFUserNotificationCreate(ptr::null(), wait.as_secs_f64(), 1, &mut error, dictionary);
-        for value in values {
-            CFRelease(value);
-        }
-        if !dictionary.is_null() {
-            CFRelease(dictionary);
-        }
         if dialog.is_null() || error != 0 {
             return None;
         }
-        let until = Instant::now() + wait;
+        let made = Instant::now();
         let mut answer = None;
         loop {
             stop::keep_awake();
@@ -249,32 +299,29 @@ fn show(
             let mut flags = 0;
             if CFUserNotificationReceiveResponse(dialog, 0.1, &mut flags) == 0 {
                 answer = match flags & 3 {
-                    ALTERNATE => Some(true),
-                    0 => Some(false),
+                    ALTERNATE => Some((true, made.elapsed())),
+                    0 => Some((false, made.elapsed())),
                     _ => None,
                 };
                 break;
             }
-            let is_stopped = stop::escapes() != escapes || stop::count() != ticket;
-            if is_stopped || is_over() || Instant::now() > until {
+            if is_over() || made.elapsed() > wait {
                 CFUserNotificationCancel(dialog);
                 break;
             }
         }
         CFRelease(dialog);
-        if answer.is_some() {
-            // The key press is reported separately and may arrive a little later.
-            std::thread::sleep(Duration::from_millis(150));
-            before.take_back();
-        }
-        answer.filter(|_| stop::count() == ticket && stop::escapes() == escapes)
+        answer
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::RefCell, collections::HashSet};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashSet,
+    };
 
     /// The settings that are on, without those of this Mac.
     struct Kept(RefCell<HashSet<&'static str>>);
@@ -324,5 +371,64 @@ mod tests {
                 "without an answer it is asked again"
             );
         }
+    }
+
+    /// Answers one question with each of `clicks`: a yes or no, and how many
+    /// milliseconds after it was made. Returns also how long each could stay open.
+    fn clicked(
+        soon: Duration,
+        over_after: usize,
+        clicks: &[(bool, u64)],
+    ) -> (Option<bool>, Vec<u64>) {
+        let (passed, left) = (Cell::new(Duration::ZERO), RefCell::new(Vec::new()));
+        let answer = insist(
+            WAIT,
+            soon,
+            || passed.get(),
+            || left.borrow().len() >= over_after,
+            |wait| {
+                let click = clicks.get(left.borrow().len());
+                left.borrow_mut().push(wait.as_millis() as u64);
+                let (is_yes, after) = *click?;
+                let after = Duration::from_millis(after);
+                if after > wait {
+                    return None;
+                }
+                passed.set(passed.get() + after);
+                Some((is_yes, after))
+            },
+        );
+        (answer, left.into_inner())
+    }
+
+    #[test]
+    fn a_yes_that_comes_too_soon_is_asked_again() {
+        let never = usize::MAX;
+        let (yes, no) = (Some(true), Some(false));
+        for (clicks, answer, left) in [
+            // The second click of a double click, or two of them, and then an answer.
+            (&[(true, 200), (true, 700)][..], yes, &[45_000, 44_800][..]),
+            (
+                &[(true, 699), (true, 0), (false, 900)],
+                no,
+                &[45_000, 44_301, 44_301],
+            ),
+            // The others count at once.
+            (&[(true, 700)], yes, &[45_000]),
+            (&[(false, 0)], no, &[45_000]),
+            (&[(true, 100), (false, 100)], no, &[45_000, 44_900]),
+            // Nobody answers the second time.
+            (&[(true, 100)], None, &[45_000, 44_900]),
+        ] {
+            assert_eq!(clicked(SOON, never, clicks), (answer, left.to_vec()));
+        }
+        // Whoever only clicks fast does not keep it open longer than one question.
+        let (answer, left) = clicked(SOON, never, &[(true, 600); 100]);
+        assert_eq!((answer, left.len()), (None, 75));
+        // A stop, Esc or the end of what it is about: it does not come back.
+        let clicks = [(true, 100), (true, 900)];
+        assert_eq!(clicked(SOON, 1, &clicks), (None, vec![45_000]));
+        // Something to read is closed by any click.
+        assert_eq!(clicked(Duration::ZERO, never, &clicks), (yes, vec![45_000]));
     }
 }

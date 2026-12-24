@@ -15,7 +15,7 @@ use crate::{
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
-use serde::Deserialize;
+use serde::{de::Error, Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
@@ -84,11 +84,24 @@ fn label(client: &Value) -> String {
     }
 }
 
+const WHICH_TAB: &str = "\"tab\" is \"list\", \"new\" or the number of a tab from the list.";
+/// The answers give a tab as a number, so it may come back as one.
+fn tab<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    match Option::<Value>::deserialize(from)? {
+        None => Ok(None),
+        Some(Value::String(tab)) => Ok(Some(tab)),
+        // `in_tab` refuses what is no number of a tab.
+        Some(Value::Number(tab)) => Ok(Some(tab.to_string())),
+        Some(_) => Err(D::Error::custom(WHICH_TAB)),
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LookArgs {
     app: String,
     window: Option<String>,
+    #[serde(default, deserialize_with = "tab")]
     tab: Option<String>,
     #[serde(default)]
     positions: bool,
@@ -101,6 +114,7 @@ struct LookArgs {
 struct DoArgs {
     app: String,
     window: Option<String>,
+    #[serde(default, deserialize_with = "tab")]
     tab: Option<String>,
     url: Option<String>,
     #[serde(default)]
@@ -123,8 +137,8 @@ fn tools() -> Value {
     let window = json!({"type":"string","description":"Title of the window to work with, as listed under windows when there are several, in the order they were opened. Add #2 for the second with the same title. Without it, the front window of the application. Send it with every call."});
     let positions = json!({"type":"boolean","description":"Also return the center of every text and control as [label, x, y], and of every area as [name, x, y, width, height]"});
     let image = json!({"type":"boolean","description":"Also return a picture of the window. Only for applications that list no useful controls, or for something drawn such as an icon or a tooltip. The user has to switch this on. In a window of Google Chrome everything but the page is painted over. With tab it shows the part of the page that is in view, but there is none while a filled secret field or a frame of a site that is not allowed can be seen. Picture pixels divided by image_scale are points of the window or page."});
-    let look_tab = json!({"type":"string","description":"Only for Google Chrome: work with one tab instead of a window. The user goes on in their own tab meanwhile, and the tab does not come to the front. \"list\" returns the tabs that show a web page as [number, site], with the title where the user has allowed the site. A number from the list returns what that tab shows. The user allows each site once; frames of other sites are only named under frames_not_read. Without window, and the list without image."});
-    let do_tab = json!({"type":"string","description":"Only for Google Chrome: \"new\" opens the address in \"url\" in a new tab behind the user's, and returns its number and what it shows; with steps they run there. A number from look runs steps in that tab, also behind the user's, who goes on meanwhile. There press, fill, click, double_click, type, key, scroll, hover, wait_text and wait_ms work as in a window, with points measured from the top left corner of the page, and {\"go\":\"https://…\"} opens another page in it. type takes no \\t there; send {\"key\":\"tab\"} instead. The other steps do not work in a tab, as they need \"front\". A press on something risky is asked for right before it. Without window and open, and \"front\" is refused."});
+    let look_tab = json!({"type":["string","integer"],"description":"Only for Google Chrome: work with one tab instead of a window. The user goes on in their own tab meanwhile, and the tab does not come to the front. \"list\" returns the tabs that show a web page as [number, site], with the title where the user has allowed the site. A number from the list returns what that tab shows. The user allows each site once; frames of other sites are only named under frames_not_read. Without window, and the list without image."});
+    let do_tab = json!({"type":["string","integer"],"description":"Only for Google Chrome: \"new\" opens the address in \"url\" in a new tab behind the user's, and returns its number and what it shows; with steps they run there. A number from look runs steps in that tab, also behind the user's, who goes on meanwhile. There press, fill, click, double_click, type, key, scroll, hover, wait_text and wait_ms work as in a window, with points measured from the top left corner of the page, and {\"go\":\"https://…\"} opens another page in it. type takes no \\t there; send {\"key\":\"tab\"} instead. The other steps do not work in a tab, as they need \"front\". A press on something risky is asked for right before it. Without window and open, and \"front\" is refused."});
     let url = json!({"type":"string","description":"The complete http or https address for \"tab\": \"new\". The user is shown it and allows each site once."});
     json!({"tools":[
         {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, named areas, the filled cells of a LibreOffice sheet, the address of a web page, and the menus of the menu bar. Fast, takes no screenshot and does not bring the window forward. An application that describes nothing, such as GnuCash, is read with text recognition instead; every text then comes with its position. The application has to be running.",
@@ -427,9 +441,7 @@ fn in_tab(
         (_, Some(_), _) => Err(URL_NEEDS_NEW.into()),
         ("list", _, true) => Err("Use look to list the tabs.".into()),
         ("list", _, false) => Ok(Target::List),
-        _ => tab.parse().map(Target::Number).map_err(|_| {
-            "\"tab\" is \"list\", \"new\" or the number of a tab from the list.".to_string()
-        }),
+        _ => (tab.parse().map(Target::Number)).map_err(|_| WHICH_TAB.into()),
     }
 }
 const URL_NEEDS_NEW: &str = "\"url\" works only together with \"tab\": \"new\".";
@@ -940,7 +952,11 @@ mod tests {
         assert_eq!(names, ["look", "do"]);
         for (tool, field) in [(0, "tab"), (1, "tab"), (1, "url")] {
             let schema = &list["result"]["tools"][tool]["inputSchema"];
-            assert_eq!(schema["properties"][field]["type"], "string");
+            let kind = match field {
+                "tab" => json!(["string", "integer"]),
+                _ => json!("string"),
+            };
+            assert_eq!(schema["properties"][field]["type"], kind);
             assert_eq!(schema["required"], json!(["app"]));
         }
         assert!(
@@ -1114,7 +1130,17 @@ mod tests {
             ("look", json!({"app": app, "tab": "abc"}), "number"),
             ("look", json!({"app": app, "tab": "-1"}), "number"),
             ("look", json!({"app": app, "tab": ""}), "number"),
-            ("look", json!({"app": app, "tab": 1}), "Invalid"),
+            ("look", json!({"app": app, "tab": -1}), "number"),
+            ("look", json!({"app": app, "tab": 1.5}), "number"),
+            ("look", json!({"app": app, "tab": 4294967296_u64}), "number"),
+            ("look", json!({"app": app, "tab": true}), "number"),
+            ("look", json!({"app": app, "tab": [1]}), "number"),
+            (
+                "do",
+                json!({"app": app, "tab": -1, "steps": wait}),
+                "number",
+            ),
+            ("do", json!({"app": app, "tab": 1}), "steps"),
         ] {
             let error = client
                 .call(&mut [&mut chrome], tool, args.clone())
@@ -1152,7 +1178,9 @@ mod tests {
             "{asked:?}"
         );
         let look = json!({"app": "Google Chrome", "tab": chrome.number(7).to_string()});
-        for _ in 0..2 {
+        // As the list gives it, or as text.
+        let as_given = json!({"app": "Google Chrome", "tab": list["tabs"][0][0]});
+        for look in [&as_given, &look] {
             let page = client
                 .call(&mut [&mut chrome], "look", look.clone())
                 .unwrap();
