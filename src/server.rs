@@ -175,6 +175,7 @@ fn find_app(query: &str) -> Result<Option<App>, String> {
                 })
             })
             .filter(|a| a.name.to_lowercase() == wanted || a.bundle.to_lowercase() == wanted)
+            .filter(|a| may_be_found(a.pid))
             .collect()
     });
     match found.len() {
@@ -229,7 +230,8 @@ fn find_installed(query: &str) -> Result<launch::Installed, String> {
 }
 
 /// A file with answers to questions. With it only the two sockets are served, for
-/// tests with a real Chrome: nothing is shown, listened to or asked of macOS.
+/// tests with a real Chrome: nothing is shown, listened to or asked of macOS. Only with
+/// `--windows` also the steps in a window work, which reserve it and show the sign.
 #[cfg(debug_assertions)]
 pub fn answers() -> Option<PathBuf> {
     std::env::var_os("CURSORIOUS_ANSWERS").map(PathBuf::from)
@@ -237,6 +239,16 @@ pub fn answers() -> Option<PathBuf> {
 #[cfg(not(debug_assertions))]
 pub fn answers() -> Option<PathBuf> {
     None
+}
+/// With such a file only the Chrome of the tests is found, never one of the user.
+#[cfg(debug_assertions)]
+fn may_be_found(pid: i32) -> bool {
+    let of_tests = || std::env::var("CURSORIOUS_CHROME").ok()?.parse().ok();
+    answers().is_none() || of_tests() == Some(pid)
+}
+#[cfg(not(debug_assertions))]
+fn may_be_found(_pid: i32) -> bool {
+    true
 }
 /// It holds `[[part of the question, answer, milliseconds until then], …]`. A
 /// question that is not in it is a no. All of them are noted beside it.

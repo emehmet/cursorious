@@ -49,12 +49,55 @@ pub(crate) fn site_shown(site: &Site) -> String {
     }
 }
 
+/// One file or folder of the disk that a window of Chrome shows. No tab of the agent
+/// ever shows one, so only `window` knows of these.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct File(String);
+impl File {
+    /// What stands behind the path is left out, as it is the same file with it.
+    pub fn of(address: &str) -> Option<Self> {
+        let url = Url::parse(address).ok()?;
+        // The parser drops `localhost`. Any other host is another computer.
+        if url.scheme() != "file" || url.host_str().is_some() {
+            return None;
+        }
+        // No name has these in it, so it is not known which file is meant.
+        let path = url.path().to_ascii_lowercase();
+        if ["%2f", "%00"].iter().any(|odd| path.contains(odd)) {
+            return None;
+        }
+        let path = url.to_file_path().ok()?;
+        path.into_os_string().into_string().ok().map(Self)
+    }
+    fn is_folder(&self) -> bool {
+        self.0.ends_with('/')
+    }
+    /// The folder it is in, its name, and whether it is a folder itself.
+    pub fn parts(&self) -> (&str, &str, bool) {
+        let path = self.0.trim_end_matches('/');
+        let begins = path.rfind('/').map_or(0, |i| i + 1);
+        match &path[begins..] {
+            "" => ("/", "/", true),
+            name => (&path[..begins], name, self.is_folder()),
+        }
+    }
+    /// All that is told of one that the user was not asked about, as names are private.
+    pub fn kind(&self) -> &'static str {
+        match self.is_folder() {
+            true => "folder",
+            false => "file",
+        }
+    }
+}
+
 /// The permissions of one client. They end with a stop.
 #[derive(Default)]
 pub struct Allowed {
     /// The value of the stop counter they are valid for.
     pub ticket: u64,
     pub sites: HashSet<Site>,
+    /// Only for windows.
+    pub files: HashSet<File>,
     /// Tabs of the user it may work in.
     pub tabs: HashSet<u32>,
     /// Tabs it has opened itself.
@@ -85,6 +128,22 @@ impl Allowed {
             return Err(format!("The user did not allow {site}."));
         }
         self.sites.insert(site.clone());
+        Ok(())
+    }
+
+    pub fn may_file(&self, file: &File) -> bool {
+        self.all || self.files.contains(file)
+    }
+
+    /// The same for a file.
+    pub fn file(&mut self, file: &File, ask: impl FnOnce() -> bool) -> Result<(), String> {
+        if self.may_file(file) {
+            return Ok(());
+        }
+        if !self.hears(ask)? {
+            return Err(format!("The user did not allow this {}.", file.kind()));
+        }
+        self.files.insert(file.clone());
         Ok(())
     }
 
@@ -178,6 +237,100 @@ mod tests {
             // It may be private, or come from a page.
             assert!(address.is_empty() || !error.contains(address), "{error}");
         }
+    }
+
+    #[test]
+    fn a_file_is_only_itself() {
+        let file = |address: &str| File::of(address).unwrap();
+        let one = file("file:///Users/ada/My%20files/one.html");
+        for same in [
+            "file:///Users/ada/My%20files/one.html?x=1#y",
+            // As measured, Chrome keeps the name.
+            "file://localhost/Users/ada/My%20files/one.html",
+            "FILE:///Users/ada/My files/one.html",
+            "file:///Users/ada/My%20files/%6Fne.html",
+            "file:///Users/ada/other/../My%20files/./one.html",
+            "file:///Users/ada/other/%2e%2E/My%20files/one.html",
+        ] {
+            assert_eq!(file(same), one, "{same}");
+        }
+        for other in [
+            "file:///Users/ada/My%20files/two.html",
+            "file:///Users/ada/My%20files/One.html",
+            "file:///Users/ada/My%20files/one.html/",
+            "file:///Users/ada/My%20files/",
+            "file:///Users/ada/My%2520files/one.html",
+        ] {
+            assert_ne!(file(other), one, "{other}");
+        }
+        assert_eq!(
+            one.parts(),
+            ("/Users/ada/My files/", "one.html", false),
+            "decoded once"
+        );
+        for (address, parts) in [
+            ("file:///Users/ada/", ("/Users/", "ada", true)),
+            ("file:///Users", ("/", "Users", false)),
+            ("file:///", ("/", "/", true)),
+            (
+                "file:///a/100%2525%23%3F.pdf",
+                ("/a/", "100%25#?.pdf", false),
+            ),
+            ("file:///%C3%A4/x%5Cy", ("/ä/", "x\\y", false)),
+        ] {
+            assert_eq!(file(address).parts(), parts, "{address}");
+        }
+        for refused in [
+            "file://server/share/one.html",
+            "file://127.0.0.1/one.html",
+            "file://ada@localhost/one.html",
+            // Not known which file Chrome means with these.
+            "file:///Users/ada%2Fone.html",
+            "file:///Users/ada%2fone.html",
+            "file:///Users/ada/one%00.html",
+            "file:///Users/ada/%FF.html",
+            "view-source:file:///Users/ada/one.html",
+            "blob:file:///1",
+            "https://shop.example/one.html",
+            "/Users/ada/one.html",
+            "",
+        ] {
+            assert_eq!(File::of(refused), None, "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_file_needs_its_own_yes() {
+        let _alone = stop::ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let file = |address: &str| File::of(address).unwrap();
+        let one = file("file:///Users/ada/one.html");
+        let mut allowed = now();
+        let error = allowed.file(&one, || false).unwrap_err();
+        assert_eq!(error, "The user did not allow this file.");
+        assert!(!allowed.may_file(&one));
+        allowed.file(&one, || true).unwrap();
+        allowed.file(&one, || panic!("it is known")).unwrap();
+        assert!(allowed.may_file(&one));
+        for other in ["file:///Users/ada/two.html", "file:///Users/ada/"] {
+            assert!(!allowed.may_file(&file(other)), "{other}");
+        }
+        assert!(allowed.sites.is_empty() && !allowed.may(&site("https://ada.example")));
+        assert!(!now().may_file(&one), "of another client");
+        let stopped = || {
+            stop::stop();
+            true
+        };
+        let folder = file("file:///Users/ada/");
+        let error = allowed.file(&folder, stopped).unwrap_err();
+        assert_eq!(error, "Stopped by the user.");
+        allowed.renew(stop::count());
+        assert!(!allowed.may_file(&one), "a stop takes it back");
+        let error = allowed.file(&folder, || false).unwrap_err();
+        assert_eq!(error, "The user did not allow this folder.");
+        allowed.all = true;
+        allowed.file(&one, || panic!("asked")).unwrap();
+        allowed.all = false;
+        assert!(!allowed.may_file(&one));
     }
 
     #[test]

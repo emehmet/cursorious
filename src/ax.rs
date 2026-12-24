@@ -1,7 +1,7 @@
 //! macOS Accessibility: reading a window and pressing its controls without
 //! moving the pointer. Derived from OpenDive.
 use crate::{
-    chrome::window::{self, Areas, Element, Filter, Node, View},
+    chrome::window::{self, Areas, Element, Filter, Node, View, Within},
     direct,
     hands::Pages,
     owners::{self, Owner, Seen},
@@ -1872,10 +1872,10 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
     let (mut controls, mut texts, mut areas) = (Vec::new(), Vec::new(), Vec::new());
     let (mut cells, mut url) = (Vec::new(), None);
     let mut text_elements = Vec::new();
-    let mut queue = VecDeque::from([(window, 0, "", (false, false), false)]);
+    let mut queue = VecDeque::from([(window, 0, "", (false, false), Within::Chrome)]);
     let mut visited = 0;
     let mut complete = true;
-    while let Some((node, depth, parent, (tool, marks), in_page)) = queue.pop_front() {
+    while let Some((node, depth, parent, (tool, marks), at)) = queue.pop_front() {
         if parent == "table" && cells.len() < 3000 {
             if let Some(at) = node.filled("AXTitle").and_then(|n| cell_address(&n)) {
                 let value = node.string("AXValue").unwrap_or_default();
@@ -1893,15 +1893,15 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
             break;
         }
         let role = node.string("AXRole").unwrap_or_default();
-        let (node, in_page) = match &mut filter {
-            Some(filter) => match filter.enter(node, &role, in_page) {
+        let (node, at) = match &mut filter {
+            Some(filter) => match filter.enter(node, &role, at) {
                 Ok(entered) => entered,
                 Err(()) => continue,
             },
-            None => (node, in_page),
+            None => (node, at),
         };
         // Chrome names tabs after their pages, and other things after tabs.
-        let hides = filter.is_some() && !in_page;
+        let hides = filter.is_some() && !at.is_page();
         // Those of its bookmarks bar are private as well.
         let marks = marks || hides && role == "AXToolbar" && window::holds_bookmarks(&node);
         if role == "AXWebArea" && url.is_none() {
@@ -1940,7 +1940,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
             let parent = if role == "AXTable" { "table" } else { "" };
             let tool = tool || role == "AXToolbar";
             let children = node.children().into_iter();
-            queue.extend(children.map(|c| (c, depth + 1, parent, (tool, marks), in_page)));
+            queue.extend(children.map(|c| (c, depth + 1, parent, (tool, marks), at)));
         } else {
             complete = false;
         }

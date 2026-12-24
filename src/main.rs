@@ -151,13 +151,19 @@ fn main() {
         Some("--version") => return println!("cursorious {}", env!("CARGO_PKG_VERSION")),
         _ => {}
     }
-    if server::answers().is_some() {
+    // Steps in a window need the main thread, and show the sign for the user.
+    let is_test = server::answers().is_some();
+    if is_test && !std::env::args().any(|arg| arg == "--windows") {
         return serve();
     }
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     keys::learn_layout();
+    if is_test {
+        std::thread::spawn(serve);
+        return app.run();
+    }
     let trusted = ax::ask_for_permission();
     eprintln!(
         "Cursorious {} started, accessibility: {trusted}",

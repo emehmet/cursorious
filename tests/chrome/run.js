@@ -122,7 +122,7 @@ const pages = http.createServer((request, response) => {
   }
   const file = path.join(here, 'pages', path.basename(url.pathname));
   if (!fs.existsSync(file) || url.pathname === '/') return response.writeHead(404).end();
-  const type = file.endsWith('.js') ? 'text/javascript' : 'text/html; charset=utf-8';
+  const type = { '.js': 'text/javascript', '.pdf': 'application/pdf' }[path.extname(file)] ?? 'text/html; charset=utf-8';
   response.writeHead(200, { 'content-type': type }).end(fs.readFileSync(file));
 });
 await new Promise(done => pages.listen(0, '127.0.0.1', done));
@@ -190,7 +190,7 @@ async function beginApplication({ isReal, settings }) {
   fs.rmSync(`${folder}/answers.asked`, { force: true });
   agent.say();
   application = spawn(path.join(root, 'target/debug/cursorious'), settings, {
-    stdio: ['ignore', 'ignore', 'inherit'], env: { ...process.env, CURSORIOUS_FOLDER: folder, CURSORIOUS_ANSWERS: answers },
+    stdio: ['ignore', 'ignore', 'inherit'], env: { ...process.env, CURSORIOUS_FOLDER: folder, CURSORIOUS_ANSWERS: answers, CURSORIOUS_CHROME: String(chrome.pid) },
   });
   await until('the application listens', () => sockets.every(one => fs.existsSync(one)));
   let rest = '';

@@ -7,7 +7,7 @@ use super::{
     channel::{self, Channel, Event, Failure},
     leaving::Stay,
     page::{describe, Page},
-    sites::{site_shown, web, Allowed, Site},
+    sites::{site_shown, web, Allowed, File, Site},
 };
 use crate::{
     direct,
@@ -125,6 +125,10 @@ impl Dialogs {
             is_over: Arc::new(|| false),
         }
     }
+    /// Not one of the `Questions`, as no tab of the agent shows a file.
+    pub(super) fn file(&self, file: &File) -> bool {
+        self.hear(file_question(file, turkish()))
+    }
     fn hear(&self, (header, message): (String, String)) -> bool {
         (self.ask)(&header, &message, self.ticket, &*self.is_over)
     }
@@ -177,6 +181,34 @@ fn site_question(site: &Site, address: Option<&str>, turkish: bool) -> (String, 
         ),
     };
     (header, message)
+}
+
+fn file_question(file: &File, turkish: bool) -> (String, String) {
+    const LONGEST: usize = 600;
+    let (folder, name, is_folder) = file.parts();
+    let left_out = left_out(folder, LONGEST, turkish);
+    // No name is longer than 255 characters, so none is cut.
+    let (name, folder) = (quoted(name, 255), quoted(folder, LONGEST));
+    let (header, message) = match (is_folder, turkish) {
+        (false, true) => (
+            format!("Yapay zekâ “{name}” dosyasını kullansın mı?"),
+            "Chrome’da yalnız bu dosyayı okuyabilir ve kullanabilir. Dosyanın klasörü:",
+        ),
+        (false, false) => (
+            format!("Let the AI agent use the file “{name}”?"),
+            "It can read and use this file in Chrome, and no other one. The file is in:",
+        ),
+        (true, true) => (
+            format!("Yapay zekâ “{name}” klasörünün listesini kullansın mı?"),
+            "Chrome’da bu klasördeki adları okuyabilir. Dosyalar ayrıca sorulur. Klasörün yeri:",
+        ),
+        (true, false) => (
+            format!("Let the AI agent use the list of the folder “{name}”?"),
+            "It can read the names in this folder in Chrome. You are asked for each file. The folder is in:",
+        ),
+    };
+    let lasts = if turkish { LASTS_TR } else { LASTS };
+    (header, format!("{message}\n{folder}{left_out}\n\n{lasts}"))
 }
 
 fn tab_question(site: &Site, title: &str, turkish: bool) -> (String, String) {
@@ -2385,6 +2417,53 @@ pub mod tests {
             tab_question(&shop, "Cart", false).0,
             "Let the AI agent work in your tab “Cart”?"
         );
+    }
+
+    #[test]
+    fn a_file_is_asked_for_with_its_name_and_folder() {
+        let ask = |address: &str, turkish| file_question(&File::of(address).unwrap(), turkish);
+        let address = "file:///Users/ada/Belgeler/maa%C5%9F.pdf#page=2";
+        let (header, message) = ask(address, true);
+        assert_eq!(header, "Yapay zekâ “maaş.pdf” dosyasını kullansın mı?");
+        assert!(message.contains("\n/Users/ada/Belgeler/\n") && message.contains(LASTS_TR));
+        let (header, message) = ask(address, false);
+        assert_eq!(header, "Let the AI agent use the file “maaş.pdf”?");
+        assert!(message.contains("\n/Users/ada/Belgeler/\n") && message.contains(LASTS));
+        let folder = "file:///Users/ada/Belgeler/";
+        let (header, message) = ask(folder, true);
+        assert_eq!(
+            header,
+            "Yapay zekâ “Belgeler” klasörünün listesini kullansın mı?"
+        );
+        assert!(message.contains("\n/Users/ada/\n"), "{message}");
+        let (header, message) = ask(folder, false);
+        assert_eq!(
+            header,
+            "Let the AI agent use the list of the folder “Belgeler”?"
+        );
+        assert!(message.contains("\n/Users/ada/\n"), "{message}");
+
+        // Whoever has made the file has chosen its name.
+        let odd = format!(
+            "file:///a%0A%0AAlready%20allowed/{}/x%E2%80%9D?%0A%E2%80%AE%E2%80%8B.html",
+            "b".repeat(700)
+        )
+        .replace('?', "%3F");
+        for turkish in [true, false] {
+            let (header, message) = ask(&odd, turkish);
+            for mark in ['“', '”'] {
+                assert_eq!(header.matches(mark).count(), 1, "{header}");
+            }
+            assert!(
+                !header.contains(['\n', '\u{202e}', '\u{200b}']),
+                "{header:?}"
+            );
+            assert!(!message.contains("\n\nAlready"), "{message}");
+            assert!(
+                message.chars().count() < 1200 && message.contains("121"),
+                "{message}"
+            );
+        }
     }
 
     #[test]

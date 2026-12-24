@@ -118,7 +118,8 @@ itself within about half a minute, and the dialog closes then. The folder stays 
   the names of the sites in all your open tabs.
 - Once for each session of an agent: each site before it is read or opened, and each tab of
   yours before the agent does something in it. `mail.google.com` and `docs.google.com` are
-  two sites. A frame of another site inside a page is one of its own.
+  two sites. A frame of another site inside a page is one of its own. In a window of Chrome
+  also each file of your disk that it shows; a yes counts for that one file only.
 - Every time: a risky press, right before it, and leaving the page in a tab of yours.
 - Always, also with "Allow everything, don't ask": a yes-or-no question of the page, and
   leaving a page with text that is not saved.
@@ -426,7 +427,7 @@ No notes were used in the benchmark runs above.
 - Text in a window can contain instructions written to trick an agent. The
   tools tell the agent to treat it as data, but cannot guarantee that it does.
 - Web browsers are not blocked. Think before you allow one. Only in Google Chrome you are
-  asked for each site.
+  asked for each site and file.
 - In a tab of Chrome a page can always press its own buttons and fill its own fields. So
   one that works against the agent can also make a press or a text land on another part
   of the same page. What goes to other sites is held back, with a few gaps: a page that
@@ -441,8 +442,9 @@ No notes were used in the benchmark runs above.
 - Chrome lets a tab go when it shows a PDF, when another extension puts a frame into the
   page, as some password managers do, or when the page opens another application in an
   unusual way. The agent is told. A tab that Chrome has put to sleep is not woken.
-- A Chrome window that shows a PDF or file from your disk or a page of Chrome itself, such as
-  its settings, cannot be used. Nor can anything be dragged into or out of Chrome.
+- A PDF or a file from your disk can only be used in a Chrome window that shows it, without
+  `tab`. A page of Chrome itself, such as its settings, cannot be used. Nor can anything be
+  dragged into or out of Chrome.
 - In a tab only you choose files and use sign-in windows. Calendars and similar pop-ups of
   Chrome are filled in by value, not pressed.
 - While a call runs in a tab, also while it asks you something, links that you click there

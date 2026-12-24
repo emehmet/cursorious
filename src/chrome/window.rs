@@ -5,7 +5,7 @@ use super::{
         action_question, address_question, return_question, search_question, Ask, Dialogs,
         Questions,
     },
-    sites::{web, Allowed, Site},
+    sites::{web, Allowed, File, Site},
 };
 use crate::{
     ax::Rect,
@@ -24,10 +24,10 @@ use url::Url;
 // The bubble after a download counts as one too. Measured: it was still open after 40 s.
 pub const QUESTION: &str = "Chrome shows something that only the user can answer or close, such as a question of the page or the list of the last downloads.";
 pub const NO_ADDRESS: &str = "The page in this window does not tell its address, so its site cannot be checked and nothing is shown. It may still be loading.";
-pub const NO_PAGE: &str = "This window shows neither a page of the web nor a new tab, so it cannot be used. Send \"tab\": \"new\" with \"url\", or ask the user to open a web page in it.";
+pub const NO_PAGE: &str = "This window shows no page of the web, no file and no new tab, so it cannot be used. Send \"tab\": \"new\" with \"url\", or ask the user to open a web page in it.";
 /// It has a search box of its own, and shows what the user often visits.
 pub const NEW_TAB: &str = "This is a new tab, whose page is neither read nor used here. To open a page, fill the address bar and send Return in the same call, or send \"tab\": \"new\" with \"url\".";
-pub const FRAME: &str = "That is in a frame of a site that the user has not been asked about, so nothing was sent. Such frames are listed under frames_not_read.";
+pub const FRAME: &str = "That is in a frame of a site or file that the user has not been asked about, so nothing was sent. Such frames are listed under frames_not_read.";
 pub const SUGGESTION: &str = "Suggestions of the address bar cannot be used. Type the whole address or the words, then send Return.";
 pub const PRIVATE_MENU: &str = "This menu lists private titles. Name the whole path of the item.";
 pub const BAR: &str = "Nothing was sent. While the address bar has the keyboard, only Return, Escape, Left, Right, Home, End, Backspace, Delete and cmd+a go there, and no text that begins with @. Fill it with the whole address or the words to search for, then send Return.";
@@ -36,10 +36,10 @@ pub const NOT_FILLED: &str = "The address bar did not take exactly this text, so
 const TOO_LARGE: &str =
     "This page is too large to look through for frames of other sites, so nothing was dragged.";
 pub const DRAG: &str = "Nothing was sent. In Chrome a drag has to begin, stay and end in the same page, as Chrome opens what is dropped on its tabs and bars.";
-pub const OUT_OF_SIGHT: &str = "This window is hidden or minimized and does not tell which page it shows, so the user could not be asked about the site. Ask the user to show the window, then call again.";
+pub const OUT_OF_SIGHT: &str = "This window is hidden or minimized and does not tell which page it shows, so the user could not be asked about it. Ask the user to show the window, then call again.";
 const MESSAGE: &str =
     "That belongs to a message of Chrome itself, which is left to the user, so nothing was sent.";
-const FRAME_IN_PICTURE: &str = "The window shows a frame of a site that the user has not been asked about, so no picture was made.";
+const FRAME_IN_PICTURE: &str = "The window shows a frame of a site or file that the user has not been asked about, so no picture was made.";
 pub const CHANGED: &str = "The page in the window has changed, so no picture was made.";
 const UNDECIDED: &str = "It could not be checked in time whether something in the page is a frame of another site, so no picture was made.";
 const UNKNOWN: &str =
@@ -105,13 +105,19 @@ pub fn window_index(all: &[String], name: &str) -> Result<usize, String> {
 
 // --------------------------------------------------------------------- sites
 
+/// What the user is asked about before a page is used.
+#[derive(Debug, PartialEq)]
+enum Source {
+    Site(Site),
+    File(File),
+}
 /// What an address is, of a page or of what looks like one.
 enum Shown {
     /// A new tab.
     Empty,
     /// The suggestions of the address bar, which newer versions draw as a page.
     Suggestions,
-    Site(Site),
+    Page(Source),
     Other,
 }
 fn shown(address: &str) -> Shown {
@@ -120,7 +126,10 @@ fn shown(address: &str) -> Shown {
         return Shown::Empty;
     }
     if let Ok(site) = Site::of(address) {
-        return Shown::Site(site);
+        return Shown::Page(Source::Site(site));
+    }
+    if let Some(file) = File::of(address) {
+        return Shown::Page(Source::File(file));
     }
     let url = url.filter(|u| u.scheme() == "chrome");
     match url.as_ref().and_then(Url::host_str) {
@@ -149,25 +158,26 @@ pub fn is_new_tab(address: Option<&str>) -> bool {
     matches!(address.map(shown), Some(Shown::Empty))
 }
 
-/// The sites that have to be allowed for these pages. Other applications need none.
-fn needed(bundle: &str, addresses: &[Option<String>]) -> Result<Vec<Site>, String> {
+/// The sites and files that have to be allowed for these pages. Other applications need
+/// none.
+fn needed(bundle: &str, addresses: &[Option<String>]) -> Result<Vec<Source>, String> {
     if !is_chrome(bundle) {
         return Ok(vec![]);
     }
     if addresses.is_empty() {
         return Err(NO_ADDRESS.into());
     }
-    let mut sites = Vec::new();
+    let mut sources = Vec::new();
     for address in addresses {
         match shown(address.as_deref().ok_or(NO_ADDRESS)?) {
-            Shown::Site(site) if !sites.contains(&site) => sites.push(site),
-            Shown::Site(_) | Shown::Empty => {}
+            Shown::Page(source) if !sources.contains(&source) => sources.push(source),
+            Shown::Page(_) | Shown::Empty => {}
             Shown::Suggestions | Shown::Other => return Err(NO_PAGE.into()),
         }
     }
-    Ok(sites)
+    Ok(sources)
 }
-/// Asks for the sites of a window. `allowed` has to be renewed for this call.
+/// Asks for the sites and files of a window. `allowed` has to be renewed for this call.
 fn allow_sites(
     allowed: &mut Allowed,
     ask: &Ask,
@@ -175,28 +185,93 @@ fn allow_sites(
     addresses: &[Option<String>],
 ) -> Result<(), String> {
     let ticket = allowed.ticket;
-    for site in needed(bundle, addresses)? {
-        let ask = ask.clone();
-        allowed.site(&site, || Dialogs::new(ask, ticket).site(&site, None))?;
+    for source in needed(bundle, addresses)? {
+        let mut dialogs = Dialogs::new(ask.clone(), ticket);
+        match source {
+            Source::Site(site) => allowed.site(&site, || dialogs.site(&site, None))?,
+            Source::File(file) => allowed.file(&file, || dialogs.file(&file))?,
+        }
     }
     Ok(())
 }
 pub fn may(allowed: &Allowed, address: Option<&str>) -> bool {
     match address.map(shown) {
-        Some(Shown::Site(site)) => allowed.may(&site),
+        Some(Shown::Page(Source::Site(site))) => allowed.may(&site),
+        Some(Shown::Page(Source::File(file))) => allowed.may_file(&file),
         _ => false,
     }
 }
 /// Why such a page cannot be used now.
 fn refusal(address: Option<&str>) -> String {
     match address.map(shown) {
-        Some(Shown::Site(site)) => {
+        Some(Shown::Page(Source::Site(site))) => {
             format!("The page is now on {site}. Call again, so that the user can be asked.")
+        }
+        Some(Shown::Page(Source::File(file))) => {
+            let kind = file.kind();
+            format!("The page is now a {kind} that the user has not been asked about. Call again, so that they can be.")
         }
         Some(Shown::Empty) => NEW_TAB.into(),
         Some(_) => NO_PAGE.into(),
         None => NO_ADDRESS.into(),
     }
+}
+
+/// Where something of a window is, on the way from outside to inside.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Within {
+    /// In no page.
+    #[default]
+    Chrome,
+    /// In a page or a frame of a site or a file that may be used.
+    Page,
+    /// In Chrome's viewer for a PDF, which lies in the page with the address of the PDF.
+    Viewer,
+    /// In the PDF itself, which lies in the viewer and tells no address. It can have no
+    /// frame in it.
+    Paper,
+}
+impl Within {
+    /// What a page or a frame with this address is there. `None`: it may not be used.
+    ///
+    /// Measured: a PDF is the same from a site, from the disk and in a frame. The viewer
+    /// counts for nothing itself, only right inside of a page that may be used.
+    fn enter(self, address: Option<&str>, pages: Pages) -> Option<Self> {
+        match (self, address.unwrap_or_default()) {
+            _ if pages(address) => Some(Self::Page),
+            (Self::Page, address) if is_pdf_viewer(address) => Some(Self::Viewer),
+            (Self::Viewer, "") => Some(Self::Paper),
+            _ => None,
+        }
+    }
+    pub fn is_page(self) -> bool {
+        self != Self::Chrome
+    }
+}
+/// The part of Chrome that shows a PDF, which is an extension of its own.
+fn is_pdf_viewer(address: &str) -> bool {
+    let url = Url::parse(address).ok();
+    url.is_some_and(|url| {
+        let host = url.host_str() == Some("mhjfbmdgcfjbbpaeojofohoefgiehjai");
+        url.scheme() == "chrome-extension" && host
+    })
+}
+/// The address of a page. That of the source of a file is the one of the file itself, and
+/// only `outer` tells the difference: the group that holds the whole window, see `Around`.
+fn address_in<N: Node>(page: &N, outer: Option<&str>) -> Option<String> {
+    const SOURCE: &str = "view-source:";
+    let address = page.address();
+    let is_source = outer.is_some_and(|outer| outer.starts_with(SOURCE));
+    match address {
+        Some(file) if is_source && File::of(&file).is_some() => Some(format!("{SOURCE}{file}")),
+        address => address,
+    }
+}
+/// Whether something in these pages and frames may be used, from inside to outside.
+fn may_reach(around: &[Option<String>], pages: Pages) -> bool {
+    let mut around = around.iter().rev();
+    let inside = |at: Within, address: &Option<String>| at.enter(address.as_deref(), pages);
+    around.try_fold(Within::Chrome, inside).is_some()
 }
 
 // ----------------------------------------------------------- the address bar
@@ -424,6 +499,7 @@ fn survey<N: Node>(windows: Vec<N>) -> View {
         };
         let mut queue = std::collections::VecDeque::from([(window, 0)]);
         let mut seen = 0;
+        let mut outer = None;
         while let Some((node, depth)) = queue.pop_front() {
             let role = node.role();
             seen += 1;
@@ -432,8 +508,11 @@ fn survey<N: Node>(windows: Vec<N>) -> View {
                 view.pages.push(None);
                 break;
             }
+            if i == 0 && outer.is_none() && role == "AXGroup" {
+                outer = node.address();
+            }
             if role == "AXWebArea" {
-                pages.push((node.address(), node));
+                pages.push((address_in(&node, outer.as_deref()), node));
             } else if is_question(&node, &role) {
                 view.asks |= !only_tells(&node);
             } else if i == 0 && is_infobars(&node, &role) {
@@ -450,7 +529,7 @@ fn survey<N: Node>(windows: Vec<N>) -> View {
             view.asks |= asks_something(&infobars, &all);
             for (address, page) in pages.drain(..) {
                 // One that changes meanwhile counts as unknown.
-                let same = page.address() == address;
+                let same = address_in(&page, outer.as_deref()) == address;
                 view.pages.push(address.filter(|_| same));
             }
         }
@@ -496,7 +575,7 @@ pub struct Filter<'a, N> {
     pages: Pages<'a>,
     /// The addresses of those that may not be.
     refused: Vec<Option<String>>,
-    /// Their site and themselves.
+    /// Their site, or that it is a file, and themselves.
     pub frames: Vec<(String, N)>,
     asks: bool,
     /// See `needs_page`.
@@ -511,7 +590,10 @@ pub struct Filter<'a, N> {
     pub lists: Vec<N>,
     /// The page of a new tab was left out.
     pub new_tab: bool,
-    read: Vec<N>,
+    /// With where each of them is.
+    read: Vec<(N, Within)>,
+    /// See `address_in`.
+    outer: Option<String>,
 }
 impl<'a, N: Node> Filter<'a, N> {
     pub fn new(pages: Pages<'a>) -> Self {
@@ -527,12 +609,18 @@ impl<'a, N: Node> Filter<'a, N> {
             lists: vec![],
             new_tab: false,
             read: vec![],
+            outer: None,
         }
     }
-    /// Whether what is in it is in a page. `Err`: it is left out.
-    pub fn enter(&mut self, node: N, role: &str, in_page: bool) -> Result<(N, bool), ()> {
+    /// Where that is which is in it. `at`: where it is itself. `Err`: it is left out.
+    pub fn enter(&mut self, node: N, role: &str, at: Within) -> Result<(N, Within), ()> {
+        let in_page = at.is_page();
+        if !in_page && self.outer.is_none() && role == "AXGroup" {
+            self.outer = node.address();
+        }
         let address = match role {
-            "AXWebArea" => Some(node.address()),
+            "AXWebArea" if in_page => Some(node.address()),
+            "AXWebArea" => Some(address_in(&node, self.outer.as_deref())),
             // Measured: a frame with the role "presentation" or "none".
             "AXGroup" if in_page => node.address().map(Some),
             _ => None,
@@ -552,21 +640,26 @@ impl<'a, N: Node> Filter<'a, N> {
                 self.infobars.push(node);
                 return Err(());
             }
-            return Ok((node, in_page));
+            return Ok((node, at));
         };
         let kind = address.as_deref().map(shown);
         if !in_page && !matches!(kind, Some(Shown::Suggestions)) {
             self.shown.push(node.clone());
         }
-        if (self.pages)(address.as_deref()) {
+        if let Some(inside) = at.enter(address.as_deref(), self.pages) {
             if !in_page {
                 self.tops.push(node.clone());
             }
-            self.read.push(node.clone());
-            return Ok((node, true));
+            self.read.push((node.clone(), at));
+            return Ok((node, inside));
         }
         match kind {
-            Some(Shown::Site(site)) if in_page => self.frames.push((site.to_string(), node)),
+            Some(Shown::Page(Source::Site(site))) if in_page => {
+                self.frames.push((site.to_string(), node));
+            }
+            Some(Shown::Page(Source::File(file))) if in_page => {
+                self.frames.push((file.kind().into(), node));
+            }
             _ if in_page => self.frames.push(("unknown".into(), node)),
             Some(Shown::Suggestions) => self.lists.push(node),
             Some(Shown::Empty) => self.new_tab = true,
@@ -579,9 +672,11 @@ impl<'a, N: Node> Filter<'a, N> {
         if let Some(address) = self.refused.first() {
             return Some(refusal(address.as_deref()));
         }
-        let mut now = self.read.iter().map(Node::address);
-        let left = now.find(|address| !(self.pages)(address.as_deref()))?;
-        Some(refusal(left.as_deref()))
+        self.read.iter().find_map(|(node, at)| {
+            let address = node.address();
+            let left = at.enter(address.as_deref(), self.pages).is_none();
+            left.then(|| refusal(address.as_deref()))
+        })
     }
     /// Whether a question is open. Once everything was entered.
     pub fn asks(&self) -> bool {
@@ -676,8 +771,8 @@ fn look_into(
         }
         let look = || {
             let now = at(in_sight.center());
-            let mut around = now.iter().flat_map(|now| &now.around);
-            match around.all(|a| pages(a.as_deref())) {
+            let around = now.as_ref().map_or(&[][..], |now| &now.around);
+            match may_reach(around, pages) {
                 true => Ok(now),
                 false => Err(FRAME_IN_PICTURE.to_string()),
             }
@@ -764,36 +859,38 @@ impl Areas {
         let until = Instant::now() + most;
         let mut texts = Vec::new();
         let mut filter = Filter::new(pages);
-        let mut queue = std::collections::VecDeque::from([(window, false)]);
+        let mut queue = std::collections::VecDeque::from([(window, Within::Chrome)]);
         let mut areas = Areas {
             is_all: true,
             closed: closed.then(Vec::new),
             ..Areas::default()
         };
         let mut visited = 0;
-        while let Some((node, in_page)) = queue.pop_front() {
+        while let Some((node, at)) = queue.pop_front() {
             visited += 1;
             if visited > 20_000 || Instant::now() >= until {
                 areas.is_all = false;
                 break;
             }
             let role = node.role();
-            let Ok((node, in_page)) = filter.enter(node, &role, in_page) else {
+            let Ok((node, at)) = filter.enter(node, &role, at) else {
                 continue;
             };
+            // In a PDF there is nothing to look for, and what covers it hides its middle.
+            let may_hide = at.is_page() && at != Within::Paper;
             if role == "AXStaticText" {
-                texts.extend(in_page.then_some(node));
+                texts.extend(may_hide.then_some(node));
                 continue;
             }
             let inner = node.inner();
             if let Some(closed) = areas
                 .closed
                 .as_mut()
-                .filter(|_| in_page && inner.is_empty())
+                .filter(|_| may_hide && inner.is_empty())
             {
                 closed.extend(Closed::of(&node, &role));
             }
-            queue.extend(inner.into_iter().map(|n| (n, in_page)));
+            queue.extend(inner.into_iter().map(|n| (n, at)));
         }
         if let Some(closed) = &mut areas.closed {
             let until = Instant::now() + most;
@@ -1310,7 +1407,7 @@ impl Web<'_> {
         {
             return Err(NEW_TAB.into());
         }
-        if !element.around.iter().all(|a| (self.pages)(a.as_deref())) {
+        if !may_reach(&element.around, self.pages) {
             return Err(FRAME.into());
         }
         let is_fine = |a: Option<&str>| is_new_tab(a) || (self.pages)(a);
@@ -1583,6 +1680,8 @@ mod tests {
     const CHROME: &str = "com.google.Chrome";
     const SHOP: &str = "https://shop.example/cart";
     const BANK: &str = "https://bank.example/";
+    const PAPER: &str = "file:///Users/ada/My%20files/paper.pdf";
+    const PDF_VIEWER: &str = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html";
 
     fn some(addresses: &[&str]) -> Vec<Option<String>> {
         addresses.iter().map(|a| Some(a.to_string())).collect()
@@ -1616,6 +1715,12 @@ mod tests {
             let user = User::new(|| true);
             let site = Site::of(address).unwrap();
             user.allowed.borrow_mut().sites.insert(site);
+            user
+        }
+        fn that_may_file(address: &str) -> Self {
+            let user = User::new(|| true);
+            let file = File::of(address).unwrap();
+            user.allowed.borrow_mut().files.insert(file);
             user
         }
         fn asked(&self) -> Vec<String> {
@@ -1832,7 +1937,7 @@ mod tests {
     fn read(root: Fake, pages: Pages) -> (Vec<&'static str>, Filter<Fake>) {
         let mut filter = Filter::new(pages);
         filter.needs_page = needs_page(&root);
-        let mut queue = std::collections::VecDeque::from([(root, false)]);
+        let mut queue = std::collections::VecDeque::from([(root, Within::Chrome)]);
         let mut names = Vec::new();
         while let Some((node, in_page)) = queue.pop_front() {
             let role = node.role();
@@ -1850,7 +1955,7 @@ mod tests {
     fn a_chrome_window_needs_the_site() {
         for bundle in [CHROME, "com.google.Chrome.app.abcdef", "com.google.chrome"] {
             let sites = needed(bundle, &some(&[SHOP])).unwrap();
-            assert_eq!(sites, [Site::of(SHOP).unwrap()], "{bundle}");
+            assert_eq!(sites, [Source::Site(Site::of(SHOP).unwrap())], "{bundle}");
             for own in [
                 "chrome://newtab/",
                 "chrome://new-tab-page/",
@@ -1884,7 +1989,10 @@ mod tests {
                 "chrome-extension://abc/x.html",
                 "devtools://devtools/x",
                 "view-source:https://shop.example/",
-                "file:///etc/hosts",
+                "view-source:file:///Users/ada/one.html",
+                "file://server/share/one.html",
+                "file:///Users/ada%2Fone.html",
+                PDF_VIEWER,
                 "about:blank",
                 "",
             ] {
@@ -1953,6 +2061,261 @@ mod tests {
         .is_err());
         assert!(!may(&allowed, None));
         assert_eq!(user.asked().len(), 1);
+    }
+
+    #[test]
+    fn a_window_with_a_file_asks_for_that_file() {
+        let user = User::new(|| true);
+        let ask = |address: &str| {
+            let mut allowed = user.allowed.borrow_mut();
+            allow_sites(&mut allowed, &user.ask, CHROME, &some(&[address]))
+        };
+        assert!(!user.may(Some(PAPER)));
+        ask(PAPER).unwrap();
+        ask(&format!("{PAPER}#page=2")).unwrap();
+        assert_eq!(user.asked().len(), 1);
+        assert!(user.asked()[0].contains("“paper.pdf”"));
+        assert!(user.asked()[0].contains("/Users/ada/My files/"));
+        assert!(user.may(Some(PAPER)));
+        for other in [
+            "file:///Users/ada/My%20files/",
+            "file:///Users/ada/My%20files/other.pdf",
+            "file://server/Users/ada/My%20files/paper.pdf",
+            SHOP,
+        ] {
+            assert!(!user.may(Some(other)), "{other}");
+        }
+        ask("file:///Users/ada/My%20files/").unwrap();
+        ask(SHOP).unwrap();
+        assert_eq!(user.asked().len(), 3, "a question for each");
+        drop(user);
+
+        let user = User::new(|| false);
+        let mut allowed = user.allowed.borrow_mut();
+        let error = allow_sites(&mut allowed, &user.ask, CHROME, &some(&[PAPER])).unwrap_err();
+        assert_eq!(error, "The user did not allow this file.");
+        allowed.all = true;
+        allow_sites(&mut allowed, &user.ask, CHROME, &some(&[PAPER])).unwrap();
+        assert!(may(&allowed, Some(PAPER)) && !may(&allowed, Some(PDF_VIEWER)));
+        assert_eq!(user.asked().len(), 1);
+    }
+
+    #[test]
+    fn a_link_from_a_file_to_another_one_ends_the_call() {
+        let user = User::that_may_file(PAPER);
+        let step = step(json!({"press": "Next"}));
+        let focus = control("AXWebArea", "", &[PAPER]);
+        user.with(&showing(PAPER), &focus, |web| web.before(&step))
+            .unwrap();
+        for (next, what) in [
+            ("file:///Users/ada/secret.html", "file"),
+            ("file:///Users/ada/", "folder"),
+        ] {
+            let error = user.with(&showing(next), &focus, |web| web.before(&step));
+            // The name of one that is not allowed is private.
+            let told = format!(
+                "The page is now a {what} that the user has not been asked about. Call again, so that they can be."
+            );
+            assert_eq!(error.unwrap_err(), told);
+        }
+        assert!(user.asked().is_empty());
+    }
+
+    /// A PDF as Chrome 159 tells it, wherever it comes from. Its innermost page has no
+    /// address.
+    fn pdf(address: &'static str) -> Fake {
+        let paper = Fake {
+            address: None,
+            ..page("", vec![node("AXStaticText", "Invoice", vec![])])
+        };
+        let bars = node("AXButton", "Zoom in", vec![]);
+        let viewer = page(PDF_VIEWER, vec![bars, node("AXGroup", "", vec![paper])]);
+        page(address, vec![node("AXGroup", "", vec![viewer])])
+    }
+
+    #[test]
+    fn a_pdf_is_used_where_its_page_is_allowed() {
+        for address in [PAPER, SHOP] {
+            let user = match File::of(address) {
+                Some(_) => User::that_may_file(address),
+                None => User::that_may(address),
+            };
+            let may = |a: Option<&str>| user.may(a);
+            let whole = window(vec![pdf(address)]);
+            let (names, filter) = read(whole.clone(), &may);
+            assert!(names.contains(&"Zoom in") && names.contains(&"Invoice"));
+            assert!(filter.problem().is_none() && filter.frames.is_empty());
+            assert_eq!(survey_all(vec![whole.clone()]).pages, some(&[address]));
+            let areas = Areas::of(whole.clone(), &may, false, Duration::from_secs(5)).unwrap();
+            assert!(areas.frames.is_empty());
+            // Measured: a group as large as the PDF lies over it, and no point reaches it.
+            // The rest of the viewer is still looked into.
+            let cover = at(323.0, 193.0, 599.0, 507.0, node("AXGroup", "", vec![]));
+            let button = at(118.0, 217.0, 108.0, 140.0, node("AXButton", "", vec![]));
+            let mut covered = pdf(address);
+            let viewer = &mut covered.inner[0].inner[0];
+            viewer.inner[1].inner[0].inner.push(cover);
+            viewer.inner.push(button);
+            let most = Duration::from_secs(5);
+            let areas = Areas::of(window(vec![covered]), &may, true, most).unwrap();
+            let roles: Vec<String> = areas.closed.unwrap().into_iter().map(|c| c.role).collect();
+            assert_eq!(roles, ["AXButton"]);
+            // Without a yes for its page, there is nothing of it.
+            let (names, filter) = read(whole, &|_| false);
+            assert!(!names.contains(&"Zoom in") && !names.contains(&"Invoice"));
+            assert!(filter.problem().is_some());
+
+            for around in [
+                vec![None, Some(PDF_VIEWER), Some(address)],
+                vec![Some(PDF_VIEWER), Some(address)],
+                vec![Some(""), Some(PDF_VIEWER), Some(address), Some(address)],
+            ] {
+                let button = inside_of("AXButton", &around);
+                user.with(&showing(address), &button, |web| {
+                    web.point((1.0, 1.0)).unwrap();
+                    web.judge(key("a")).unwrap();
+                });
+            }
+            for around in [
+                vec![Some(PDF_VIEWER)],
+                vec![None, Some(PDF_VIEWER)],
+                vec![None, Some(address)],
+                vec![None, None, Some(PDF_VIEWER), Some(address)],
+                vec![Some(PDF_VIEWER), Some(PDF_VIEWER), Some(address)],
+                vec![Some(PDF_VIEWER), None, Some(PDF_VIEWER), Some(address)],
+                vec![Some(PDF_VIEWER), Some(BANK), Some(address)],
+                vec![None, Some(PDF_VIEWER), Some(BANK), Some(address)],
+                vec![
+                    None,
+                    Some("chrome-extension://abc/index.html"),
+                    Some(address),
+                ],
+                vec![
+                    None,
+                    Some("https://mhjfbmdgcfjbbpaeojofohoefgiehjai/"),
+                    Some(address),
+                ],
+            ] {
+                let button = inside_of("AXButton", &around);
+                user.with(&showing(address), &button, |web| {
+                    assert_eq!(web.point((1.0, 1.0)).unwrap_err(), FRAME, "{around:?}");
+                    assert_eq!(web.judge(key("a")).unwrap_err(), FRAME, "{around:?}");
+                });
+            }
+            assert!(user.asked().is_empty());
+        }
+    }
+    fn inside_of(role: &str, around: &[Option<&str>]) -> Element {
+        Element {
+            around: around.iter().map(|a| a.map(String::from)).collect(),
+            ..control(role, "Zoom in", &[])
+        }
+    }
+
+    #[test]
+    fn the_viewer_of_a_pdf_counts_for_nothing_itself() {
+        let user = User::that_may(SHOP);
+        // Also when nothing is asked.
+        user.allowed.borrow_mut().all = true;
+        let may = |a: Option<&str>| user.may(a);
+        let viewer = || page(PDF_VIEWER, vec![node("AXButton", "Zoom in", vec![])]);
+        let nameless = || Fake {
+            address: None,
+            ..page("", vec![node("AXStaticText", "Invoice", vec![])])
+        };
+        // Alone in the window.
+        let (names, filter) = read(window(vec![viewer()]), &may);
+        assert!(!names.contains(&"Zoom in"));
+        assert_eq!(filter.problem().unwrap(), NO_PAGE);
+        user.with(&showing(PDF_VIEWER), &inside_of("AXButton", &[]), |web| {
+            assert_eq!(web.free().unwrap_err(), NO_PAGE);
+        });
+        // Inside of anything else, and what has no address outside of a viewer.
+        let other = page("chrome-extension://abc/x.html", vec![viewer()]);
+        let twice = page(PDF_VIEWER, vec![viewer(), nameless()]);
+        for (inside, seen) in [
+            (vec![other], false),
+            (vec![nameless()], false),
+            (vec![page("about:srcdoc", vec![viewer()])], false),
+            (vec![twice], true),
+        ] {
+            let (names, filter) = read(window(vec![page(SHOP, inside)]), &may);
+            assert_eq!(names.contains(&"Invoice"), seen);
+            assert!(!names.contains(&"Zoom in"));
+            assert_eq!(filter.frames.len(), 1);
+            assert_eq!(filter.frames[0].0, "unknown");
+        }
+        // The PDF of another site in a page.
+        user.allowed.borrow_mut().all = false;
+        let (names, filter) = read(window(vec![page(SHOP, vec![pdf(BANK)])]), &may);
+        assert!(!names.contains(&"Zoom in") && !names.contains(&"Invoice"));
+        assert_eq!(filter.frames[0].0, "https://bank.example");
+    }
+
+    #[test]
+    fn a_frame_with_another_file_is_skipped() {
+        let user = User::that_may_file(PAPER);
+        let may = |a: Option<&str>| user.may(a);
+        let text = |name| vec![node("AXStaticText", name, vec![])];
+        let quiet = Fake {
+            role: "AXGroup",
+            ..page("file:///Users/ada/quiet.html", text("Quiet"))
+        };
+        let inside = vec![
+            page("file:///Users/ada/salary.html", text("Salary")),
+            page("file:///Users/ada/", text("Names")),
+            quiet,
+            page(SHOP, text("Shop")),
+            page(PAPER, text("Itself")),
+        ];
+        let root = window(vec![page(PAPER, inside)]);
+        let (names, filter) = read(root.clone(), &may);
+        for hidden in ["Salary", "Names", "Quiet", "Shop"] {
+            assert!(!names.contains(&hidden), "{hidden}");
+        }
+        assert!(names.contains(&"Itself"));
+        // Without the names of the files.
+        let mut frames: Vec<&str> = filter.frames.iter().map(|(what, _)| &**what).collect();
+        frames.sort();
+        assert_eq!(frames, ["file", "file", "folder", "https://shop.example"]);
+        for other in ["file:///Users/ada/salary.html", SHOP] {
+            let button = control("AXButton", "Bold", &[other, PAPER]);
+            user.with(&showing(PAPER), &button, |web| {
+                assert_eq!(web.point((1.0, 1.0)).unwrap_err(), FRAME);
+            });
+        }
+        // Once there was a yes for that one as well, it is read.
+        user.allowed
+            .borrow_mut()
+            .files
+            .insert(File::of("file:///Users/ada/salary.html").unwrap());
+        let (names, _) = read(root, &may);
+        assert!(names.contains(&"Salary") && !names.contains(&"Quiet"));
+    }
+
+    #[test]
+    fn the_source_of_a_file_stays_closed() {
+        // Measured: only what holds the whole window tells that it is the source.
+        let source = |address: &'static str| {
+            let mut window = window(vec![page(
+                address,
+                vec![node("AXStaticText", "h1", vec![])],
+            )]);
+            window.inner[0].address = Some(match address {
+                PAPER => "view-source:file:///Users/ada/My%20files/paper.pdf",
+                _ => "view-source:https://shop.example/cart",
+            });
+            window
+        };
+        let user = User::that_may_file(PAPER);
+        let may = |a: Option<&str>| user.may(a);
+        let view = survey_all(vec![source(PAPER)]);
+        assert_eq!(needed(CHROME, &view.pages).unwrap_err(), NO_PAGE);
+        let (names, filter) = read(source(PAPER), &may);
+        assert!(!names.contains(&"h1"));
+        assert_eq!(filter.problem().unwrap(), NO_PAGE);
+        // That of a site is told as its page and was used like it before.
+        assert_eq!(survey_all(vec![source(SHOP)]).pages, some(&[SHOP]));
     }
 
     #[test]
