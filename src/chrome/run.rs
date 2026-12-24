@@ -7,7 +7,7 @@ use super::{
     channel::{self, Channel, Event, Failure},
     leaving::Stay,
     page::{describe, Page},
-    sites::{site_shown, web, Allowed, File, Site},
+    sites::{site_shown, web, Allowed, File, Leads, Site},
     window::Picked,
 };
 use crate::{
@@ -332,7 +332,6 @@ pub(super) fn choose_question(
     sites: &[String],
     turkish: bool,
 ) -> (String, String) {
-    const MOST: usize = 10;
     const LONGEST: usize = 600;
     let sites = quoted(&sites.join(", "), 300);
     let is_save = matches!(chosen, Picked::Save(..));
@@ -353,15 +352,27 @@ pub(super) fn choose_question(
                     (true, false) => " (folder, with all that is in it)",
                 };
                 let folder = quoted(folder, LONGEST);
-                format!("“{}”{whole}\n{folder}{cut}", quoted(name, 255))
+                let leads = match (file.target(), turkish) {
+                    (None, _) => String::new(),
+                    (Some(Leads::Path(to)), _) => {
+                        let cut = left_out(to, LONGEST, turkish);
+                        let to = quoted(to, LONGEST);
+                        match turkish {
+                            true => format!("\nBu bir bağlantı, asıl dosya: {to}{cut}"),
+                            false => format!("\nThis is a link that leads to {to}{cut}"),
+                        }
+                    }
+                    (Some(Leads::Unknown), true) => {
+                        "\nBunun başka bir dosyaya giden bir bağlantı olup olmadığı anlaşılamadı.".into()
+                    }
+                    (Some(Leads::Unknown), false) => {
+                        "\nIt could not be found out whether this is a link to another file.".into()
+                    }
+                };
+                format!("“{}”{whole}\n{folder}{cut}{leads}", quoted(name, 255))
             };
-            let mut lines: Vec<String> = files.iter().take(MOST).map(one).collect();
-            lines.extend(match (files.len().saturating_sub(MOST), turkish) {
-                (0, _) => None,
-                (more, true) => Some(format!("ve {more} dosya daha")),
-                (more, false) => Some(format!("and {more} more files")),
-            });
-            let begin = if turkish { "Seçili olan:" } else { "Picked now:" };
+            let lines: Vec<String> = files.iter().map(one).collect();
+            let begin = if turkish { "Seçili olan:" } else { "Chosen now:" };
             format!("{begin}\n{}", lines.join("\n"))
         }
         (Picked::Save(name, folder), true) => format!(
@@ -2430,15 +2441,12 @@ pub mod tests {
             assert!(header.contains("“https://shop.example”"));
             message
         };
-        let many = Picked::Files((1..=12).map(one).collect());
-        for (turkish, more) in [(true, "ve 2 dosya daha"), (false, "and 2 more files")] {
+        let many = Picked::Files((1..=10).map(one).collect());
+        for turkish in [true, false] {
             let message = ask(&Picked::Files(vec![one(1)]), turkish);
             assert!(message.contains("“paper1.pdf”\n/Users/ada/"), "{message}");
             let message = ask(&many, turkish);
-            assert!(
-                message.contains("paper10.pdf") && message.ends_with(more),
-                "{message}"
-            );
+            assert!((1..=10).all(|n| message.contains(&format!("paper{n}.pdf"))));
             let folder = File::of("file:///Users/ada/Trip/").unwrap();
             assert!(ask(&Picked::Files(vec![folder]), turkish).contains("“Trip” ("));
             let save = Picked::Save("a\nb.html".into(), "Desktop".into());

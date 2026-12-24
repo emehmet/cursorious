@@ -73,6 +73,19 @@ extern "C" {
     fn CFBooleanGetValue(value: Ref) -> u8;
     fn CFURLGetTypeID() -> usize;
     fn CFURLGetString(url: Ref) -> Ref;
+    static kCFURLIsAliasFileKey: Ref;
+    fn CFURLCreateWithString(allocator: Ref, text: Ref, base: Ref) -> Ref;
+    fn CFURLCopyResourcePropertyForKey(url: Ref, key: Ref, out: *mut Ref, error: *mut Ref) -> u8;
+    fn CFURLCreateBookmarkDataFromFile(allocator: Ref, url: Ref, error: *mut Ref) -> Ref;
+    fn CFURLCreateByResolvingBookmarkData(
+        allocator: Ref,
+        data: Ref,
+        options: usize,
+        relative: Ref,
+        properties: Ref,
+        is_stale: *mut u8,
+        error: *mut Ref,
+    ) -> Ref;
     fn CFURLCreateFilePathURL(allocator: Ref, url: Ref, error: *mut Ref) -> Ref;
     fn CFBooleanGetTypeID() -> usize;
     fn CFGetTypeID(value: Ref) -> usize;
@@ -292,6 +305,16 @@ impl Node for Cf {
     fn identifier(&self) -> String {
         self.string("AXIdentifier").unwrap_or_default()
     }
+    fn told_identifier(&self) -> Option<String> {
+        let key = Cf::text("AXIdentifier")?;
+        let mut out = ptr::null();
+        match unsafe { AXUIElementCopyAttributeValue(self.0, key.0, &mut out) } {
+            OK => Cf::owned(out)?.to_text(),
+            // It has none.
+            -25205 | -25212 => Some(String::new()),
+            _ => None,
+        }
+    }
     fn address(&self) -> Option<String> {
         self.string("AXURL")
     }
@@ -313,7 +336,7 @@ impl Node for Cf {
     fn is_default_in(&self, window: &Self) -> bool {
         // Measured: a panel for files does not tell its default button.
         let is_it = |b: Cf| unsafe { CFEqual(b.0, self.0) } != 0;
-        self.identifier() == "OKButton" || window.get("AXDefaultButton").is_some_and(is_it)
+        window.get("AXDefaultButton").is_some_and(is_it)
     }
 }
 
@@ -569,21 +592,26 @@ pub struct Control {
 pub enum Press {
     Done,
     /// There is no press action, so the control needs a real click.
-    Unsupported,
+    Unsupported(i32),
     /// No answer. The application may or may not have reacted.
     Unclear(i32),
+}
+impl Press {
+    pub fn of(code: i32) -> Self {
+        match code {
+            OK => Press::Done,
+            -25205 | -25206 | -25208 => Press::Unsupported(code),
+            _ => Press::Unclear(code),
+        }
+    }
 }
 
 impl Control {
     pub fn press(&self) -> Press {
         let Some(action) = Cf::text("AXPress") else {
-            return Press::Unsupported;
+            return Press::Unsupported(0);
         };
-        match unsafe { AXUIElementPerformAction(self.element.0, action.0) } {
-            OK => Press::Done,
-            -25205 | -25206 | -25208 => Press::Unsupported,
-            code => Press::Unclear(code),
-        }
+        Press::of(unsafe { AXUIElementPerformAction(self.element.0, action.0) })
     }
     pub fn rect(&self) -> Option<Rect> {
         self.element.rect()
@@ -1793,23 +1821,85 @@ fn item_within(row: &Cf) -> Option<(Cf, String)> {
 }
 /// Does in a panel for files what clicks there would. Measured: input does not reach a
 /// panel behind other windows, but Accessibility selects, presses and opens there. Its
-/// answers say nothing, as the panel may be gone before it can give them.
-pub fn act_in_panel(pid: i32, at: (f64, f64), count: i64) -> bool {
-    let Some(control) = inside(pid, window_number(pid), at.0, at.1) else {
-        return false;
-    };
+/// answers say nothing, as the panel may be gone before it can give them. `named`: what
+/// may be opened.
+pub fn act_in_panel(pid: i32, at: (f64, f64), count: i64, named: &Picked) -> Result<(), String> {
+    const NOWHERE: &str =
+        "That point of the window for files could not be clicked. Press what is there by name.";
+    let control = inside(pid, window_number(pid), at.0, at.1).ok_or(NOWHERE)?;
     let perform = |node: &Cf, action: &str| {
         let action = Cf::text(action);
         let sent = action.map(|a| unsafe { AXUIElementPerformAction(node.0, a.0) });
         sent.is_some()
     };
-    match (control.role, count) {
-        ("Button", _) => control.enabled && perform(&control.element, "AXPress"),
-        (_, 1) => select_row(pid, at.0, at.1),
-        _ => row_around(&control.element)
-            .and_then(|row| item_within(&row))
-            .is_some_and(|(item, _)| perform(&item, "AXOpen")),
+    if control.role == "Button" {
+        let sent = control.enabled && perform(&control.element, "AXPress");
+        return sent.then_some(()).ok_or(NOWHERE.into());
     }
+    if count == 1 {
+        let sent = select_row(pid, at.0, at.1);
+        return sent.then_some(()).ok_or(NOWHERE.into());
+    }
+    // What opens has to be what is chosen, and that what the user was asked about.
+    let row = row_around(&control.element).ok_or(NOWHERE)?;
+    row.set("AXSelected", true);
+    for _ in 0..10 {
+        let item = item_within(&row).filter(|(_, address)| {
+            Picked::of(&[Some(address.clone())]) == *named && chosen_files(pid) == *named
+        });
+        if let Some((item, _)) = item {
+            perform(&item, "AXOpen");
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    Err(window::OTHER_FILES.into())
+}
+/// Where an alias of the Finder leads. `None`: it is none. `Some(None)`: that could not
+/// be found out.
+pub fn alias_target(path: &str) -> Option<Option<String>> {
+    // Neither a question nor another disk: 1 << 8 and 1 << 9.
+    const QUIET: usize = 0x300;
+    let address = Cf::text(url::Url::from_file_path(path).ok()?.as_str())?;
+    let none = ptr::null();
+    let link = Cf::owned(unsafe { CFURLCreateWithString(none, address.0, none) })?;
+    let mut is_alias = none;
+    let told = unsafe {
+        CFURLCopyResourcePropertyForKey(
+            link.0,
+            kCFURLIsAliasFileKey,
+            &mut is_alias,
+            ptr::null_mut(),
+        )
+    };
+    let is_alias = (told != 0).then(|| Cf::owned(is_alias)).flatten();
+    if unsafe { CFBooleanGetValue(is_alias?.0) } == 0 {
+        return None;
+    }
+    let target = || {
+        let data =
+            Cf::owned(unsafe { CFURLCreateBookmarkDataFromFile(none, link.0, ptr::null_mut()) })?;
+        let mut is_old = 0;
+        let found = Cf::owned(unsafe {
+            CFURLCreateByResolvingBookmarkData(
+                none,
+                data.0,
+                QUIET,
+                none,
+                none,
+                &mut is_old,
+                ptr::null_mut(),
+            )
+        })?;
+        let found = url::Url::parse(&found.to_file_address()?).ok()?;
+        found
+            .to_file_path()
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok()
+    };
+    Some(target())
 }
 /// What is chosen in the panel for files in front.
 pub fn chosen_files(pid: i32) -> Picked {
@@ -1911,7 +2001,10 @@ pub fn describe<N: Node>(node: N, places: bool) -> Element {
                 element.in_list &= element.panel.is_none();
                 element.chooses = element.panel == Some(Part::Itself)
                     && element.role == "AXButton"
-                    && first.is_default_in(&node);
+                    && (first
+                        .told_identifier()
+                        .is_none_or(|name| name == "OKButton")
+                        || first.is_default_in(&node));
                 break;
             }
             _ => {}

@@ -1243,8 +1243,6 @@ const LEFT: &str =
 /// Whether the call with this number may go on.
 /// Comes before the reason why the second press of a double click was not sent.
 const PANEL_KEYS: &str = "Nothing was sent: keys do not reach a window for files that is behind others. Press the names of files and folders in it, double_click a folder to open it, and press its button. Only with front: true it takes keys.";
-const PANEL_CLICK: &str =
-    "That point of the window for files could not be clicked. Press what is there by name.";
 const HALF: &str = "The first click was sent, the second one was not. ";
 
 /// What an error becomes when another page has come, of which nothing is told.
@@ -1699,7 +1697,9 @@ impl<'a> Hands<'a> {
             found = around.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, c)| c);
         }
         let is_named = found.as_ref().is_some_and(|c| !c.name.is_empty());
-        if !checked && !is_named && is_chromium(self.pid) && ax::is_covered(self.pid) {
+        // A panel for files never has a page, and describes itself also when covered.
+        let is_panel = aim.as_ref().is_some_and(Aim::is_in_panel);
+        if !checked && !is_named && !is_panel && is_chromium(self.pid) && ax::is_covered(self.pid) {
             // A page that describes nothing yet would hide what is there.
             let window = self.read_window()?;
             known = known && !is_silent(&window, is_browser(&bundle(self.pid)));
@@ -1718,11 +1718,13 @@ impl<'a> Hands<'a> {
                 return Err(menu_needs_front(control));
             }
         }
-        if aim.as_ref().is_some_and(Aim::is_in_panel) {
+        if is_panel {
             self.page_press(&aim, 1)?;
             show::point(self.pid, at, true);
-            self.sent = ax::act_in_panel(self.pid, at, count);
-            return self.sent.then_some(()).ok_or_else(|| PANEL_CLICK.into());
+            let named = aim.as_ref().map_or(window::Picked::Unknown, Aim::named);
+            ax::act_in_panel(self.pid, at, count, &named)?;
+            self.sent = true;
+            return Ok(());
         }
         let _cover = Cover::over(self.pid);
         if takes_direct(self.pid) {
@@ -1746,7 +1748,7 @@ impl<'a> Hands<'a> {
         show::point(self.pid, at, true);
         self.sent = true;
         match button.press() {
-            Press::Unsupported => Err(NO_POINTER.into()),
+            Press::Unsupported(_) => Err(NO_POINTER.into()),
             Press::Done => Ok(()),
             Press::Unclear(code) => Err(format!("\"{}\" was pressed but the application did not confirm it ({code}). Look before repeating.", button.name)),
         }
@@ -1931,7 +1933,7 @@ impl<'a> Hands<'a> {
         }
         self.page_free()?;
         match item.press() {
-            Press::Unsupported => Err(format!("\"{}\" cannot be chosen.", path.join(" > "))),
+            Press::Unsupported(_) => Err(format!("\"{}\" cannot be chosen.", path.join(" > "))),
             // An item that opens a dialog often answers only once it is closed.
             Press::Done | Press::Unclear(_) => Ok(()),
         }
@@ -2741,6 +2743,28 @@ impl<'a> Hands<'a> {
         result.map_err(|e| e.to_string())
     }
 
+    /// Whether a press still needs a click. The error is what the application answered.
+    fn needs_click(
+        pressed: Press,
+        gives: bool,
+        mut is_gone: impl FnMut() -> bool,
+    ) -> Result<bool, i32> {
+        match pressed {
+            Press::Done => Ok(false),
+            // The panel for files is gone before it can answer, and what lies behind it
+            // is not to be clicked.
+            Press::Unsupported(code) | Press::Unclear(code) if gives => {
+                let is_gone = (0..10).any(|_| {
+                    let is_gone = is_gone();
+                    sleep(ms(if is_gone { 0 } else { 40 }));
+                    is_gone
+                });
+                is_gone.then_some(false).ok_or(code)
+            }
+            Press::Unsupported(_) => Ok(true),
+            Press::Unclear(code) => Err(code),
+        }
+    }
     fn press(&mut self, window: &mut Window, names: &[String]) -> Result<(), String> {
         for (i, name) in names.iter().enumerate() {
             self.check()?;
@@ -2803,18 +2827,16 @@ impl<'a> Hands<'a> {
             let cover = (!self.real).then(|| Cover::over(self.pid));
             let pressed = control.press();
             drop(cover);
-            match pressed {
-                Press::Done => {}
-                // The panel for files is gone before it can answer.
-                Press::Unclear(_) if gives && !control.exists() => {}
-                Press::Unsupported => {
+            match Self::needs_click(pressed, gives, || !control.exists()) {
+                Ok(false) => {}
+                Ok(true) => {
                     let at = self
                         .visible(window, name)
                         .map_err(|e| format!("{e} {done}"))?
                         .center();
                     self.click(at, 1, true).map_err(|e| format!("{e} {done}"))?;
                 }
-                Press::Unclear(code) => {
+                Err(code) => {
                     return Err(format!("\"{name}\" was pressed but the application did not confirm it ({code}). Look before repeating. {done}"))
                 }
             }
@@ -3155,6 +3177,31 @@ mod tests {
     fn steps(v: Value) -> Result<Vec<Step>, String> {
         let s: Vec<Step> = serde_json::from_value(v).map_err(|e| e.to_string())?;
         validate(&s, false).map(|_| s)
+    }
+
+    #[test]
+    fn a_press_that_gave_a_file_is_never_followed_by_a_click() {
+        for code in [-25204, -25205, -25206] {
+            let mut looks = 0;
+            let gone = Hands::needs_click(Press::of(code), true, || {
+                looks += 1;
+                looks > 3
+            });
+            assert_eq!(gone, Ok(false), "{code}");
+            assert_eq!(
+                Hands::needs_click(Press::of(code), true, || false),
+                Err(code)
+            );
+        }
+        assert_eq!(
+            Hands::needs_click(Press::of(-25205), false, || false),
+            Ok(true)
+        );
+        assert_eq!(
+            Hands::needs_click(Press::of(-25204), false, || true),
+            Err(-25204)
+        );
+        assert_eq!(Hands::needs_click(Press::of(0), true, || false), Ok(false));
     }
 
     #[test]

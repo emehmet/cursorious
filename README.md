@@ -129,7 +129,8 @@ itself within about half a minute, and the dialog closes then. The folder stays 
   two sites. A frame of another site inside a page is one of its own. In a window of Chrome
   also each file of your disk that it shows; a yes counts for that one file only.
 - Every time, in a window of Chrome: before a page gets a file that the agent has chosen in
-  the window for files. The question names the file, its folder and the site.
+  the window for files. The question names the file, its folder, what a link leads to and
+  the site. At most 10 files at a time.
 - Every time: a risky press, right before it, and leaving the page in a tab of yours.
 - Always, also with "Allow everything, don't ask": a yes-or-no question of the page, and
   leaving a page with text that is not saved.
@@ -458,8 +459,10 @@ No notes were used in the benchmark runs above.
 - In a tab only you choose files and use sign-in windows. In a window of Chrome, without
   `tab`, the agent can choose files too, and you are asked before a page gets one. While
   that window is behind others it takes presses and double clicks there, but no keys, so
-  no path can be typed. Calendars and similar pop-ups of
-  Chrome are filled in by value, not pressed.
+  no path can be typed. It can go through all your folders there and sees the names in
+  them without a question. If a page holds a frame of another site, the question names the
+  site of the page, although the frame may be what gets the file.
+- Calendars and similar pop-ups of Chrome are filled in by value, not pressed.
 - While a call runs in a tab, also while it asks you something, links that you click there
   yourself open no new tab, unless you hold cmd. The page also believes that it is being
   looked at, so a chat may mark messages as read. Until the tab is let go, pages that need

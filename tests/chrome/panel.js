@@ -14,7 +14,7 @@ export const settings = ['--windows'];
 export const preferences = { selectfile: { last_directory: folder } };
 
 export default async t => {
-  const { agent, devtools, ok, page, site, sleep, until, user } = t;
+  const { agent, devtools, inWorker, ok, otherSite, page, site, sleep, until, user } = t;
   fs.mkdirSync(path.join(folder, 'inner'));
   for (const name of ['one.txt', 'two.txt', 'inner/three.txt']) fs.writeFileSync(path.join(folder, name), `text of ${name}`);
   const says = (...all) => agent.say(...all, ['“Google Chrome” uygulamasını', true], ['use “Google Chrome”', true]);
@@ -62,14 +62,36 @@ export default async t => {
   const yes = await call({ press: button ?? 'Open' });
   ok('with a yes it arrives', names(yes, 'one.txt') && !yes.error && await arrives('one.txt'), yes, await got());
 
+  // Two clicks give what they hit, whatever is chosen.
+  says(['“two.txt”', true]);
+  const again = async () => {
+    await page(user, 'window.got = null');
+    return call({ press: (await call()).controls.find(one => one.startsWith('Paper:')) });
+  };
+  await again();
+  await lists('one.txt');
+  await call({ press: 'one.txt' });
+  const two = await call({ double_click: 'two.txt' });
+  ok('a double click gives exactly the file it hits', names(two, 'two.txt') && !two.asked[0].includes('one.txt') && !two.error && await arrives('two.txt'), two, await got());
+
   // In a folder.
   says();
-  await page(user, 'window.got = null');
-  await call({ press: (await call()).controls.find(one => one.startsWith('Paper:')) });
+  await again();
   await lists('inner');
   const into = await call({ double_click: 'inner' });
   ok('a folder is opened, and asks nothing', quiet(into) && await lists('three.txt') && (await got()) === null, into);
   says(['“three.txt”', true]);
   const last = await call({ double_click: 'three.txt' });
   ok('with a yes a double click gives the file', names(last, 'three.txt') && !last.error && await arrives('inner/three.txt'), last, await got());
+
+  // The question names the page of the window, so that has to be the one that gets the
+  // file: with another tab in front there is no panel.
+  says([`“${otherSite}”`, true]);
+  await again();
+  await lists('one.txt');
+  const tab = await inWorker(`chrome.tabs.create({ url: '${otherSite}/other.html', active: true }).then(t => t.id)`);
+  await sleep(500);
+  const away = await call();
+  ok('the panel is not shown over the page of another site', away.texts.includes('Another page') && !away.controls.some(one => /^(Open|Aç)/.test(one)), away);
+  await inWorker(`chrome.tabs.remove(${tab}).then(() => true)`);
 };

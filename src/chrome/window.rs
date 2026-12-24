@@ -46,7 +46,8 @@ const UNKNOWN: &str =
     "It could not be checked which page that belongs to, so nothing was sent. Press a control by name.";
 const MOVED_FOCUS: &str = "The keyboard has gone to something else meanwhile, so the key was not sent. Look again before going on.";
 const NO_TAKER: &str = "It could not be found out which site this window for files belongs to, so nothing was sent. It is left to the user.";
-const OTHER_FILES: &str = "Something else is chosen now than what the user was asked about, so nothing was sent. Look again before going on.";
+pub const OTHER_FILES: &str = "Something else is chosen now than what the user was asked about, so nothing was sent. Look again before going on.";
+const TOO_MANY: &str = "More than 10 files are chosen, which is more than the user can be asked about at once. Nothing was sent. Choose at most 10 at a time.";
 const NO_BREAK: &str = "Nothing was typed. In a window for files, fill the field without a line break and send Return on its own.";
 /// What a page does with a letter is told some 10 ms later.
 pub const LETTER: Duration = Duration::from_millis(10);
@@ -355,6 +356,8 @@ pub trait Node: Clone {
     fn text(&self) -> String;
     /// What it is in.
     fn outer(&self) -> Option<Self>;
+    /// The same. `None`: it did not answer, which is not the same as having none.
+    fn told_identifier(&self) -> Option<String>;
     /// Whether Return presses it in this window.
     fn is_default_in(&self, window: &Self) -> bool;
 }
@@ -1038,7 +1041,9 @@ pub enum Picked {
 impl Picked {
     /// `addresses`: of every chosen row. `None`: one that does not tell it.
     pub fn of(addresses: &[Option<String>]) -> Self {
-        let files = addresses.iter().map(|a| File::of(a.as_deref()?));
+        let files = addresses
+            .iter()
+            .map(|a| File::of(a.as_deref()?).map(File::followed));
         match files.collect::<Option<Vec<_>>>() {
             Some(mut files) if !files.is_empty() => {
                 // Beside a file, columns also have the folders it is in chosen.
@@ -1236,6 +1241,10 @@ pub struct Aim {
 }
 
 impl Aim {
+    /// What is in the row there.
+    pub fn named(&self) -> Picked {
+        Picked::of(std::slice::from_ref(&self.element.item))
+    }
     pub fn is_in_panel(&self) -> bool {
         self.element.panel == Some(Part::Itself)
     }
@@ -1587,6 +1596,7 @@ impl Web<'_> {
     /// The same before a click, with what the user has to be asked before.
     pub fn aim(&self, at: (f64, f64), twice: bool) -> Result<Aim, String> {
         let (spot, element) = self.look_at(at)?;
+        self.is_placed(&element)?;
         let wish = match (element.panel, element.chooses) {
             (Some(Part::Itself), true) => Some(self.choose(None)?),
             (Some(Part::Itself), false) if twice && !element.is_plain_folder() => {
@@ -1634,6 +1644,8 @@ impl Web<'_> {
         let chosen = (self.chosen)();
         let chosen = match (item, chosen) {
             (None, chosen) => chosen,
+            // There only that row is chosen and opened, see `ax::act_in_panel`.
+            (Some(item), _) if self.behind => Picked::of(std::slice::from_ref(&item.item)),
             // Two clicks on one of several open all of them.
             (Some(item), chosen) => match (Picked::of(std::slice::from_ref(&item.item)), chosen) {
                 (Picked::Files(one), Picked::Files(all)) if all.contains(&one[0]) => {
@@ -1643,10 +1655,23 @@ impl Web<'_> {
                 (one, _) => one,
             },
         };
+        if matches!(&chosen, Picked::Files(files) if files.len() > 10) {
+            return Err(TOO_MANY.into());
+        }
         Ok(Wish::Choose(chosen, sites))
+    }
+    /// While a panel for files is in front, whatever is in no page is in the panel. One
+    /// that does not tell so did not answer, and it may be the button.
+    fn is_placed(&self, element: &Element) -> Result<(), String> {
+        let is_known = element.panel.is_some() || !element.around.is_empty();
+        match is_known || !(self.view)().panel {
+            true => Ok(()),
+            false => Err(UNKNOWN.into()),
+        }
     }
     /// Before a control is pressed without a click.
     pub fn press(&self, element: &Element) -> Result<Option<Wish>, String> {
+        self.is_placed(element)?;
         let chooses = element.panel == Some(Part::Itself) && element.chooses;
         chooses.then(|| self.choose(None)).transpose()
     }
@@ -1772,6 +1797,10 @@ impl Web<'_> {
         self.may_take(&element, key)?;
         if element.panel.is_some() {
             return self.decide_in_panel(element, key);
+        }
+        // The panel may have the keyboard although the page is told to have it.
+        if key.chooses && (self.view)().panel {
+            return Err(MOVED_FOCUS.into());
         }
         if key.does == Does::Other {
             self.moves.set(self.moves.get() || key.leaves);
@@ -2069,6 +2098,8 @@ mod tests {
         inner: Vec<Fake>,
         outer: Option<Box<Fake>>,
     }
+    /// The identifier of what does not answer.
+    const MUTE: &str = "?";
     thread_local! {
         /// In the panel for files.
         static CHOSEN: RefCell<Picked> = const { RefCell::new(Picked::Unknown) };
@@ -2106,8 +2137,11 @@ mod tests {
         fn outer(&self) -> Option<Self> {
             self.outer.as_deref().cloned()
         }
+        fn told_identifier(&self) -> Option<String> {
+            (self.identifier != MUTE).then(|| self.identifier.into())
+        }
         fn is_default_in(&self, _: &Self) -> bool {
-            self.identifier == "OKButton"
+            false
         }
     }
     fn node(role: &'static str, name: &'static str, inner: Vec<Fake>) -> Fake {
@@ -5068,6 +5102,12 @@ mod tests {
         assert!(!describe(list, true).in_list);
 
         // Whatever a page draws, and a window of an extension with the same name.
+        // One that does not tell its name may be that button, one without a name is not.
+        for (identifier, chooses) in [(MUTE, true), ("", false), ("CancelButton", false)] {
+            let button = within(panel(), named(identifier, "AXButton"));
+            assert_eq!(describe(button, true).chooses, chooses, "{identifier}");
+        }
+
         let web = || within(window(vec![]), page(SHOP, vec![]));
         let titled = Fake {
             name: "open-panel",
@@ -5097,6 +5137,110 @@ mod tests {
         // One that a page draws.
         let web = page(SHOP, vec![]);
         assert_eq!(part_of_panel(&go(vec![field()]), Some(&web)), None);
+    }
+
+    #[test]
+    fn a_key_or_press_outside_of_the_panel_in_front_is_refused() {
+        choose(files(&[LETTER]));
+        let user = User::that_may(SHOP);
+        let page = control("AXWebArea", "", &[SHOP]);
+        user.with(&over(SHOP), &page, |web| {
+            for combo in ["return", "ctrl+m", "space", "cmd+o", "cmd+down"] {
+                assert_eq!(send(web, key(combo)).unwrap_err(), MOVED_FOCUS, "{combo}");
+            }
+            assert_eq!(send(web, Pressed::of_text("\n")).unwrap_err(), MOVED_FOCUS);
+        });
+        // A button whose window did not answer.
+        let lost = control("AXButton", "Aç", &[]);
+        user.with(&over(SHOP), &lost, |web| {
+            assert_eq!(web.press(&lost).unwrap_err(), UNKNOWN);
+            assert_eq!(click(web, 1).unwrap_err(), UNKNOWN);
+        });
+        user.with(&showing(SHOP), &lost, |web| {
+            assert_eq!(web.press(&lost), Ok(None));
+            assert_eq!(click(web, 1), Ok(1));
+        });
+        assert!(user.asked().is_empty());
+    }
+
+    #[test]
+    fn more_files_than_the_question_can_name_are_refused() {
+        let many = |n: usize| {
+            let all = (0..n).map(|i| Some(format!("file:///Users/ada/{i}.txt")));
+            Picked::of(&all.collect::<Vec<_>>())
+        };
+        for (n, asked) in [(10, 1), (11, 0)] {
+            choose(many(n));
+            let user = User::that_may(SHOP);
+            user.with(&over(SHOP), &open_button(), |web| {
+                let error = click(web, 1).err();
+                assert_eq!(error, (n > 10).then(|| TOO_MANY.to_string()));
+                assert_eq!(send(web, key("return")).err(), error);
+            });
+            assert_eq!(user.asked().len(), asked * 2);
+        }
+    }
+
+    #[test]
+    fn behind_other_windows_two_clicks_name_only_what_they_hit() {
+        choose(files(&[LETTER, PAPER]));
+        let user = User::that_may(SHOP);
+        user.with(&over(SHOP), &row(LETTER), |web| {
+            let web = Web {
+                behind: true,
+                view: web.view,
+                filled: Filled::default(),
+                choice: RefCell::default(),
+                clicked: Cell::default(),
+                typed: Cell::new(false),
+                unasked: Cell::new(false),
+                moves: Cell::new(true),
+                begun: RefCell::default(),
+                ..*web
+            };
+            let aim = web.aim(AT, true).unwrap();
+            assert_eq!(
+                aim.wish,
+                Some(Wish::Choose(
+                    files(&[LETTER]),
+                    vec!["https://shop.example".into()]
+                ))
+            );
+            assert_eq!(aim.named(), files(&[LETTER]));
+        });
+        // Also a folder, about which nothing is asked.
+        user.with(&over(SHOP), &row(FOLDER), |web| {
+            let aim = web.aim(AT, true).unwrap();
+            assert_eq!((aim.wish.is_none(), aim.named()), (true, files(&[FOLDER])));
+        });
+    }
+
+    #[test]
+    fn a_link_is_named_with_what_it_leads_to() {
+        let folder = std::env::temp_dir().join(format!("cu-link-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        std::fs::write(folder.join("secret"), "").unwrap();
+        std::os::unix::fs::symlink("secret", folder.join("invoice.pdf")).unwrap();
+        std::os::unix::fs::symlink("nothing", folder.join("lost.pdf")).unwrap();
+        let question = |name: &str| {
+            let address = url::Url::from_file_path(folder.join(name)).unwrap();
+            let picked = Picked::of(&[Some(address.into())]);
+            choose_question(&picked, &["https://shop.example".into()], false).1
+        };
+        let (link, plain, lost) = (
+            question("invoice.pdf"),
+            question("secret"),
+            question("lost.pdf"),
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+        let target = format!("leads to {}/secret", folder.display());
+        assert!(
+            link.contains("“invoice.pdf”") && link.contains(&target),
+            "{link}"
+        );
+        assert!(!plain.contains("leads to"), "{plain}");
+        assert!(lost.contains("could not be found out"), "{lost}");
     }
 
     #[test]
