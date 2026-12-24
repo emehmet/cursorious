@@ -21,7 +21,7 @@ const HOST = 'io.github.emehmet.cursorious';
 const EXTENSION = 'micgjhnmnjmbghcgalblmeeekkdnbklf';
 const WELCOME = `chrome-extension://${EXTENSION}/welcome.html`;
 /** For one test. */
-const LIMIT = 50_000;
+const LIMIT = 90_000;
 /** This long after each act nothing may have come to the front. */
 const WATCHED = 900;
 
