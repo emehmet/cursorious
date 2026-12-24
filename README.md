@@ -128,6 +128,8 @@ itself within about half a minute, and the dialog closes then. The folder stays 
   yours before the agent does something in it. `mail.google.com` and `docs.google.com` are
   two sites. A frame of another site inside a page is one of its own. In a window of Chrome
   also each file of your disk that it shows; a yes counts for that one file only.
+- Every time, in a window of Chrome: before a page gets a file that the agent has chosen in
+  the window for files. The question names the file, its folder and the site.
 - Every time: a risky press, right before it, and leaving the page in a tab of yours.
 - Always, also with "Allow everything, don't ask": a yes-or-no question of the page, and
   leaving a page with text that is not saved.
@@ -453,7 +455,10 @@ No notes were used in the benchmark runs above.
 - A PDF or a file from your disk can only be used in a Chrome window that shows it, without
   `tab`. A page of Chrome itself, such as its settings, cannot be used. Nor can anything be
   dragged into or out of Chrome.
-- In a tab only you choose files and use sign-in windows. Calendars and similar pop-ups of
+- In a tab only you choose files and use sign-in windows. In a window of Chrome, without
+  `tab`, the agent can choose files too, and you are asked before a page gets one. While
+  that window is behind others it takes presses and double clicks there, but no keys, so
+  no path can be typed. Calendars and similar pop-ups of
   Chrome are filled in by value, not pressed.
 - While a call runs in a tab, also while it asks you something, links that you click there
   yourself open no new tab, unless you hold cmd. The page also believes that it is being

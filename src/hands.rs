@@ -3,7 +3,7 @@ use crate::{
     ax::{self, Control, Focus, Press, Rect, Window},
     chrome::{
         sites,
-        window::{self, is_chrome, Asks, Filled, Input, Pressed, Spot, View, Web},
+        window::{self, is_chrome, Aim, Asks, Filled, Input, Pressed, Spot, View, Web},
     },
     consent,
     cover::Cover,
@@ -1242,6 +1242,9 @@ const LEFT: &str =
 
 /// Whether the call with this number may go on.
 /// Comes before the reason why the second press of a double click was not sent.
+const PANEL_KEYS: &str = "Nothing was sent: keys do not reach a window for files that is behind others. Press the names of files and folders in it, double_click a folder to open it, and press its button. Only with front: true it takes keys.";
+const PANEL_CLICK: &str =
+    "That point of the window for files could not be clicked. Press what is there by name.";
 const HALF: &str = "The first click was sent, the second one was not. ";
 
 /// What an error becomes when another page has come, of which nothing is told.
@@ -1293,6 +1296,35 @@ impl<'a> Hands<'a> {
         let spot = web.point(at)?;
         self.check()?;
         Ok(spot)
+    }
+    /// Whether a point may be clicked. In a panel for files the user may have to be asked.
+    fn page_click(&mut self, at: (f64, f64), count: i64) -> Result<Option<Aim>, String> {
+        let Some(web) = self.web.clone() else {
+            return Ok(None);
+        };
+        let twice = web.is_twice(count);
+        let aim = web.aim(at, twice)?;
+        self.check()?;
+        let Some(wish) = &aim.wish else {
+            return Ok(Some(aim));
+        };
+        (web.asks)(wish)?;
+        // The question has taken the front.
+        self.enigo = None;
+        if self.real {
+            self.front()?;
+        }
+        self.check()?;
+        web.is_still(&aim, 1)?;
+        Ok(Some(aim))
+    }
+    /// Right before press `n` of a click.
+    fn page_press(&self, aim: &Option<Aim>, n: i64) -> Result<(), String> {
+        if let (Some(web), Some(aim)) = (&self.web, aim) {
+            web.is_still(aim, n)?;
+            self.check()?;
+        }
+        Ok(())
     }
     /// The same for all points of a stroke.
     fn page_path(&self, path: &[(f64, f64)], receiver: i32) -> Result<Vec<Spot>, String> {
@@ -1349,6 +1381,24 @@ impl<'a> Hands<'a> {
         free();
         (web.asks)(&wish)?;
         Ok(Some(element))
+    }
+    /// Before a control is pressed by name. The files of a panel may go to a page with it.
+    /// True when the user was asked.
+    fn page_button(&mut self, control: &Control) -> Result<bool, String> {
+        let Some(web) = self.web.clone() else {
+            return Ok(false);
+        };
+        let wish = || web.press(&control.element());
+        let agreed = wish()?;
+        if let Some(asked) = &agreed {
+            (web.asks)(asked)?;
+            // The question has taken the front.
+            self.enigo = None;
+            self.page_free()?;
+            web.same(&agreed, &wish()?)?;
+        }
+        self.check()?;
+        Ok(agreed.is_some())
     }
     fn page_still(&self, element: &window::Element) -> Result<(), String> {
         let Some(web) = &self.web else {
@@ -1575,7 +1625,8 @@ impl<'a> Hands<'a> {
             return self.click_behind(&target, at, count, checked);
         }
         self.front()?;
-        let spot = self.page_point(at)?;
+        let aim = self.page_click(at, count)?;
+        let spot = aim.as_ref().map_or(Spot::elsewhere(at), |aim| aim.spot);
         self.uncovered(at, !checked && !spot.is_private())?;
         show::point(self.pid, at, true);
         self.go(&spot)?;
@@ -1584,12 +1635,17 @@ impl<'a> Hands<'a> {
             true => mouse::press(spot.at(), n),
             false => mouse::release(spot.at(), n),
         };
-        direct::presses(count, |n| self.may_press(at, n), send, |_| 30)
+        direct::presses(
+            count,
+            |n| self.may_press(self.page_press(&aim, n), n),
+            send,
+            |_| 30,
+        )
     }
     /// Right before the button of the real pointer goes down. A page may have opened a
     /// frame there since it was looked at.
-    fn may_press(&mut self, at: (f64, f64), n: i64) -> Result<(), String> {
-        let looked = self.page_point(at).and_then(|_| self.front().map(drop));
+    fn may_press(&mut self, looked: Result<(), String>, n: i64) -> Result<(), String> {
+        let looked = looked.and_then(|_| self.front().map(drop));
         looked.map_err(|e| self.refused(n, e))?;
         self.sent = true;
         Ok(())
@@ -1613,7 +1669,8 @@ impl<'a> Hands<'a> {
     ) -> Result<(), String> {
         let target = self.clear(target, at)?;
         self.not_shared()?;
-        let spot = self.page_point(at)?;
+        let aim = self.page_click(at, count)?;
+        let spot = aim.as_ref().map_or(Spot::elsewhere(at), |aim| aim.spot);
         let checked = checked || spot.is_private();
         let mut found = ax::inside(self.pid, Some(target.window), at.0, at.1);
         let mut known = found.is_some() || self.blind;
@@ -1661,6 +1718,12 @@ impl<'a> Hands<'a> {
                 return Err(menu_needs_front(control));
             }
         }
+        if aim.as_ref().is_some_and(Aim::is_in_panel) {
+            self.page_press(&aim, 1)?;
+            show::point(self.pid, at, true);
+            self.sent = ax::act_in_panel(self.pid, at, count);
+            return self.sent.then_some(()).ok_or_else(|| PANEL_CLICK.into());
+        }
         let _cover = Cover::over(self.pid);
         if takes_direct(self.pid) {
             show::point(self.pid, at, true);
@@ -1669,7 +1732,7 @@ impl<'a> Hands<'a> {
             // notices when this look is missing, as it takes a window of another
             // application. Then a click reaches a frame that opens within 150 ms.
             let go_on = |n| {
-                let looked = self.page_point(at).map(drop);
+                let looked = self.page_press(&aim, n);
                 looked.map_err(|e| self.refused(n, e))
             };
             return target.click(spot.at(), count, self.blind, go_on);
@@ -1807,7 +1870,7 @@ impl<'a> Hands<'a> {
         show::path(path);
         self.go(&spots[0])?;
         sleep(ms(15));
-        self.may_press(spots[0].at(), 1)?;
+        self.may_press(self.page_point(spots[0].at()).map(drop), 1)?;
         mouse::press(spots[0].at(), 1)?;
         sleep(ms(15));
         let mut last = spots[0].at();
@@ -2550,8 +2613,18 @@ impl<'a> Hands<'a> {
         Ok(())
     }
 
+    /// Measured: keys do not reach a panel for files behind other windows, and nothing
+    /// tells that they are lost.
+    fn panel_keys(&self) -> Result<(), String> {
+        let panel = |web: &Rc<Web>| (web.view)().panel;
+        match self.web.as_ref().is_some_and(panel) && !direct::in_front(self.pid) {
+            true => Err(PANEL_KEYS.into()),
+            false => Ok(()),
+        }
+    }
     fn write_part(&mut self, text: &str) -> Result<(), String> {
         if let Some(target) = self.behind()? {
+            self.panel_keys()?;
             let mut held = Some(self.hold(&target)?);
             let first = target.window;
             let lines: Vec<&str> = match self.web {
@@ -2624,6 +2697,7 @@ impl<'a> Hands<'a> {
         let keys = keys::parse(combo)?;
         let pressed = Pressed::of_keys(&keys);
         if let Some(target) = self.behind()? {
+            self.panel_keys()?;
             let (code, flags) = keys::to_code(&keys)?;
             let mut held = Some(self.hold(&target)?);
             self.hold_for(&target, &mut held, pressed)?;
@@ -2723,11 +2797,16 @@ impl<'a> Hands<'a> {
             self.show(control, true);
             let item = control.role == "MenuItem";
             self.page_free().map_err(|e| format!("{e} {done}"))?;
+            let gives = self
+                .page_button(control)
+                .map_err(|e| format!("{e} {done}"))?;
             let cover = (!self.real).then(|| Cover::over(self.pid));
             let pressed = control.press();
             drop(cover);
             match pressed {
                 Press::Done => {}
+                // The panel for files is gone before it can answer.
+                Press::Unclear(_) if gives && !control.exists() => {}
                 Press::Unsupported => {
                     let at = self
                         .visible(window, name)
@@ -2866,6 +2945,7 @@ pub fn run(
         ax::element_at(pid, Some(number), x, y)
     };
     let areas = || ax::page_areas(pid, pages.ok_or("Not in Chrome.")?, false);
+    let chosen = || ax::chosen_files(pid);
     let web = web.map(|(pages, asks, text_focused)| {
         Rc::new(Web {
             pages,
@@ -2874,6 +2954,9 @@ pub fn run(
             focus: &focus,
             at: &at,
             areas: &areas,
+            chosen: &chosen,
+            choice: RefCell::default(),
+            clicked: Cell::default(),
             behind: !real,
             typed: Cell::new(text_focused),
             unasked: Cell::new(false),
@@ -3199,7 +3282,7 @@ mod tests {
     fn shop() -> View {
         View {
             pages: vec![Some("https://shop.example/".into())],
-            asks: false,
+            ..View::default()
         }
     }
     /// Hands in Chrome that reach nothing, as this process is never read.
@@ -3243,6 +3326,9 @@ mod tests {
             focus,
             at: &|_| focus(),
             areas: &|| Ok(areas.clone()),
+            chosen: &|| window::Picked::Unknown,
+            choice: RefCell::default(),
+            clicked: Cell::default(),
             behind: false,
             typed: Cell::new(false),
             unasked: Cell::new(false),
@@ -3343,10 +3429,12 @@ mod tests {
         with_focus(shop(), &|_| panic!("asked"), &at, |hands| {
             hands.page_point((50.0, 50.0)).unwrap();
             // This process never comes to the front, so nothing is sent here.
-            let error = hands.may_press((50.0, 50.0), 1).unwrap_err();
+            let looked = hands.page_point((50.0, 50.0)).map(drop);
+            let error = hands.may_press(looked, 1).unwrap_err();
             assert!(error != window::FRAME && !hands.sent);
             has_frame.set(true);
-            let error = hands.may_press((50.0, 50.0), 1).unwrap_err();
+            let looked = hands.page_point((50.0, 50.0)).map(drop);
+            let error = hands.may_press(looked, 1).unwrap_err();
             assert_eq!(error, window::FRAME);
         });
     }
@@ -3359,7 +3447,8 @@ mod tests {
             Some(there)
         };
         with_focus(shop(), &|_| panic!("asked"), &frame, |hands| {
-            let error = hands.may_press((50.0, 50.0), 2).unwrap_err();
+            let looked = hands.page_point((50.0, 50.0)).map(drop);
+            let error = hands.may_press(looked, 2).unwrap_err();
             assert!(error.starts_with(HALF), "{error}");
             assert!(error.contains("so nothing more was sent."), "{error}");
             // Outside of the web the text stays as it is.

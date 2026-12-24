@@ -72,6 +72,10 @@ impl File {
     fn is_folder(&self) -> bool {
         self.0.ends_with('/')
     }
+    /// Whether the other one is somewhere in this folder.
+    pub(super) fn holds(&self, other: &File) -> bool {
+        self != other && self.is_folder() && other.0.starts_with(&self.0)
+    }
     /// The folder it is in, its name, and whether it is a folder itself.
     pub fn parts(&self) -> (&str, &str, bool) {
         let path = self.0.trim_end_matches('/');

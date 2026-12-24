@@ -2,10 +2,10 @@
 //! for as in a tab, or an agent would only have to leave that field out.
 use super::{
     run::{
-        action_question, address_question, return_question, search_question, Ask, Dialogs,
-        Questions,
+        action_question, address_question, choose_question, return_question, search_question, Ask,
+        Dialogs, Questions,
     },
-    sites::{web, Allowed, File, Site},
+    sites::{site_shown, web, Allowed, File, Site},
 };
 use crate::{
     ax::Rect,
@@ -45,6 +45,9 @@ const UNDECIDED: &str = "It could not be checked in time whether something in th
 const UNKNOWN: &str =
     "It could not be checked which page that belongs to, so nothing was sent. Press a control by name.";
 const MOVED_FOCUS: &str = "The keyboard has gone to something else meanwhile, so the key was not sent. Look again before going on.";
+const NO_TAKER: &str = "It could not be found out which site this window for files belongs to, so nothing was sent. It is left to the user.";
+const OTHER_FILES: &str = "Something else is chosen now than what the user was asked about, so nothing was sent. Look again before going on.";
+const NO_BREAK: &str = "Nothing was typed. In a window for files, fill the field without a line break and send Return on its own.";
 /// What a page does with a letter is told some 10 ms later.
 pub const LETTER: Duration = Duration::from_millis(10);
 const OLD_BARS: &str = "Nothing was sent, as the bars of Chrome still belong to another page than the one in this window, which may not have finished loading. Go on in the page itself, or wait and send this again.";
@@ -352,6 +355,8 @@ pub trait Node: Clone {
     fn text(&self) -> String;
     /// What it is in.
     fn outer(&self) -> Option<Self>;
+    /// Whether Return presses it in this window.
+    fn is_default_in(&self, window: &Self) -> bool;
 }
 
 const DIALOG: &str = "AXApplicationDialog";
@@ -430,6 +435,19 @@ pub struct View {
     pub pages: Vec<Option<String>>,
     /// A question for the user is open.
     pub asks: bool,
+    /// A panel for files or a sheet of it is in front, see `Part`.
+    pub panel: bool,
+    /// That panel is a sheet of the window with these pages, so it is one of theirs.
+    pub is_theirs: bool,
+}
+
+/// What of a panel for files something is in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    /// Here the files are chosen.
+    Itself,
+    /// Such as the one that goes to a folder. Return there chooses nothing.
+    Sheet,
 }
 
 const STANDARD: &str = "AXStandardWindow";
@@ -441,8 +459,18 @@ pub fn is_panel(window: &impl Node) -> bool {
 /// The same for a window with what lies over it, such as the field for the name of a new
 /// folder. A sheet that only has buttons asks something. `parent`: its window if it is
 /// a sheet.
-pub fn is_of_panel<N: Node>(window: &N, parent: Option<&N>) -> bool {
-    is_panel(window) || parent.is_some_and(is_panel) && has_field(window)
+pub fn part_of_panel<N: Node>(window: &N, parent: Option<&N>) -> Option<Part> {
+    // A sheet of a page would be inside of that.
+    if !parent.is_none_or(|p| ["AXWindow", "AXSheet"].contains(&&*p.role())) {
+        return None;
+    }
+    if is_panel(window) {
+        return Some(Part::Itself);
+    }
+    // No page can give its window an identifier. How the sheet for a folder is attached
+    // depends on macOS; its name was only found in AppKit, not measured.
+    let is_sheet = parent.is_some_and(is_panel) || window.identifier() == "GoToWindow";
+    (is_sheet && has_field(window)).then_some(Part::Sheet)
 }
 fn has_field(window: &impl Node) -> bool {
     let mut queue = std::collections::VecDeque::from([window.clone()]);
@@ -470,7 +498,8 @@ pub fn view_of<N: Node>(
     others: Vec<N>,
     behind: impl FnOnce() -> Option<N>,
 ) -> View {
-    let is_panel = is_of_panel(&front, parent.as_ref());
+    let part = part_of_panel(&front, parent.as_ref());
+    let is_panel = part.is_some();
     let is_plain = parent.is_none() && front.subrole() == STANDARD;
     let is_sheet = parent.is_some();
     let first = parent.unwrap_or(front);
@@ -482,6 +511,8 @@ pub fn view_of<N: Node>(
             view.pages = survey(vec![behind]).pages;
         }
     }
+    view.panel = is_panel;
+    view.is_theirs = is_sheet && part == Some(Part::Itself);
     view
 }
 
@@ -519,6 +550,8 @@ fn survey<N: Node>(windows: Vec<N>) -> View {
                 view.asks |= !only_tells(&node);
             } else if i == 0 && is_infobars(&node, &role) {
                 infobars.push(node);
+            } else if role == "AXSheet" && is_panel(&node) {
+                // It lists the files of a folder, which may be many.
             } else if !matches!(&*role, "AXToolbar" | "AXTabGroup" | "AXList") && depth < deepest {
                 queue.extend(node.inner().into_iter().map(|n| (n, depth + 1)));
             }
@@ -582,6 +615,8 @@ pub struct Filter<'a, N> {
     asks: bool,
     /// See `needs_page`.
     pub needs_page: bool,
+    /// The window is a panel for files, whose lists are no suggestions.
+    pub in_panel: bool,
     /// What may be the infobars. Whether it is, is only known with all pages.
     infobars: Vec<N>,
     /// All pages, also those that may not be read.
@@ -605,6 +640,7 @@ impl<'a, N: Node> Filter<'a, N> {
             frames: vec![],
             asks: false,
             needs_page: true,
+            in_panel: false,
             infobars: vec![],
             shown: vec![],
             tops: vec![],
@@ -630,7 +666,7 @@ impl<'a, N: Node> Filter<'a, N> {
         let Some(address) = address else {
             // The suggestions are the only list Chrome itself shows in the window
             // (omnibox_popup_view_views.cc, not measured).
-            if !in_page && role == "AXList" {
+            if !in_page && role == "AXList" && !self.in_panel {
                 self.lists.push(node);
                 return Err(());
             }
@@ -982,6 +1018,37 @@ pub struct Element {
     pub is_bookmark: bool,
     /// Everything around it is known, up to the window.
     pub is_whole: bool,
+    /// It is in a panel for files.
+    pub panel: Option<Part>,
+    /// It is the button there that gives the files to the page.
+    pub chooses: bool,
+    /// The address of the file or folder in the row at that point.
+    pub item: Option<String>,
+}
+
+/// What is chosen in a panel for files.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Picked {
+    Files(Vec<File>),
+    /// The name to save as, and the folder as the panel calls it.
+    Save(String, String),
+    /// It could not be read.
+    Unknown,
+}
+impl Picked {
+    /// `addresses`: of every chosen row. `None`: one that does not tell it.
+    pub fn of(addresses: &[Option<String>]) -> Self {
+        let files = addresses.iter().map(|a| File::of(a.as_deref()?));
+        match files.collect::<Option<Vec<_>>>() {
+            Some(mut files) if !files.is_empty() => {
+                // Beside a file, columns also have the folders it is in chosen.
+                let all = files.clone();
+                files.retain(|f| !all.iter().any(|other| f.holds(other)));
+                Picked::Files(files)
+            }
+            _ => Picked::Unknown,
+        }
+    }
 }
 
 /// Collects the addresses around something, from inside to outside.
@@ -1037,6 +1104,8 @@ pub struct Pressed {
     in_bar: bool,
     /// The focus may go elsewhere.
     leaves: bool,
+    /// In a panel for files it may give what is chosen to the page.
+    chooses: bool,
     covered: Covered,
 }
 impl Pressed {
@@ -1051,6 +1120,8 @@ impl Pressed {
             // A tab goes to a button of the suggestions, and an @ begins a keyword.
             in_bar: !text.contains('\t') && !text.trim_start().starts_with('@'),
             leaves: text.contains(['\n', '\t']),
+            // In a list a space is a key.
+            chooses: text.contains('\n') || spaced,
             covered: Covered::Always,
         }
     }
@@ -1076,6 +1147,8 @@ impl Pressed {
                     | [Command, Char('a')]
             ),
             leaves: true,
+            chooses: does != Does::Other
+                || keys.contains(&Command) && matches!(keys.last(), Some(Char('o') | Down)),
             covered,
         }
     }
@@ -1105,6 +1178,11 @@ pub fn pieces(text: &str) -> Vec<&str> {
 impl Element {
     pub fn is_address_bar(&self) -> bool {
         self.around.is_empty() && self.text.is_some() && !self.is_other
+    }
+    /// Two clicks only go into it. One with a dot may be a document that is a folder.
+    fn is_plain_folder(&self) -> bool {
+        let folder = self.item.as_deref().and_then(File::of);
+        folder.is_some_and(|f| f.parts().2 && !f.parts().1.contains('.'))
     }
     /// It is a tab or a bookmark, whose name is not told.
     fn is_private(&self) -> bool {
@@ -1149,6 +1227,20 @@ impl Spot {
     }
 }
 
+/// A click that may be done, once the user has said yes to `wish`.
+pub struct Aim {
+    pub spot: Spot,
+    element: Element,
+    pub wish: Option<Wish>,
+    twice: bool,
+}
+
+impl Aim {
+    pub fn is_in_panel(&self) -> bool {
+        self.element.panel == Some(Part::Itself)
+    }
+}
+
 /// What needs a yes in the middle of the steps.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Wish {
@@ -1159,6 +1251,8 @@ pub enum Wish {
     Return(String),
     /// A key that presses the control with this name.
     Press(String),
+    /// Whatever gives the files of a panel to the page, and to which sites.
+    Choose(Picked, Vec<String>),
 }
 pub type Asks<'a> = &'a dyn Fn(&Wish) -> Result<(), String>;
 
@@ -1206,6 +1300,10 @@ pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result
         Wish::Press(name) => (
             action_question(app, name, turkish()),
             "The user did not allow this action.",
+        ),
+        Wish::Choose(chosen, sites) => (
+            choose_question(chosen, sites, turkish()),
+            "The user did not allow this file. The window for files is still open.",
         ),
     };
     if allowed.all || allowed.hears(|| ask(&header, &message, ticket, &|| false))? {
@@ -1283,6 +1381,15 @@ pub fn allow(
         for i in opens.collect::<Vec<_>>() {
             steps[i] = Step::Open;
         }
+        if view.panel {
+            // What Return does there is only known when it comes.
+            for step in steps.iter_mut() {
+                let is_return = |k: &str| keys::parse(k).is_ok_and(|k| k == [Named::Return]);
+                if matches!(step, Step::Key(k) if is_return(k)) {
+                    *step = Step::Open;
+                }
+            }
+        }
     }
     Ok(steps)
 }
@@ -1320,6 +1427,12 @@ pub struct Web<'a> {
     pub moves: Cell<bool>,
     /// What had the keyboard when it was last decided about a key or a text.
     pub begun: RefCell<Option<Element>>,
+    /// What is chosen in the panel for files.
+    pub chosen: &'a dyn Fn() -> Picked,
+    /// What the user is asked about a panel for files with the present key.
+    pub choice: RefCell<Option<Wish>>,
+    /// The last click in a panel for files. Two quick ones may count as a double click.
+    pub clicked: Cell<Option<Instant>>,
 }
 impl Web<'_> {
     /// Whether the window shows what the user has allowed. `true`: a question is open
@@ -1458,11 +1571,91 @@ impl Web<'_> {
         Err(UNKNOWN.into())
     }
     pub fn point(&self, at: (f64, f64)) -> Result<Spot, String> {
+        self.look_at(at).map(|(spot, _)| spot)
+    }
+    fn look_at(&self, at: (f64, f64)) -> Result<(Spot, Element), String> {
         let element = self.hit(at, &(self.areas)()?)?;
-        Ok(Spot {
-            at,
-            is_private: element.is_private(),
+        let is_private = element.is_private();
+        Ok((Spot { at, is_private }, element))
+    }
+    /// Whether a click may count as the second one of a double click.
+    pub fn is_twice(&self, count: i64) -> bool {
+        const QUICK: Duration = Duration::from_secs(1);
+        let last = self.clicked.replace(Some(Instant::now()));
+        count > 1 || last.is_some_and(|last| last.elapsed() < QUICK)
+    }
+    /// The same before a click, with what the user has to be asked before.
+    pub fn aim(&self, at: (f64, f64), twice: bool) -> Result<Aim, String> {
+        let (spot, element) = self.look_at(at)?;
+        let wish = match (element.panel, element.chooses) {
+            (Some(Part::Itself), true) => Some(self.choose(None)?),
+            (Some(Part::Itself), false) if twice && !element.is_plain_folder() => {
+                Some(self.choose(Some(&element))?)
+            }
+            _ => None,
+        };
+        Ok(Aim {
+            spot,
+            element,
+            wish,
+            twice,
         })
+    }
+    /// Right before press `n` of that click.
+    pub fn is_still(&self, aim: &Aim, n: i64) -> Result<(), String> {
+        let at = aim.spot.at;
+        if aim.element.panel != Some(Part::Itself) {
+            return self.point(at).map(drop);
+        }
+        if n == 1 {
+            return self.same(&aim.wish, &self.aim(at, aim.twice)?.wish);
+        }
+        // The first press has changed what is chosen, and a longer look would make two
+        // single clicks of it.
+        let now = self.usable(|| (self.at)(at))?.ok_or(UNKNOWN)?;
+        let is_it = now.item == aim.element.item && now.chooses == aim.element.chooses;
+        is_it.then_some(()).ok_or_else(|| OTHER_FILES.into())
+    }
+    /// What the user is asked before the files of a panel go to the page. `item`: the
+    /// row that is clicked twice.
+    fn choose(&self, item: Option<&Element>) -> Result<Wish, String> {
+        let view = (self.view)();
+        let site = |address: &Option<String>| {
+            let address = address.as_deref().filter(|a| (self.pages)(Some(a)))?;
+            match shown(address) {
+                Shown::Page(Source::Site(site)) => Some(site_shown(&site)),
+                Shown::Page(Source::File(file)) => Some(file.parts().1.to_string()),
+                _ => None,
+            }
+        };
+        let sites: Option<Vec<String>> = view.pages.iter().map(site).collect();
+        let sites = sites.filter(|sites| view.is_theirs && !sites.is_empty());
+        let sites = sites.ok_or(NO_TAKER)?;
+        let chosen = (self.chosen)();
+        let chosen = match (item, chosen) {
+            (None, chosen) => chosen,
+            // Two clicks on one of several open all of them.
+            (Some(item), chosen) => match (Picked::of(std::slice::from_ref(&item.item)), chosen) {
+                (Picked::Files(one), Picked::Files(all)) if all.contains(&one[0]) => {
+                    Picked::Files(all)
+                }
+                (_, Picked::Save(..)) => Picked::Unknown,
+                (one, _) => one,
+            },
+        };
+        Ok(Wish::Choose(chosen, sites))
+    }
+    /// Before a control is pressed without a click.
+    pub fn press(&self, element: &Element) -> Result<Option<Wish>, String> {
+        let chooses = element.panel == Some(Part::Itself) && element.chooses;
+        chooses.then(|| self.choose(None)).transpose()
+    }
+    /// Before anything is sent after a yes. `wish`: what the question would be now.
+    pub fn same(&self, agreed: &Option<Wish>, wish: &Option<Wish>) -> Result<(), String> {
+        match wish == agreed {
+            true => Ok(()),
+            false => Err(OTHER_FILES.into()),
+        }
     }
     /// The same for all points of a stroke. Asking for what is there takes long, so
     /// that is done only where the button is pressed and released. `stays`: it is
@@ -1574,8 +1767,12 @@ impl Web<'_> {
     }
     fn decide(&self, key: Pressed) -> Result<(Element, Option<Wish>), String> {
         self.filled.text.take();
+        self.choice.take();
         let mut element = self.focused()?;
         self.may_take(&element, key)?;
+        if element.panel.is_some() {
+            return self.decide_in_panel(element, key);
+        }
         if key.does == Does::Other {
             self.moves.set(self.moves.get() || key.leaves);
             return Ok((element, None));
@@ -1631,10 +1828,39 @@ impl Web<'_> {
         };
         Ok((element, wish))
     }
+    /// The same in a panel for files.
+    fn decide_in_panel(
+        &self,
+        element: Element,
+        key: Pressed,
+    ) -> Result<(Element, Option<Wish>), String> {
+        self.moves.set(true);
+        let writes = key.does == Does::Space && element.text.is_some();
+        if !key.chooses || writes {
+            return Ok((element, None));
+        }
+        // A sheet has the keyboard for a moment longer than it takes keys, and then
+        // Return would go to the panel.
+        for _ in 0..10 {
+            sleep(Duration::from_millis(40));
+            if !self.focused()?.is(&element) {
+                return Err(MOVED_FOCUS.into());
+            }
+        }
+        if element.panel == Some(Part::Sheet) {
+            return Ok((element, None));
+        }
+        let wish = self.choose(None)?;
+        self.choice.replace(Some(wish.clone()));
+        Ok((element, Some(wish)))
+    }
     /// Whether this text goes on into a field.
     pub fn writes(&self, text: &str) -> Result<(), String> {
         self.filled.text.take();
         let element = self.focused()?;
+        if element.panel.is_some() && text.contains('\n') {
+            return Err(NO_BREAK.into());
+        }
         if element.text.is_none() {
             return Err(MOVED_FOCUS.into());
         }
@@ -1659,9 +1885,12 @@ impl Web<'_> {
     }
     /// Right before the key is sent. The answer of the user was for `expected`.
     pub fn still(&self, expected: &Element) -> Result<(), String> {
-        match self.focused()?.is(expected) {
-            true => Ok(()),
-            false => Err(MOVED_FOCUS.into()),
+        if !self.focused()?.is(expected) {
+            return Err(MOVED_FOCUS.into());
+        }
+        match self.choice.take() {
+            agreed @ Some(_) => self.same(&agreed, &Some(self.choose(None)?)),
+            None => Ok(()),
         }
     }
 }
@@ -1758,6 +1987,9 @@ mod tests {
                 focus,
                 at: &|_| focus(),
                 areas: &|| Ok(areas.clone()),
+                chosen: &|| CHOSEN.with_borrow(Clone::clone),
+                choice: RefCell::default(),
+                clicked: Cell::default(),
                 behind: false,
                 typed: Cell::new(false),
                 unasked: Cell::new(false),
@@ -1770,7 +2002,7 @@ mod tests {
     fn showing(address: &str) -> View {
         View {
             pages: some(&[address]),
-            asks: false,
+            ..View::default()
         }
     }
     /// A page that was looked through.
@@ -1838,6 +2070,8 @@ mod tests {
         outer: Option<Box<Fake>>,
     }
     thread_local! {
+        /// In the panel for files.
+        static CHOSEN: RefCell<Picked> = const { RefCell::new(Picked::Unknown) };
         /// Whose children and place were asked for.
         static ASKED: RefCell<Vec<(&'static str, &'static str)>> = const { RefCell::new(vec![]) };
     }
@@ -1871,6 +2105,9 @@ mod tests {
         }
         fn outer(&self) -> Option<Self> {
             self.outer.as_deref().cloned()
+        }
+        fn is_default_in(&self, _: &Self) -> bool {
+            self.identifier == "OKButton"
         }
     }
     fn node(role: &'static str, name: &'static str, inner: Vec<Fake>) -> Fake {
@@ -2404,7 +2641,7 @@ mod tests {
                     1 => View::default(),
                     2 => View {
                         pages: vec![None],
-                        asks: false,
+                        ..View::default()
                     },
                     3 => showing("about:blank"),
                     _ => showing(SHOP),
@@ -2413,6 +2650,9 @@ mod tests {
             focus: &|| None,
             at: &|_| None,
             areas: &|| Ok(all()),
+            chosen: &|| Picked::Unknown,
+            choice: RefCell::default(),
+            clicked: Cell::default(),
             behind: false,
             typed: Cell::new(false),
             unasked: Cell::new(false),
@@ -3313,6 +3553,9 @@ mod tests {
                     })
                 },
                 areas: &|| Ok(areas.clone()),
+                chosen: &|| CHOSEN.with_borrow(Clone::clone),
+                choice: RefCell::default(),
+                clicked: Cell::default(),
                 behind: false,
                 typed: Cell::new(false),
                 unasked: Cell::new(false),
@@ -3374,6 +3617,8 @@ mod tests {
             let web = Web {
                 areas: &areas,
                 filled: Filled::default(),
+                choice: RefCell::default(),
+                clicked: Cell::default(),
                 typed: Cell::new(false),
                 unasked: Cell::new(false),
                 moves: Cell::new(true),
@@ -3572,6 +3817,9 @@ mod tests {
                 focus: &|| Some(bar.clone()),
                 at: &|_| None,
                 areas: &|| Ok(all()),
+                chosen: &|| Picked::Unknown,
+                choice: RefCell::default(),
+                clicked: Cell::default(),
                 behind,
                 typed: Cell::new(false),
                 unasked: Cell::new(false),
@@ -3738,7 +3986,10 @@ mod tests {
             let view = over(folder());
             assert!(!view.asks, "{identifier}");
             assert_eq!(view.pages, some(&[SHOP]));
-            assert!(is_of_panel(&folder(), Some(&panel(identifier))));
+            assert_eq!(
+                part_of_panel(&folder(), Some(&panel(identifier))),
+                Some(Part::Sheet)
+            );
             // Such as whether a file is to be replaced.
             let replace = sheet(vec![button(), button()]);
             assert!(over(replace).asks, "{identifier}");
@@ -3749,7 +4000,10 @@ mod tests {
         }
         // Over the browser itself a field makes no difference.
         assert!(view_of(folder(), Some(browser()), vec![], || None).asks);
-        assert!(!is_of_panel(&folder(), Some(&browser())) && !is_of_panel(&folder(), None));
+        assert_eq!(
+            part_of_panel(&folder(), Some(&browser())).or(part_of_panel(&folder(), None)),
+            None
+        );
     }
 
     /// What is described when these stand in each other, from inside to outside.
@@ -4488,7 +4742,7 @@ mod tests {
         let started = Instant::now();
         let unknown = View {
             pages: vec![None],
-            asks: false,
+            ..View::default()
         };
         for view in [
             View::default(),
@@ -4501,5 +4755,410 @@ mod tests {
         assert!(started.elapsed() < LOADS);
         let (result, loads) = before(&showing(BANK));
         assert!(result.unwrap_err().contains("https://bank.example") && !loads);
+    }
+
+    // ------------------------------------------------------ panels for files
+
+    const LETTER: &str = "file:///Users/ada/My%20files/letter.txt";
+    const FOLDER: &str = "file:///Users/ada/My%20files/";
+    fn files(addresses: &[&str]) -> Picked {
+        Picked::of(&some(addresses))
+    }
+    fn choose(picked: Picked) {
+        CHOSEN.set(picked);
+    }
+    fn over(address: &str) -> View {
+        View {
+            panel: true,
+            is_theirs: true,
+            ..showing(address)
+        }
+    }
+    fn in_panel(part: Part, role: &str, name: &str) -> Element {
+        Element {
+            panel: Some(part),
+            ..control(role, name, &[])
+        }
+    }
+    fn row(address: &str) -> Element {
+        Element {
+            item: Some(address.into()),
+            ..in_panel(Part::Itself, "AXTextField", "")
+        }
+    }
+    fn list() -> Element {
+        in_panel(Part::Itself, "AXOutline", "")
+    }
+    fn open_button() -> Element {
+        Element {
+            chooses: true,
+            ..in_panel(Part::Itself, "AXButton", "Aç")
+        }
+    }
+    const AT: (f64, f64) = (5.0, 5.0);
+    /// Clicks as `hands` does. The answer is how many presses were sent.
+    fn click(web: &Web, count: i64) -> Result<i64, String> {
+        let aim = web.aim(AT, web.is_twice(count))?;
+        if let Some(wish) = &aim.wish {
+            (web.asks)(wish)?;
+        }
+        (1..=count).try_for_each(|n| web.is_still(&aim, n))?;
+        Ok(count)
+    }
+
+    #[test]
+    fn a_key_that_gives_a_file_to_a_site_is_asked_for() {
+        const ASKED: [&str; 11] = [
+            "return",
+            "enter",
+            "cmd+return",
+            "shift+enter",
+            "ctrl+m",
+            "ctrl+j",
+            "ctrl+o",
+            "cmd+o",
+            "cmd+down",
+            "cmd+shift+down",
+            "space",
+        ];
+        choose(files(&[LETTER]));
+        let user = User::new(|| false);
+        user.allowed
+            .borrow_mut()
+            .sites
+            .insert(Site::of(SHOP).unwrap());
+        for focus in [
+            list(),
+            open_button(),
+            in_panel(Part::Itself, "AXButton", ""),
+        ] {
+            user.with(&over(SHOP), &focus, |web| {
+                for combo in ASKED {
+                    let before = user.asked().len();
+                    let error = send(web, key(combo)).unwrap_err();
+                    assert!(
+                        error.contains("did not allow this file"),
+                        "{combo}: {error}"
+                    );
+                    let asked = user.asked().split_off(before);
+                    assert_eq!(asked.len(), 1, "{combo}");
+                    for part in ["letter.txt", "/Users/ada/My files/", "https://shop.example"] {
+                        assert!(asked[0].contains(part), "{combo}: {asked:?}");
+                    }
+                }
+                assert!(send(web, Pressed::of_text("\n")).is_err());
+                let before = user.asked().len();
+                for combo in [
+                    "down",
+                    "tab",
+                    "escape",
+                    "cmd+a",
+                    "cmd+shift+g",
+                    "cmd+up",
+                    "x",
+                ] {
+                    assert_eq!(send(web, key(combo)), Ok(()), "{combo}");
+                }
+                assert_eq!(user.asked().len(), before);
+            });
+        }
+        // Also when the Return was left out of the question before the steps, or covered.
+        user.with(&over(SHOP), &list(), |web| {
+            web.before(&Step::Open).unwrap();
+            assert!(send(web, key("return")).is_err());
+            web.typed.set(true);
+            assert!(send(web, key("return")).is_err());
+        });
+        // A space in the field for the name is one.
+        let field = Element {
+            text: Some("a".into()),
+            ..in_panel(Part::Itself, "AXTextField", "Save As:")
+        };
+        user.with(&over(SHOP), &field, |web| {
+            assert_eq!(send(web, Pressed::of_text("my letter")), Ok(()));
+            assert!(send(web, key("return")).is_err());
+            assert_eq!(web.writes("a\n").unwrap_err(), NO_BREAK);
+        });
+    }
+
+    #[test]
+    fn return_in_the_sheet_that_goes_to_a_folder_asks_nothing() {
+        choose(files(&[LETTER]));
+        let user = User::new(|| false);
+        user.allowed
+            .borrow_mut()
+            .sites
+            .insert(Site::of(SHOP).unwrap());
+        let field = Element {
+            text: Some("/Users/ada".into()),
+            ..in_panel(Part::Sheet, "AXTextField", "")
+        };
+        user.with(&over(SHOP), &field, |web| {
+            web.before(&Step::Open).unwrap();
+            assert_eq!(send(web, key("return")), Ok(()));
+        });
+        assert!(user.asked().is_empty());
+        // While it closes, the next one would go to the panel.
+        let looks = Cell::new(0);
+        let focus = || {
+            looks.set(looks.get() + 1);
+            Some(if looks.get() < 6 {
+                field.clone()
+            } else {
+                list()
+            })
+        };
+        user.within(&|| over(SHOP), &focus, &all(), |web| {
+            assert_eq!(send(web, key("return")).unwrap_err(), MOVED_FOCUS);
+        });
+    }
+
+    #[test]
+    fn another_file_after_the_yes_goes_nowhere() {
+        for by_key in [true, false] {
+            choose(files(&[LETTER]));
+            let user = User::that_may(SHOP);
+            let focus = match by_key {
+                true => list(),
+                false => open_button(),
+            };
+            let asks = |wish: &Wish| {
+                user.grant(wish)?;
+                choose(files(&[LETTER, PAPER]));
+                Ok(())
+            };
+            user.with(&over(SHOP), &focus, |web| {
+                let web = Web {
+                    asks: &asks,
+                    view: web.view,
+                    focus: web.focus,
+                    at: web.at,
+                    areas: web.areas,
+                    chosen: web.chosen,
+                    choice: RefCell::default(),
+                    clicked: Cell::default(),
+                    filled: Filled::default(),
+                    typed: Cell::new(false),
+                    unasked: Cell::new(false),
+                    moves: Cell::new(true),
+                    begun: RefCell::default(),
+                    ..*web
+                };
+                let error = match by_key {
+                    true => send(&web, key("return")).unwrap_err(),
+                    false => click(&web, 1).unwrap_err(),
+                };
+                assert_eq!(error, OTHER_FILES);
+                // By name.
+                choose(files(&[LETTER]));
+                let agreed = web.press(&open_button()).unwrap();
+                asks(agreed.as_ref().unwrap()).unwrap();
+                let now = web.press(&open_button()).unwrap();
+                assert_eq!(web.same(&agreed, &now).unwrap_err(), OTHER_FILES);
+            });
+        }
+    }
+
+    #[test]
+    fn a_click_that_gives_a_file_to_a_site_is_asked_for() {
+        let asked_for = |element: Element, count: i64, picked: Picked| {
+            choose(picked);
+            let user = User::that_may(SHOP);
+            user.with(&over(SHOP), &element, |web| {
+                assert_eq!(click(web, count), Ok(count));
+            });
+            user.asked()
+        };
+        let one = || files(&[PAPER]);
+        // The button takes what is chosen, two clicks what they hit.
+        assert!(asked_for(open_button(), 1, one())[0].contains("paper.pdf"));
+        let twice = asked_for(row(LETTER), 2, one());
+        assert!(twice[0].contains("letter.txt") && !twice[0].contains("paper.pdf"));
+        let several = asked_for(row(LETTER), 2, files(&[LETTER, PAPER]));
+        assert!(several[0].contains("letter.txt") && several[0].contains("paper.pdf"));
+        // Something in the list that does not tell what it is.
+        assert!(
+            asked_for(list(), 2, one())[0].contains("could not be read")
+                || asked_for(list(), 2, one())[0].contains("okunamadı")
+        );
+        // A folder is only opened, but a document may be one as well.
+        assert!(asked_for(row(FOLDER), 2, one()).is_empty());
+        assert_eq!(
+            asked_for(row("file:///Users/ada/Trip.pages/"), 2, one()).len(),
+            1
+        );
+        assert!(asked_for(row(LETTER), 1, one()).is_empty());
+        let cancel = in_panel(Part::Itself, "AXButton", "Cancel");
+        assert!(asked_for(cancel, 1, one()).is_empty());
+
+        // Two single ones may count as a double click.
+        let user = User::new(|| false);
+        user.allowed
+            .borrow_mut()
+            .sites
+            .insert(Site::of(SHOP).unwrap());
+        user.with(&over(SHOP), &row(LETTER), |web| {
+            assert_eq!(click(web, 1), Ok(1));
+            assert!(click(web, 1).unwrap_err().contains("did not allow"));
+            assert!(click(web, 2).unwrap_err().contains("did not allow"));
+        });
+        drop(user);
+        // The list has moved below the pointer.
+        let user = User::that_may(SHOP);
+        let looks = Cell::new(0);
+        let focus = || {
+            looks.set(looks.get() + 1);
+            Some(row(if looks.get() < 5 { FOLDER } else { LETTER }))
+        };
+        user.within(&|| over(SHOP), &focus, &all(), |web| {
+            assert_eq!(click(web, 2).unwrap_err(), OTHER_FILES);
+        });
+        assert!(user.asked().is_empty());
+    }
+
+    #[test]
+    fn no_file_goes_to_a_site_that_is_not_known_or_not_allowed() {
+        choose(files(&[LETTER]));
+        let user = User::that_may(SHOP);
+        let loose = View {
+            is_theirs: false,
+            ..over(SHOP)
+        };
+        for (view, error) in [
+            (loose, NO_TAKER),
+            (over("chrome://new-tab-page/"), NO_TAKER),
+            (over(BANK), "The page is now on https://bank.example."),
+            (over("chrome-extension://abc/page.html"), NO_PAGE),
+        ] {
+            user.with(&view, &open_button(), |web| {
+                for result in [send(web, key("return")).err(), click(web, 1).err()] {
+                    assert!(result.unwrap().starts_with(error), "{view:?}");
+                }
+            });
+        }
+        user.with(&over("chrome://new-tab-page/"), &open_button(), |web| {
+            assert_eq!(web.press(&open_button()).unwrap_err(), NO_TAKER);
+        });
+        assert!(user.asked().is_empty());
+        drop(user);
+        // "Allow everything" covers it.
+        let user = User::new(|| panic!("asked"));
+        user.allowed.borrow_mut().all = true;
+        user.with(&over(SHOP), &open_button(), |web| {
+            assert_eq!(send(web, key("return")), Ok(()));
+            assert_eq!(click(web, 1), Ok(1));
+        });
+    }
+
+    #[test]
+    fn only_a_panel_of_macos_is_one() {
+        let within = |outer: Fake, inner: Fake| Fake {
+            outer: Some(Box::new(outer)),
+            ..inner
+        };
+        let named = |identifier, role| Fake {
+            identifier,
+            ..node(role, "", vec![])
+        };
+        let ok = || named("OKButton", "AXButton");
+        let panel = || within(window(vec![]), named("open-panel", "AXSheet"));
+        let found = describe(within(panel(), ok()), true);
+        assert_eq!((found.panel, found.chooses), (Some(Part::Itself), true));
+        let list = within(panel(), node("AXList", "", vec![]));
+        assert!(!describe(list, true).in_list);
+
+        // Whatever a page draws, and a window of an extension with the same name.
+        let web = || within(window(vec![]), page(SHOP, vec![]));
+        let titled = Fake {
+            name: "open-panel",
+            subrole: STANDARD,
+            ..node("AXWindow", "", vec![])
+        };
+        for around in [
+            within(web(), named("open-panel", "AXGroup")),
+            within(web(), named("open-panel", "AXSheet")),
+            titled,
+            window(vec![]),
+        ] {
+            let found = describe(within(around, ok()), true);
+            assert_eq!((found.panel, found.chooses), (None, false));
+        }
+    }
+
+    #[test]
+    fn the_window_that_goes_to_a_folder_belongs_to_the_panel() {
+        let go = |inner| Fake {
+            identifier: "GoToWindow",
+            ..node("AXWindow", "", inner)
+        };
+        let field = || node("AXTextField", "", vec![]);
+        assert_eq!(part_of_panel(&go(vec![field()]), None), Some(Part::Sheet));
+        assert_eq!(part_of_panel(&go(vec![]), None), None);
+        // One that a page draws.
+        let web = page(SHOP, vec![]);
+        assert_eq!(part_of_panel(&go(vec![field()]), Some(&web)), None);
+    }
+
+    #[test]
+    fn a_panel_with_many_files_does_not_hide_the_page_behind_it() {
+        let panel = Fake {
+            identifier: "open-panel",
+            ..node("AXSheet", "", vec![node("AXRow", "", vec![]); 2000])
+        };
+        let mut browser = window(vec![page(SHOP, vec![])]);
+        browser.inner.push(panel.clone());
+        let view = view_of(panel.clone(), Some(browser), vec![], || None);
+        assert_eq!(view.pages, some(&[SHOP]));
+        assert!(view.panel && view.is_theirs && !view.asks);
+        // One that is no sheet may belong to any window.
+        let browser = || window(vec![page(SHOP, vec![])]);
+        let alone = Fake {
+            role: "AXWindow",
+            subrole: STANDARD,
+            ..panel
+        };
+        let view = view_of(alone, None, vec![], || Some(browser()));
+        assert!(view.panel && !view.is_theirs);
+        assert!(!survey_all(vec![browser()]).panel);
+    }
+
+    #[test]
+    fn what_is_chosen_is_read_from_the_rows() {
+        let parts = |picked: Picked| match picked {
+            Picked::Files(files) => files.iter().map(|f| f.parts().1.to_string()).collect(),
+            _ => vec![],
+        };
+        assert_eq!(parts(files(&[LETTER, PAPER])), ["letter.txt", "paper.pdf"]);
+        // The columns before that of the file.
+        assert_eq!(
+            parts(files(&["file:///Users/", FOLDER, LETTER])),
+            ["letter.txt"]
+        );
+        assert_eq!(files(&[]), Picked::Unknown);
+        assert_eq!(files(&["https://shop.example/a"]), Picked::Unknown);
+        assert_eq!(Picked::of(&[Some(LETTER.into()), None]), Picked::Unknown);
+    }
+
+    #[test]
+    fn return_in_a_panel_is_left_out_of_the_question_before() {
+        let user = User::that_may(SHOP);
+        let steps = || {
+            steps(
+                json!([{"key": "cmd+shift+g"}, {"type": "/tmp"}, {"key": "return"}, {"key": "cmd+return"}]),
+            )
+        };
+        let marked = |view: &View| {
+            let mut allowed = user.allowed.borrow_mut();
+            let steps = allow(&mut allowed, &user.ask, CHROME, view, Some(steps()), |_| {
+                false
+            });
+            let steps = steps.unwrap().unwrap();
+            steps
+                .iter()
+                .map(|s| matches!(s, Step::Open))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&over(SHOP)), [false, false, true, false]);
+        assert_eq!(marked(&showing(SHOP)), [false; 4]);
     }
 }

@@ -8,6 +8,7 @@ use super::{
     leaving::Stay,
     page::{describe, Page},
     sites::{site_shown, web, Allowed, File, Site},
+    window::Picked,
 };
 use crate::{
     direct,
@@ -324,6 +325,65 @@ pub(super) fn return_question(app: &str, name: &str, turkish: bool) -> (String, 
         (false, false) => format!("press return in “{name}”"),
     };
     (action_header(app, turkish), message)
+}
+/// What is chosen in a panel for files is about to go to the page of a site.
+pub(super) fn choose_question(
+    chosen: &Picked,
+    sites: &[String],
+    turkish: bool,
+) -> (String, String) {
+    const MOST: usize = 10;
+    const LONGEST: usize = 600;
+    let sites = quoted(&sites.join(", "), 300);
+    let is_save = matches!(chosen, Picked::Save(..));
+    let header = match (is_save, turkish) {
+        (false, true) => format!("Yapay zekâ “{sites}” sitesine dosya versin mi?"),
+        (false, false) => format!("Let the AI agent give a file to “{sites}”?"),
+        (true, true) => format!("Yapay zekâ “{sites}” sitesinden kaydetsin mi?"),
+        (true, false) => format!("Let the AI agent save from “{sites}”?"),
+    };
+    let message = match (chosen, turkish) {
+        (Picked::Files(files), _) => {
+            let one = |file: &File| {
+                let (folder, name, is_folder) = file.parts();
+                let cut = left_out(folder, LONGEST, turkish);
+                let whole = match (is_folder, turkish) {
+                    (false, _) => "",
+                    (true, true) => " (klasör, içindeki her şeyle)",
+                    (true, false) => " (folder, with all that is in it)",
+                };
+                let folder = quoted(folder, LONGEST);
+                format!("“{}”{whole}\n{folder}{cut}", quoted(name, 255))
+            };
+            let mut lines: Vec<String> = files.iter().take(MOST).map(one).collect();
+            lines.extend(match (files.len().saturating_sub(MOST), turkish) {
+                (0, _) => None,
+                (more, true) => Some(format!("ve {more} dosya daha")),
+                (more, false) => Some(format!("and {more} more files")),
+            });
+            let begin = if turkish { "Seçili olan:" } else { "Picked now:" };
+            format!("{begin}\n{}", lines.join("\n"))
+        }
+        (Picked::Save(name, folder), true) => format!(
+            "“{}” adıyla “{}” içine kaydedilecek.",
+            quoted(name, 255),
+            quoted(folder, 255)
+        ),
+        (Picked::Save(name, folder), false) => format!(
+            "Save as “{}” in “{}”.",
+            quoted(name, 255),
+            quoted(folder, 255)
+        ),
+        (Picked::Unknown, true) => {
+            "Dosya penceresinde neyin seçili olduğu okunamadı. Emin değilsen önce pencereye bak."
+                .into()
+        }
+        (Picked::Unknown, false) => {
+            "What is chosen in the window for files could not be read. If in doubt, look there first."
+                .into()
+        }
+    };
+    (header, message)
 }
 pub fn action_header(app: &str, turkish: bool) -> String {
     match turkish {
@@ -2359,6 +2419,34 @@ pub mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn the_question_about_a_file_names_it_and_the_site() {
+        let sites = ["https://shop.example".to_string()];
+        let one = |n: usize| File::of(&format!("file:///Users/ada/paper{n}.pdf")).unwrap();
+        let ask = |picked: &Picked, turkish| {
+            let (header, message) = choose_question(picked, &sites, turkish);
+            assert!(header.contains("“https://shop.example”"));
+            message
+        };
+        let many = Picked::Files((1..=12).map(one).collect());
+        for (turkish, more) in [(true, "ve 2 dosya daha"), (false, "and 2 more files")] {
+            let message = ask(&Picked::Files(vec![one(1)]), turkish);
+            assert!(message.contains("“paper1.pdf”\n/Users/ada/"), "{message}");
+            let message = ask(&many, turkish);
+            assert!(
+                message.contains("paper10.pdf") && message.ends_with(more),
+                "{message}"
+            );
+            let folder = File::of("file:///Users/ada/Trip/").unwrap();
+            assert!(ask(&Picked::Files(vec![folder]), turkish).contains("“Trip” ("));
+            let save = Picked::Save("a\nb.html".into(), "Desktop".into());
+            let message = ask(&save, turkish);
+            assert!(message.contains("“a b.html”") && message.contains("“Desktop”"));
+        }
+        assert!(ask(&Picked::Unknown, false).contains("could not be read"));
+        assert!(ask(&Picked::Unknown, true).contains("okunamadı"));
     }
 
     #[test]

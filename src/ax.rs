@@ -1,7 +1,7 @@
 //! macOS Accessibility: reading a window and pressing its controls without
 //! moving the pointer. Derived from OpenDive.
 use crate::{
-    chrome::window::{self, Areas, Element, Filter, Node, View, Within},
+    chrome::window::{self, Areas, Element, Filter, Node, Part, Picked, View, Within},
     direct,
     hands::Pages,
     owners::{self, Owner, Seen},
@@ -73,6 +73,7 @@ extern "C" {
     fn CFBooleanGetValue(value: Ref) -> u8;
     fn CFURLGetTypeID() -> usize;
     fn CFURLGetString(url: Ref) -> Ref;
+    fn CFURLCreateFilePathURL(allocator: Ref, url: Ref, error: *mut Ref) -> Ref;
     fn CFBooleanGetTypeID() -> usize;
     fn CFGetTypeID(value: Ref) -> usize;
     fn CFEqual(a: Ref, b: Ref) -> u8;
@@ -111,6 +112,14 @@ impl Cf {
     }
     fn string(&self, attribute: &str) -> Option<String> {
         self.get(attribute)?.to_text()
+    }
+    /// The address of a file by its folders. Measured: a panel for files tells it by a
+    /// number, as in `file:///.file/id=1.2`.
+    fn to_file_address(&self) -> Option<String> {
+        let is_url = unsafe { self.is(CFURLGetTypeID()) };
+        let path =
+            is_url.then(|| unsafe { CFURLCreateFilePathURL(ptr::null(), self.0, ptr::null_mut()) });
+        Cf::owned(path?)?.to_text()
     }
     /// What a text or an address holds.
     fn to_text(&self) -> Option<String> {
@@ -300,6 +309,11 @@ impl Node for Cf {
     }
     fn outer(&self) -> Option<Self> {
         self.get("AXParent")
+    }
+    fn is_default_in(&self, window: &Self) -> bool {
+        // Measured: a panel for files does not tell its default button.
+        let is_it = |b: Cf| unsafe { CFEqual(b.0, self.0) } != 0;
+        self.identifier() == "OKButton" || window.get("AXDefaultButton").is_some_and(is_it)
     }
 }
 
@@ -511,6 +525,7 @@ pub fn inside(pid: i32, number: Option<u32>, x: f64, y: f64) -> Option<Control> 
     if with_choice(Some(pid), |_| ()).is_some() && window_around(&element) != number {
         return None;
     }
+    let element = within_panel(element, x, y);
     let role = role_name(&element.string("AXRole")?).unwrap_or("Other");
     Some(Control {
         role,
@@ -1724,8 +1739,112 @@ fn sheet_parent<N: Node>(window: &N) -> Option<N> {
     let is_sheet = window.role() == "AXSheet";
     is_sheet.then(|| window.outer()).flatten()
 }
-fn is_of_panel(window: &impl Node) -> bool {
-    window::is_of_panel(window, sheet_parent(window).as_ref())
+fn part_of_panel(window: &impl Node) -> Option<Part> {
+    window::part_of_panel(window, sheet_parent(window).as_ref())
+}
+/// Measured: at every point of a panel for files Accessibility only finds the panel
+/// itself. This goes on to the innermost element there.
+fn within_panel(found: Cf, x: f64, y: f64) -> Cf {
+    if !is_window(&found.role()) || part_of_panel(&found).is_none() {
+        return found;
+    }
+    let mut at = found;
+    for _ in 0..30 {
+        let inner = match &*at.role() {
+            "AXOutline" | "AXTable" => at.elements("AXVisibleRows"),
+            _ => at.children(),
+        };
+        // Measured: the part with the files says that it reaches below the one at the
+        // side.
+        let inner = inner.into_iter().filter_map(|c| {
+            let rect = c.rect().filter(|r| r.contains((x, y)))?;
+            Some((rect.w * rect.h, c))
+        });
+        match inner.min_by(|a, b| a.0.total_cmp(&b.0)) {
+            Some((_, next)) => at = next,
+            None => break,
+        }
+    }
+    at
+}
+/// The row of a file or folder around something in a panel.
+fn row_around(node: &Cf) -> Option<Cf> {
+    let mut at = node.again();
+    for _ in 0..8 {
+        match &*at.role() {
+            "AXRow" => return Some(at),
+            role if is_window(role) => return None,
+            _ => at = at.get("AXParent")?,
+        }
+    }
+    None
+}
+/// What tells the address in such a row, and that.
+fn item_within(row: &Cf) -> Option<(Cf, String)> {
+    let mut queue = VecDeque::from([row.again()]);
+    for _ in 0..12 {
+        let node = queue.pop_front()?;
+        if let Some(address) = node.get("AXURL") {
+            return Some((node, address.to_file_address()?));
+        }
+        queue.extend(node.children());
+    }
+    None
+}
+/// Does in a panel for files what clicks there would. Measured: input does not reach a
+/// panel behind other windows, but Accessibility selects, presses and opens there. Its
+/// answers say nothing, as the panel may be gone before it can give them.
+pub fn act_in_panel(pid: i32, at: (f64, f64), count: i64) -> bool {
+    let Some(control) = inside(pid, window_number(pid), at.0, at.1) else {
+        return false;
+    };
+    let perform = |node: &Cf, action: &str| {
+        let action = Cf::text(action);
+        let sent = action.map(|a| unsafe { AXUIElementPerformAction(node.0, a.0) });
+        sent.is_some()
+    };
+    match (control.role, count) {
+        ("Button", _) => control.enabled && perform(&control.element, "AXPress"),
+        (_, 1) => select_row(pid, at.0, at.1),
+        _ => row_around(&control.element)
+            .and_then(|row| item_within(&row))
+            .is_some_and(|(item, _)| perform(&item, "AXOpen")),
+    }
+}
+/// What is chosen in the panel for files in front.
+pub fn chosen_files(pid: i32) -> Picked {
+    let panel = application(pid).and_then(|app| front_window(&app));
+    let Some(panel) = panel.filter(window::is_panel) else {
+        return Picked::Unknown;
+    };
+    let is_save = panel.identifier() == "save-panel";
+    let (mut addresses, mut name, mut folder) = (Vec::new(), None, None);
+    let mut queue = VecDeque::from([panel]);
+    for _ in 0..600 {
+        let Some(node) = queue.pop_front() else {
+            return match (is_save, name.zip(folder)) {
+                (false, _) => Picked::of(&addresses),
+                (true, Some((name, folder))) => Picked::Save(name, folder),
+                (true, None) => Picked::Unknown,
+            };
+        };
+        let role = node.role();
+        match (&*role, &*node.identifier()) {
+            ("AXTextField", "saveAsNameTextField") => name = Some(node.text()),
+            ("AXPopUpButton", "where popup") => folder = Some(node.text()),
+            // The one at the side is no list of files.
+            ("AXOutline", id) if id != "ListView" => {}
+            ("AXOutline" | "AXTable" | "AXList" | "AXGrid" | "AXCollection", _) => {
+                let mut chosen = node.elements("AXSelectedRows");
+                if chosen.is_empty() {
+                    chosen = node.elements("AXSelectedChildren");
+                }
+                addresses.extend(chosen.iter().map(|row| Some(item_within(row)?.1)));
+            }
+            _ => queue.extend(node.children()),
+        }
+    }
+    Picked::Unknown
 }
 /// Whether the nearest window around something is a panel for files, see `describe`.
 fn in_panel(node: &Cf) -> bool {
@@ -1733,7 +1852,7 @@ fn in_panel(node: &Cf) -> bool {
     for _ in 0..DEEPEST {
         let Some(node) = at else { break };
         if is_window(&node.role()) {
-            return is_of_panel(&node);
+            return part_of_panel(&node).is_some();
         }
         at = node.get("AXParent");
     }
@@ -1763,6 +1882,7 @@ pub fn describe<N: Node>(node: N, places: bool) -> Element {
         ..Element::default()
     };
     let mut around = window::Around::default();
+    let first = node.clone();
     let mut at = Some(node);
     for _ in 0..DEEPEST {
         let Some(node) = at else { break };
@@ -1785,7 +1905,13 @@ pub fn describe<N: Node>(node: N, places: bool) -> Element {
             }
             role if is_window(role) => {
                 element.is_whole = true;
-                in_panel = is_text && around.is_empty() && is_of_panel(&node);
+                // What a page draws as one is in a page.
+                element.panel = around.is_empty().then(|| part_of_panel(&node)).flatten();
+                in_panel = is_text && element.panel.is_some();
+                element.in_list &= element.panel.is_none();
+                element.chooses = element.panel == Some(Part::Itself)
+                    && element.role == "AXButton"
+                    && first.is_default_in(&node);
                 break;
             }
             _ => {}
@@ -1808,12 +1934,22 @@ pub fn element_at(pid: i32, number: Option<u32>, x: f64, y: f64) -> Option<Eleme
     let mut out = ptr::null();
     let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut out) };
     let node = (err == OK).then(|| Cf::owned(out)).flatten()?;
-    (window_around(&node) == number).then(|| describe(node, true))
+    if window_around(&node) != number {
+        return None;
+    }
+    let node = within_panel(node, x, y);
+    let mut element = describe(node.again(), true);
+    if element.panel.is_some() {
+        element.item = row_around(&node).and_then(|row| Some(item_within(&row)?.1));
+    }
+    Some(element)
 }
 
 /// Whether a name surely means the address bar of the window. It looks into no page.
 pub fn means_bar(pid: i32, name: &str) -> bool {
     let window = application(pid).and_then(|app| front_window(&app));
+    // A panel for files has none, but may list many files as fields.
+    let window = window.filter(|w| part_of_panel(w).is_none());
     let mut queue: VecDeque<Cf> = window.into_iter().collect();
     let mut fields = Vec::new();
     // As much as `page_view` looks through.
@@ -1835,6 +1971,13 @@ pub fn means_bar(pid: i32, name: &str) -> bool {
 pub fn page_areas(pid: i32, pages: Pages, closed: bool) -> Result<Areas, String> {
     let window = application(pid).and_then(|app| front_window(&app));
     let window = window.ok_or_else(|| no_window(pid))?;
+    if part_of_panel(&window).is_some() {
+        // There is no page in it.
+        return Ok(Areas {
+            is_all: true,
+            ..Areas::default()
+        });
+    }
     Areas::of(window, pages, closed, Duration::from_millis(1500))
 }
 
@@ -1866,6 +2009,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
     let mut title = window.string("AXTitle").unwrap_or_default();
     if let Some(filter) = &mut filter {
         filter.needs_page = window::needs_page(&window);
+        filter.in_panel = part_of_panel(&window).is_some();
     }
     let (mut tabs, mut own_texts) = (Vec::new(), Vec::new());
     let started = Instant::now();
@@ -1957,6 +2101,16 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
                 name = window::BOOKMARK.into();
             } else if hides && role == "RadioButton" && !name.is_empty() {
                 tabs.push(std::mem::replace(&mut name, window::HIDDEN.into()));
+            }
+            if hides && role == "TextField" && name.is_empty() {
+                // The files of a panel are fields, as they can be renamed elsewhere.
+                let is_file = filter.as_ref().is_some_and(|f| f.in_panel);
+                if let Some(file) = node.filled("AXFilename").filter(|_| is_file) {
+                    own_texts.push(texts.len());
+                    texts.push((visible(&file), node.rect()));
+                    text_elements.push(node);
+                    continue;
+                }
             }
             controls.push(Control {
                 role,
