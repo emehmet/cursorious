@@ -375,13 +375,17 @@ fn describe(pid: i32, window: &Window, positions: bool, started: Instant) -> Val
     let controls: Vec<Value> = window
         .controls
         .iter()
+        .zip(numbers(&kinds(&window.controls)))
         // The toolbars of a spreadsheet would hide the sheet.
-        .filter(|c| window.cells.is_empty() || !c.tool)
-        .filter(|c| {
+        .filter(|(c, _)| window.cells.is_empty() || !c.tool)
+        .filter(|(c, _)| {
             positions || !c.name.is_empty() || c.value.as_ref().is_some_and(|v| !v.is_empty())
         })
-        .map(|c| {
+        .map(|(c, number)| {
             let mut label = label(c);
+            if let Some(number) = number {
+                label.push_str(&format!("#{number}"));
+            }
             if !c.enabled {
                 label.push_str(" (disabled)");
             }
@@ -895,6 +899,58 @@ fn first_visit(pid: i32) -> bool {
     seen.get_or_insert_with(HashSet::new).insert(pid)
 }
 
+/// The numbers that `look` puts behind controls without a name, by name and role. Where
+/// there is only one with a role it needs none.
+fn numbers(kinds: &[(&str, &str)]) -> Vec<Option<usize>> {
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let mut all = vec![None; kinds.len()];
+    for (i, (_, role)) in kinds.iter().enumerate().filter(|(_, k)| k.0.is_empty()) {
+        let n = seen.entry(role).or_default();
+        *n += 1;
+        all[i] = Some(*n);
+    }
+    for (number, (_, role)) in all.iter_mut().zip(kinds) {
+        number.take_if(|_| seen.get(role) == Some(&1));
+    }
+    all
+}
+
+/// The control without a name that is meant with `[TextField]` or `[TextField]#2`, also
+/// with the state behind it that `look` shows. `None` if the query is no such thing.
+fn unnamed(kinds: &[(&str, &str)], query: &str) -> Option<Result<usize, String>> {
+    let query = query.split(" = \"").next().unwrap_or(query).trim();
+    let query = query.trim_end_matches(" (disabled)");
+    let (role, rest) = query.strip_prefix('[')?.split_once(']')?;
+    let is_role = !role.is_empty() && role.chars().all(char::is_alphanumeric);
+    if !is_role || !(rest.is_empty() || rest.starts_with('#')) {
+        return None;
+    }
+    let labels = kinds.iter().map(|(name, role)| match name.is_empty() {
+        true => format!("[{role}]"),
+        false => String::new(),
+    });
+    let labels: Vec<String> = labels.collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    Some(pick_index(&labels, query))
+}
+fn kinds(controls: &[Control]) -> Vec<(&str, &str)> {
+    let kinds = controls.iter().map(|c| (c.name.as_str(), c.role));
+    kinds.collect()
+}
+
+/// Whether pressing a control by its role would get around the question that its text
+/// calls for. A pop-up button only opens, and what a field holds is no command.
+fn hides_risk(role: &str, name: &str, value: Option<&str>) -> bool {
+    const HARMLESS: [&str; 5] = [
+        "PopUpButton",
+        "MenuButton",
+        "ComboBox",
+        "TextField",
+        "TextArea",
+    ];
+    name.is_empty() && !HARMLESS.contains(&role) && value.is_some_and(policy::is_risky_name)
+}
+
 /// Exact name, ignoring case. `Name#2` picks the second of several.
 fn pick<'a>(controls: &'a [Control], query: &str) -> Result<&'a Control, String> {
     let names: Vec<&str> = controls.iter().map(|c| c.name.as_str()).collect();
@@ -902,6 +958,9 @@ fn pick<'a>(controls: &'a [Control], query: &str) -> Result<&'a Control, String>
         Ok(i) => return Ok(&controls[i]),
         Err(e) => e,
     };
+    if let Some(found) = unnamed(&kinds(controls), query).filter(|_| is_missing(&error)) {
+        return found.map(|i| &controls[i]);
+    }
     // Clients often send the label exactly as look shows it.
     for role in controls.iter().map(|c| c.role).collect::<HashSet<_>>() {
         if let Some(name) = query.trim().strip_suffix(&format!(" [{role}]")) {
@@ -2915,6 +2974,10 @@ impl<'a> Hands<'a> {
                 *window = self.settled()?;
                 continue;
             }
+            let text = control.value.as_deref();
+            if hides_risk(control.role, &control.name, text) {
+                allowed(text.unwrap_or_default()).map_err(|e| format!("{e} {done}"))?;
+            }
             self.show(control, true);
             let item = control.role == "MenuItem";
             self.page_free().map_err(|e| format!("{e} {done}"))?;
@@ -3442,6 +3505,55 @@ mod tests {
         assert_eq!(pick_index(&names, "C#"), Ok(3));
         for bad in ["Save#3", "Save#0", "Gone", ""] {
             assert!(pick_index(&names, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn controls_without_a_name_are_reached_as_look_shows_them() {
+        let kinds = [
+            ("Bold", "Button"),
+            ("", "PopUpButton"),
+            ("", "TextField"),
+            ("Paper", "PopUpButton"),
+            ("", "PopUpButton"),
+        ];
+        let shown = [None, Some(1), None, None, Some(2)];
+        assert_eq!(numbers(&kinds), shown, "only where there are several");
+        for (query, index) in [
+            ("[PopUpButton]#1", 1),
+            ("[PopUpButton]#2", 4),
+            ("[popupbutton]#2 (disabled)", 4),
+            ("[PopUpButton]#2 = \"A4\"", 4),
+            ("[PopUpButton]#2 = \"a] = \"#1\"", 4),
+            (" [TextField] ", 2),
+            ("[TextField]#1", 2),
+            ("[TextField] (disabled) = \"x\"", 2),
+        ] {
+            assert_eq!(unnamed(&kinds, query), Some(Ok(index)), "{query}");
+        }
+        let error = unnamed(&kinds, "[PopUpButton] = \"A4\"")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.contains("Use \"[PopUpButton]#1\" to \"[PopUpButton]#2\""));
+        for query in ["[PopUpButton]#3", "[TextField]#0", "[Button]", "[Link]#1"] {
+            let error = unnamed(&kinds, query).unwrap().unwrap_err();
+            assert!(is_missing(&error), "{query}: {error}");
+        }
+        // Another way to look for them comes first or last.
+        for query in ["Paper [PopUpButton]", "Bold", "", "[", "[]", "[a b] c"] {
+            assert_eq!(unnamed(&kinds, query), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_control_without_a_name_does_not_get_around_the_question() {
+        let risky = |role, name, value| hides_risk(role, name, Some(value));
+        assert!(risky("Button", "", "Delete all"));
+        assert!(!risky("Button", "", "Bold"));
+        // Its name has been asked about, and these only open or take a text.
+        assert!(!risky("Button", "Delete", "Delete"));
+        for role in ["PopUpButton", "ComboBox", "TextField", "TextArea"] {
+            assert!(!risky(role, "", "Delete"));
         }
     }
 

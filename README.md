@@ -352,6 +352,10 @@ and keys go to that window only.
 | Scroll | `{"scroll": [200, 200, 5]}` |
 | Wait | `{"wait_text": "Done"}` `{"wait_ms": 200}` |
 
+A control without a name goes by its role, as `look` shows it: `"[TextField]"`, or
+`"[PopUpButton]#2"` for the second of several. The numbers can change when controls come or
+go.
+
 Points are measured from the top-left corner of the window. Steps marked "in front" ask you
 for the whole screen, see [above](#when-a-step-needs-the-whole-screen).
 
