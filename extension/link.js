@@ -6,6 +6,9 @@ const PROTOCOL = 1;
 const RECONNECT = 'reconnect';
 
 let port = null;
+/** Whether the application is at the other end, not only the bridge. */
+let isAnswered = false;
+export const isConnected = () => isAnswered;
 /**
  * The highest `stop` seen. Every port counts on from here, so what an earlier
  * one has asked for is old at once, although the application counts from 0.
@@ -26,6 +29,13 @@ export class Told extends Error {}
  * with half a character, and then nobody gets an answer.
  */
 export const cut = (text, longest) => text.slice(0, longest).toWellFormed();
+
+/** For the page of the extension, if it is open. */
+function tellPage(isNow) {
+  if (isAnswered === isNow) return;
+  isAnswered = isNow;
+  chrome.runtime.sendMessage({ isConnected: isNow }).catch(() => {});
+}
 
 /** The page a new tab begins with. */
 export const EMPTY = 'about:blank';
@@ -51,13 +61,15 @@ export function connect(handle) {
   mine.onDisconnect.addListener(() => {
     // Chrome complains if nobody reads why, for example that no host is there.
     void chrome.runtime.lastError;
-    port = null;
-    highest++;
+    if (port !== mine) return;
+    ended(handle);
     // The service worker may sleep until then. 30 seconds are the shortest.
     chrome.alarms.create(RECONNECT, { delayInMinutes: 0.5 });
-    handle.closed();
   });
   mine.onMessage.addListener(async message => {
+    if (port !== mine) return;
+    // From the bridge, see bridge.rs.
+    if (message.event === 'connected') return tellPage(true);
     const stop = base + (Number(message.stop) || 0);
     highest = Math.max(highest, stop);
     // An answer belongs to its own port, as every port counts its ids anew.
@@ -65,6 +77,19 @@ export function connect(handle) {
   });
   send({ event: 'hello', protocol: PROTOCOL, version: chrome.runtime.getManifest().version });
   handle.opened();
+}
+
+/** At once, and not tried again. */
+export function disconnect(handle) {
+  if (!port) return;
+  port.disconnect();
+  ended(handle);
+}
+function ended(handle) {
+  port = null;
+  highest++;
+  tellPage(false);
+  handle.closed();
 }
 
 async function answer(handle, command) {

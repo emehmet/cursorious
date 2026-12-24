@@ -16,8 +16,12 @@ use serde_json::Value;
 
 /// The name under which the extension asks Chrome for this application.
 pub const HOST: &str = "io.github.emehmet.cursorious";
-/// Follows from `key` in extension/manifest.json.
-pub const EXTENSION_ID: &str = "micgjhnmnjmbghcgalblmeeekkdnbklf";
+/// Every one that may connect. The first follows from `key` in extension/manifest.json,
+/// the second was given by the Chrome Web Store.
+pub const EXTENSION_IDS: &[&str] = &[
+    "micgjhnmnjmbghcgalblmeeekkdnbklf",
+    "omfkfjcejiaofimeahoklbdgmlobbjjo",
+];
 
 /// Every tab is let go. Waits for nothing, as this also runs in the listener for
 /// all input and on the main thread.

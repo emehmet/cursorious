@@ -1,0 +1,8 @@
+<!-- extension/icons/16.png and 32.png, where the lines of motion could not be seen.
+     The shape is that of ARROW in src/show.rs. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">
+  <rect width="96" height="96" rx="22" fill="#171a21"/>
+  <g transform="translate(29.2 13.0) scale(3.3)" fill="#ff6b1a" stroke="#ff6b1a" stroke-linejoin="round">
+    <path stroke-width="1.6" d="M0 0L0 17.6L4.3 13.7L7.4 21.2L10.7 19.8L7.6 12.5L13.2 12.5Z"/>
+  </g>
+</svg>

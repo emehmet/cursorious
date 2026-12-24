@@ -1,0 +1,94 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>Cursorious</title>
+  <link rel="icon" href="icons/32.png">
+  <link rel="stylesheet" href="welcome.css">
+  <script type="module" src="welcome.js"></script>
+</head>
+<!-- Every text in both languages, side by side. welcome.js says which one is shown. -->
+<body data-state="asking">
+  <main>
+    <p class="name"><img src="icons/48.png" width="28" height="28" alt="">Cursorious</p>
+    <h1>
+      <span lang="en">Let your AI agent use Chrome beside you?</span>
+      <span lang="tr">Yapay zekân Chrome’u seninle birlikte kullansın mı?</span>
+    </h1>
+    <p class="lead">
+      <span lang="en">The AI agent that you have connected to the Cursorious application can read and use the tabs you allow, while you go on in another one.</span>
+      <span lang="tr">Cursorious uygulamasına bağladığın yapay zekâ, izin verdiğin sekmeleri okuyup kullanabilir. Sen bu sırada başka bir sekmede çalışmaya devam edersin.</span>
+    </p>
+    <dl>
+      <dt><span lang="en">What is used</span><span lang="tr">Ne kullanılır</span></dt>
+      <dd>
+        <span lang="en">The addresses and titles of all open tabs. In the tabs you allow, also the contents of the page and pictures of it.</span>
+        <span lang="tr">Açık olan bütün sekmelerin adresleri ve başlıkları. İzin verdiğin sekmelerde ayrıca sayfanın içeriği ve resimleri.</span>
+      </dd>
+      <dt><span lang="en">Where it goes</span><span lang="tr">Nereye gider</span></dt>
+      <dd>
+        <span lang="en">To the Cursorious application on this Mac. It passes on to your agent what you have allowed, and so usually to the provider of its AI model. The extension itself sends nothing to a server of ours.</span>
+        <span lang="tr">Bu Mac’teki Cursorious uygulamasına. Uygulama, izin verdiklerini yapay zekâna iletir; bunlar çoğu zaman yapay zekâ modelinin sağlayıcısına da ulaşır. Eklentinin kendisi bizim bir sunucumuza hiçbir şey göndermez.</span>
+      </dd>
+      <dt><span lang="en">What is hidden</span><span lang="tr">Ne gizlenir</span></dt>
+      <dd>
+        <span lang="en">Password fields, card fields and one-time codes. This has limits: a password that the page already shows can be missed, for example, and other private text is not hidden.</span>
+        <span lang="tr">Parola alanları, kart alanları ve tek kullanımlık kodlar. Bunun sınırları var: Örneğin sayfanın zaten açıkça gösterdiği bir parola gözden kaçabilir. Diğer özel yazılar gizlenmez.</span>
+      </dd>
+      <dt><span lang="en">What you will see</span><span lang="tr">Ne görürsün</span></dt>
+      <dd>
+        <span lang="en">While the agent works in a tab, Chrome shows a bar: “Cursorious started debugging this browser”. Cancel in that bar stops the agent.</span>
+        <span lang="tr">Yapay zekâ bir sekmede çalışırken Chrome şu çubuğu gösterir: “Cursorious, bu tarayıcıda hata ayıklama işlemine başladı”. O çubuktaki İptal, yapay zekâyı durdurur.</span>
+      </dd>
+    </dl>
+
+    <section class="answer" data-in="asking">
+      <button id="agree" class="main"><span lang="en">Agree and connect</span><span lang="tr">Kabul et ve bağlan</span></button>
+      <button id="refuse"><span lang="en">Not now</span><span lang="tr">Şimdi değil</span></button>
+      <p>
+        <span lang="en">Until you agree, the extension reads nothing and connects to nothing.</span>
+        <span lang="tr">Kabul etmediğin sürece eklenti hiçbir şey okumaz, hiçbir yere bağlanmaz.</span>
+      </p>
+    </section>
+
+    <section id="state" role="status" tabindex="-1">
+      <div data-in="refused">
+        <h2><span lang="en">Nothing is connected</span><span lang="tr">Hiçbir şey bağlı değil</span></h2>
+        <p>
+          <span lang="en">If you change your mind, click Cursorious in Chrome’s “Extensions” menu. It opens this page again.</span>
+          <span lang="tr">Fikrini değiştirirsen Chrome’un “Uzantılar” menüsünde Cursorious’a tıkla. Bu sayfa yeniden açılır.</span>
+        </p>
+      </div>
+      <div data-in="looking">
+        <h2><span lang="en">Looking for the application…</span><span lang="tr">Uygulama aranıyor…</span></h2>
+      </div>
+      <div data-in="waiting">
+        <h2><span lang="en">The application does not answer yet</span><span lang="tr">Uygulama henüz yanıt vermiyor</span></h2>
+        <p>
+          <span lang="en"><a href="https://github.com/emehmet/cursorious">Get Cursorious for macOS</a>, open it and choose “Connect Chrome…” in its menu. This page then shows the connection within about half a minute.</span>
+          <span lang="tr"><a href="https://github.com/emehmet/cursorious">macOS için Cursorious’u indir</a>, aç ve menüsünden “Chrome’u bağla…” seçeneğini seç. Bağlantı yaklaşık yarım dakika içinde bu sayfada görünür.</span>
+        </p>
+      </div>
+      <div data-in="connected">
+        <h2><span lang="en">Connected to Cursorious</span><span lang="tr">Cursorious’a bağlı</span></h2>
+        <p>
+          <span lang="en">The application answers. You can close this page.</span>
+          <span lang="tr">Uygulama yanıt veriyor. Bu sayfayı kapatabilirsin.</span>
+        </p>
+      </div>
+    </section>
+    <section class="answer" data-in="looking waiting connected">
+      <button id="withdraw"><span lang="en">Withdraw and disconnect</span><span lang="tr">Onayı geri al ve bağlantıyı kes</span></button>
+    </section>
+    <section class="answer" data-in="refused">
+      <button id="again"><span lang="en">Agree and connect</span><span lang="tr">Kabul et ve bağlan</span></button>
+    </section>
+
+    <footer>
+      <span lang="en">Needs the free <a href="https://github.com/emehmet/cursorious">Cursorious application for macOS</a>. You can take your consent back on this page at any time. <a href="https://github.com/emehmet/cursorious/blob/main/PRIVACY.md">Privacy policy</a></span>
+      <span lang="tr">Ücretsiz <a href="https://github.com/emehmet/cursorious">macOS için Cursorious uygulaması</a> gerekir. Onayını bu sayfada istediğin zaman geri alabilirsin. <a href="https://github.com/emehmet/cursorious/blob/main/PRIVACY.md">Gizlilik politikası</a></span>
+    </footer>
+  </main>
+</body>
+</html>

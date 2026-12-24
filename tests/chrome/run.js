@@ -19,6 +19,7 @@ import { promisify } from 'node:util';
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const HOST = 'io.github.emehmet.cursorious';
 const EXTENSION = 'micgjhnmnjmbghcgalblmeeekkdnbklf';
+const WELCOME = `chrome-extension://${EXTENSION}/welcome.html`;
 /** For one test. */
 const LIMIT = 50_000;
 /** This long after each act nothing may have come to the front. */
@@ -32,10 +33,10 @@ if (!names.length || !names.every(name => /^[a-z]+$/.test(name) && fs.existsSync
   process.exit(2);
 }
 
-/** `flags` are for Chrome, and so for all that run with it, `settings` for the real application. */
+/** `flags` and `preferences` are for Chrome, and so for all that run with it, `settings` for the real application. */
 const tests = await Promise.all(names.map(async name => {
-  const { default: test, flags = [], isReal = false, settings = [] } = await import(`./${name}.js`);
-  return { name, test, flags, isReal, settings };
+  const { default: test, flags = [], preferences = {}, isReal = false, settings = [] } = await import(`./${name}.js`);
+  return { name, test, flags, preferences, isReal, settings };
 }));
 const started = Date.now();
 const sleep = ms => new Promise(done => setTimeout(done, ms));
@@ -104,6 +105,11 @@ const folder = path.join(temporary, 'c');
 const downloads = path.join(temporary, 'd');
 fs.mkdirSync(path.join(profile, 'NativeMessagingHosts'), { recursive: true });
 fs.mkdirSync(folder, { mode: 0o700 });
+const preferences = Object.assign({}, ...tests.map(one => one.preferences));
+if (Object.keys(preferences).length) {
+  fs.mkdirSync(path.join(profile, 'Default'));
+  fs.writeFileSync(path.join(profile, 'Default/Preferences'), JSON.stringify(preferences));
+}
 fs.writeFileSync(path.join(profile, 'NativeMessagingHosts', `${HOST}.json`), JSON.stringify({
   name: HOST,
   description: 'Cursorious',
@@ -352,6 +358,14 @@ async function begin({ isReal, settings }) {
     tab: await inWorker(window ? `chrome.tabs.create({ windowId: ${window}, url: '${url}', active: true }).then(t => t.id)`
       : `chrome.windows.create({ url: '${url}', focused: false, width: 900, height: 650 }).then(w => w.tabs[0].id)`),
   };
+  // The extension opens its question by itself, and the yes is given there, as the user gives it.
+  const welcome = await connectTo(await until('the page that asks', async () =>
+    (await devtools('Target.getTargets')).targetInfos.find(one => one.url === WELCOME)?.targetId));
+  await until('the button', () => evaluate('document.body?.dataset.state === "asking" && !!document.documentElement.lang', welcome));
+  if (await inWorker('chrome.storage.local.get().then(all => all.agreed)') !== false || app.connections) throw new Error('it did not wait for the yes');
+  await evaluate('document.getElementById("agree").click()', welcome);
+  await inWorker(`chrome.tabs.update(${user.tab}, { active: true }).then(() => true)`);
+  old.push(...(await devtools('Target.getTargets')).targetInfos.filter(one => one.url === WELCOME).map(one => one.targetId));
   // This way Chrome does not ask about text that is not saved.
   for (const targetId of old) await devtools('Target.closeTarget', { targetId }).catch(() => {});
   await until('the old tabs are closed', async () => (await pagesNow()).every(one => !old.includes(one)), 10_000);
@@ -387,6 +401,7 @@ async function begin({ isReal, settings }) {
     const { sure } = await app.ask('press', { tab, aim: token, count: 1 });
     if (!sure) throw new Error('it is not sure that the press arrived');
   };
+  const isInFront = async () => (await inFront()).pid === chrome.pid;
   const isUserShown = () => inWorker(`chrome.tabs.get(${user.tab}).then(t => t.active)`);
 
   /** Looks all the time until the function it gives is called: the tab of the user is shown and Chrome is not in front. */
@@ -409,7 +424,7 @@ async function begin({ isReal, settings }) {
   };
 
   return {
-    agent, app, endBridge, watching, windows, devtools, dialogs, downloads, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, place, pressAt, sessions, site, sleep, until,
+    WELCOME, agent, app, connectTo, endBridge, evaluate, watching, windows, devtools, dialogs, downloads, giveBack, hits, inWorker, isInFront, isUserShown, ok, otherSite, page, place, pressAt, sessions, site, sleep, until,
     user: user.tab,
     press: async (tab, selector) => pressAt(tab, await place(tab, selector)),
     /** Loads a page through the application and allows what is held for it. */

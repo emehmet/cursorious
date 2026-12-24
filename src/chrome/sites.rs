@@ -1,6 +1,6 @@
 //! What the user has allowed one client in Chrome.
 use super::channel::Failure;
-use crate::stop;
+use crate::{ax::alias_target, stop};
 use std::{collections::HashSet, fmt};
 use url::Url;
 
@@ -52,7 +52,16 @@ pub(crate) fn site_shown(site: &Site) -> String {
 /// One file or folder of the disk that a window of Chrome shows. No tab of the agent
 /// ever shows one, so only `window` knows of these.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct File(String);
+pub struct File {
+    path: String,
+    /// Another path that this one leads to, see `followed`.
+    target: Option<Leads>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Leads {
+    Path(String),
+    Unknown,
+}
 impl File {
     /// What stands behind the path is left out, as it is the same file with it.
     pub fn of(address: &str) -> Option<Self> {
@@ -67,14 +76,38 @@ impl File {
             return None;
         }
         let path = url.to_file_path().ok()?;
-        path.into_os_string().into_string().ok().map(Self)
+        let path = path.into_os_string().into_string().ok()?;
+        Some(Self { path, target: None })
+    }
+    /// With what a link or an alias leads to, as a page gets that and not the link.
+    pub(super) fn followed(mut self) -> Self {
+        let path = match self.path.trim_end_matches('/') {
+            "" => "/",
+            path => path,
+        };
+        let real = std::fs::canonicalize(path).ok();
+        let real = real.and_then(|real| real.into_os_string().into_string().ok());
+        let real = real.and_then(|real| alias_target(&real).unwrap_or(Some(real)));
+        self.target = match real {
+            Some(real) if real.trim_end_matches('/') == path.trim_end_matches('/') => None,
+            Some(real) => Some(Leads::Path(real)),
+            None => Some(Leads::Unknown),
+        };
+        self
+    }
+    pub(super) fn target(&self) -> Option<&Leads> {
+        self.target.as_ref()
     }
     fn is_folder(&self) -> bool {
-        self.0.ends_with('/')
+        self.path.ends_with('/')
+    }
+    /// Whether the other one is somewhere in this folder.
+    pub(super) fn holds(&self, other: &File) -> bool {
+        self != other && self.is_folder() && other.path.starts_with(&self.path)
     }
     /// The folder it is in, its name, and whether it is a folder itself.
     pub fn parts(&self) -> (&str, &str, bool) {
-        let path = self.0.trim_end_matches('/');
+        let path = self.path.trim_end_matches('/');
         let begins = path.rfind('/').map_or(0, |i| i + 1);
         match &path[begins..] {
             "" => ("/", "/", true),

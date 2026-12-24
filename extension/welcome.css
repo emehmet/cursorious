@@ -1,0 +1,79 @@
+/* The colours of the application: its orange on its dark, see lock.rs. */
+:root {
+  color-scheme: light dark;
+  --back: light-dark(#f7f8fa, #171a21);
+  --text: light-dark(#171a21, #eceef2);
+  --soft: light-dark(#565d6b, #a4abb9);
+  --edge: light-dark(#dde0e6, #2d323d);
+  --link: light-dark(#b04000, #ff8a47);
+  --orange: #ff6b1a;
+}
+/* Until the language is known. */
+:root:not([lang]) body { visibility: hidden; }
+:root[lang="tr"] span[lang="en"], :root[lang="en"] span[lang="tr"] { display: none; }
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  background: var(--back);
+  color: var(--text);
+  font: 15px/1.5 system-ui, sans-serif;
+}
+main {
+  box-sizing: border-box;
+  max-width: 740px;
+  margin: 0 auto;
+  padding: clamp(24px, 5vh, 72px) 30px 28px;
+}
+.name { display: flex; align-items: center; gap: 10px; margin: 0; font-weight: 600; }
+h1 { margin: 20px 0 8px; font-size: 28px; line-height: 1.2; letter-spacing: -.02em; text-wrap: balance; }
+.lead { margin: 0; font-size: 17px; color: var(--soft); text-wrap: pretty; }
+
+dl {
+  display: grid;
+  grid-template-columns: 9.5em 1fr;
+  margin: 24px 0;
+  border-bottom: 1px solid var(--edge);
+}
+dt, dd { margin: 0; padding: 11px 0; border-top: 1px solid var(--edge); }
+dt { font-weight: 600; }
+dd { text-wrap: pretty; }
+
+.answer { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.answer p { flex: 1 1 15em; margin: 0 0 0 6px; font-size: 13px; color: var(--soft); }
+button {
+  padding: 10px 18px;
+  border: 1px solid var(--edge);
+  border-radius: 9px;
+  background: none;
+  color: inherit;
+  font: 600 15px/1.4 system-ui, sans-serif;
+  cursor: pointer;
+}
+button:hover { border-color: var(--soft); }
+button.main { border-color: var(--orange); background: var(--orange); color: #171a21; }
+button.main:hover { border-color: #ff8a47; background: #ff8a47; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 3px; border-radius: 9px; }
+
+#state { outline: none; }
+#state > div { margin-bottom: 16px; }
+h2 { margin: 0; font-size: 18px; }
+[data-in="connected"] h2::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 9px;
+  border-radius: 50%;
+  background: var(--orange);
+  vertical-align: 2px;
+}
+#state p { margin: 4px 0 0; }
+a { white-space: nowrap; color: var(--link); text-underline-offset: 2px; }
+footer { margin-top: 24px; font-size: 13px; color: var(--soft); }
+
+@media (max-width: 560px) {
+  dl { grid-template-columns: 1fr; }
+  dt { padding-bottom: 0; }
+  dd { padding-top: 2px; border-top: 0; }
+}

@@ -18,9 +18,9 @@ impl Bridge {
     fn start(name: &str) -> Bridge {
         // From the source: with any other id the binary would open its menu.
         let id = include_str!("../src/chrome/mod.rs")
-            .split("EXTENSION_ID: &str = \"")
+            .split("EXTENSION_IDS: &[&str] = &[")
             .nth(1)
-            .and_then(|rest| rest.split('"').next())
+            .and_then(|rest| rest.split('"').nth(1))
             .unwrap();
         let dir = std::env::temp_dir().join(format!("cu-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -86,6 +86,13 @@ fn line(from: &mut impl BufRead) -> String {
     line
 }
 
+/// What the extension hears first, once the application is there.
+fn connected(from: &mut impl Read) {
+    let mut out = [0u8; 25];
+    from.read_exact(&mut out).unwrap();
+    assert_eq!(&out, b"\x15\0\0\0{\"event\":\"connected\"}");
+}
+
 #[test]
 fn messages_pass_in_both_directions_and_early_ones_are_kept() {
     let mut bridge = Bridge::start("both");
@@ -105,8 +112,9 @@ fn messages_pass_in_both_directions_and_early_ones_are_kept() {
     app.get_mut()
         .write_all(b"{\"id\":1}\n{\"id\":2}\n")
         .unwrap();
-    let mut out = [0u8; 24];
     let stdout = bridge.child.stdout.as_mut().unwrap();
+    connected(stdout);
+    let mut out = [0u8; 24];
     stdout.read_exact(&mut out).unwrap();
     assert_eq!(&out, b"\x08\0\0\0{\"id\":1}\x08\0\0\0{\"id\":2}");
 
@@ -148,6 +156,7 @@ fn chrome_gets_one_megabyte_and_not_a_byte_more() {
     app.get_mut().write_all(&message).unwrap();
     let mut out = vec![0u8; 4 + MAX];
     let stdout = bridge.child.stdout.as_mut().unwrap();
+    connected(stdout);
     stdout.read_exact(&mut out).unwrap();
     assert_eq!(out[..4], (MAX as u32).to_le_bytes());
 

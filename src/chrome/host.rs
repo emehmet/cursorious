@@ -1,6 +1,6 @@
 //! Tells Chrome which binary to start for our extension: one small file in a
 //! folder that Chrome reads.
-use super::{channel, EXTENSION_ID, HOST};
+use super::{channel, EXTENSION_IDS, HOST};
 use crate::{consent, turkish};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
@@ -26,6 +26,11 @@ fn file(folder: &Path) -> PathBuf {
     folder.join(format!("{HOST}.json"))
 }
 
+fn origins() -> Vec<String> {
+    let origin = |id| format!("chrome-extension://{id}/");
+    EXTENSION_IDS.iter().map(origin).collect()
+}
+
 /// Lets our extension, and no other, start `binary`.
 fn connect(folder: &Path, binary: &Path) -> Result<(), String> {
     // The path would be gone as soon as the disk image is ejected. macOS may
@@ -44,7 +49,7 @@ fn connect(folder: &Path, binary: &Path) -> Result<(), String> {
         "description": "Cursorious",
         "path": binary,
         "type": "stdio",
-        "allowed_origins": [format!("chrome-extension://{EXTENSION_ID}/")],
+        "allowed_origins": origins(),
     });
     std::fs::create_dir_all(folder)
         .and_then(|()| std::fs::write(file(folder), format!("{manifest:#}\n")))
@@ -74,6 +79,16 @@ fn disconnect(folder: &Path) -> Result<(), String> {
     }
 }
 
+/// Brings what an older version of this same application has written up to date.
+fn refresh(folder: &Path, binary: &Path) {
+    let old = std::fs::read(file(folder)).ok();
+    let old: Option<Value> = old.and_then(|old| serde_json::from_slice(&old).ok());
+    if old.is_some_and(|old| old["path"].as_str() == binary.to_str()) {
+        // Without it the connection stays as it was, and the menu can make it anew.
+        let _ = connect(folder, binary);
+    }
+}
+
 /// The one inside the application this binary belongs to.
 fn extension(binary: &Path) -> Result<PathBuf, String> {
     let contents = binary.parent().and_then(Path::parent);
@@ -90,6 +105,13 @@ fn extension(binary: &Path) -> Result<PathBuf, String> {
 }
 
 // ----------------------------------------------------------------- the menu
+
+/// When the application starts: an update may have brought further extensions.
+pub fn update() {
+    if let (Some(folder), Ok(binary)) = (folder(), std::env::current_exe()) {
+        refresh(&folder, &binary);
+    }
+}
 
 /// Whether the extension of a running Chrome is connected now.
 pub fn is_connected() -> bool {
@@ -110,13 +132,13 @@ pub fn title(is_connected: bool, turkish: bool) -> &'static str {
 fn steps(turkish: bool) -> (&'static str, &'static str) {
     if turkish {
         (
-            "Chrome’u üç adımda bağla",
-            "1. Chrome’un adres çubuğuna chrome://extensions yaz ve Return’e bas.\n2. Sağ üstteki “Geliştirici modu” anahtarını aç ve açık bırak. Kapatırsan Chrome eklentiyi de kapatır.\n3. İki pencereyi yan yana getir ve Finder’da seçili duran “extension” klasörünü o sayfanın üstüne sürükleyip bırak.\n\nChrome bağlanınca bu pencere kendiliğinden kapanır ve Cursorious menüsünde “Chrome bağlantısını kaldır” yazar.",
+            "Chrome’u dört adımda bağla",
+            "1. Chrome’un adres çubuğuna chrome://extensions yaz ve Return’e bas.\n2. Sağ üstteki “Geliştirici modu” anahtarını aç ve açık bırak. Kapatırsan Chrome eklentiyi de kapatır.\n3. İki pencereyi yan yana getir ve Finder’da seçili duran “extension” klasörünü o sayfanın üstüne sürükleyip bırak.\n4. Chrome’da açılan Cursorious sayfasını oku ve “Kabul et ve bağlan” düğmesine bas. Açılmazsa Chrome’un “Uzantılar” menüsünde Cursorious’a tıkla.\n\nChrome bağlanınca bu pencere kendiliğinden kapanır ve Cursorious menüsünde “Chrome bağlantısını kaldır” yazar.",
         )
     } else {
         (
-            "Connect Chrome in three steps",
-            "1. Type chrome://extensions into the address bar of Chrome and press Return.\n2. Switch on “Developer mode” at the top right and leave it on. Without it Chrome switches the extension off.\n3. Put both windows side by side and drag the folder “extension”, which is selected in the Finder, onto that page.\n\nOnce Chrome is connected, this window closes by itself and the Cursorious menu says “Disconnect Chrome”.",
+            "Connect Chrome in four steps",
+            "1. Type chrome://extensions into the address bar of Chrome and press Return.\n2. Switch on “Developer mode” at the top right and leave it on. Without it Chrome switches the extension off.\n3. Put both windows side by side and drag the folder “extension”, which is selected in the Finder, onto that page.\n4. Read the page of Cursorious that opens in Chrome and press “Agree and connect”. If it does not open, click Cursorious in Chrome’s “Extensions” menu.\n\nOnce Chrome is connected, this window closes by itself and the Cursorious menu says “Disconnect Chrome”.",
         )
     }
 }
@@ -202,7 +224,10 @@ mod tests {
         assert_eq!(file["type"], "stdio");
         assert_eq!(
             file["allowed_origins"],
-            json!([format!("chrome-extension://{EXTENSION_ID}/")])
+            json!([
+                "chrome-extension://micgjhnmnjmbghcgalblmeeekkdnbklf/",
+                "chrome-extension://omfkfjcejiaofimeahoklbdgmlobbjjo/"
+            ])
         );
 
         disconnect(&dir).unwrap();
@@ -212,6 +237,31 @@ mod tests {
         disconnect(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// People who connected before the extension was in the store have only one id there.
+    #[test]
+    fn a_connection_made_by_an_older_version_gets_every_extension() {
+        let dir = std::env::temp_dir().join(format!("cu-host-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = Path::new("/Applications/Cursorious.app/Contents/MacOS/cursorious");
+        let read =
+            || -> Value { serde_json::from_slice(&std::fs::read(file(&dir)).unwrap()).unwrap() };
+
+        // Who has not connected, or has disconnected, stays so.
+        refresh(&dir, binary);
+        assert!(!file(&dir).exists());
+
+        let old = json!({"name": HOST, "path": binary, "type": "stdio", "allowed_origins": ["chrome-extension://old/"]});
+        std::fs::write(file(&dir), old.to_string()).unwrap();
+        // Another copy, such as one that is being developed, does not take it over.
+        refresh(&dir, Path::new("/Users/ada/target/debug/cursorious"));
+        assert_eq!(read(), old);
+        refresh(&dir, binary);
+        assert_eq!(read()["allowed_origins"], json!(origins()));
+        assert_eq!(read()["path"], old["path"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_folder_that_cannot_be_written_is_named() {
         let file = std::env::temp_dir().join(format!("cu-host-file-{}", std::process::id()));
@@ -237,11 +287,11 @@ mod tests {
     }
 
     #[test]
-    fn the_dialog_tells_three_steps() {
+    fn the_dialog_tells_four_steps() {
         for turkish in [true, false] {
             let (_, message) = steps(turkish);
             let numbered = message.lines().filter(|l| l.starts_with(char::is_numeric));
-            assert_eq!(numbered.count(), 3);
+            assert_eq!(numbered.count(), 4);
             assert!(message.contains("chrome://extensions") && message.contains("“extension”"));
             // Chrome switches the extension off with that switch, and covers the Finder.
             let (stays, beside) = match turkish {
@@ -249,6 +299,17 @@ mod tests {
                 false => ("leave it on", "side by side"),
             };
             assert!(message.contains(stays) && message.contains(beside));
+            // The button of the page that opens then.
+            let agree = include_str!("../../extension/welcome.html")
+                .split("id=\"agree\"")
+                .nth(1)
+                .and_then(|rest| rest.split("</button>").next())
+                .unwrap();
+            let button = match turkish {
+                true => "Kabul et ve bağlan",
+                false => "Agree and connect",
+            };
+            assert!(message.contains(&format!("“{button}”")) && agree.contains(button));
             // It says what the menu shows afterwards.
             assert!(message.contains(title(true, turkish)));
             assert_ne!(title(true, turkish), title(false, turkish));

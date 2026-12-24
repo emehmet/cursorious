@@ -1,7 +1,7 @@
 // Starts everything. Decides nothing: what may be done is decided by the
 // application, and this carries it out.
 import * as act from './act.js';
-import { connect } from './link.js';
+import { askOnce, follow } from './consent.js';
 import { hide, read, shot } from './read.js';
 import * as tabs from './tabs.js';
 import * as windows from './windows.js';
@@ -30,7 +30,10 @@ const commands = {
 };
 
 const handle = {
-  opened: () => windows.tellShown(),
+  opened() {
+    tabs.cleanUp();
+    windows.tellShown();
+  },
   closed: () => tabs.releaseAll(),
   run(command) {
     if (!Object.hasOwn(commands, command.cmd)) throw new Error(`Unknown command: ${command.cmd}`);
@@ -39,9 +42,20 @@ const handle = {
   },
 };
 
-// The listeners are what makes Chrome start this file, which connects anyway.
-const start = () => connect(handle);
-chrome.runtime.onInstalled.addListener(start);
-chrome.runtime.onStartup.addListener(start);
+// The listeners are what makes Chrome start this file, which connects anyway if it may.
+const start = () => follow(handle);
+// After an update of the folder Chrome tells only of its own start, and that may be
+// before there is a window for the question.
+for (const event of [chrome.runtime.onInstalled, chrome.runtime.onStartup, chrome.windows.onCreated]) {
+  event.addListener(() => {
+    askOnce();
+    start();
+  });
+}
 chrome.alarms.onAlarm.addListener(start);
+chrome.storage.onChanged.addListener(({ agreed }) => {
+  start();
+  // Also what an earlier service worker has left attached.
+  if (agreed?.oldValue === true) tabs.cleanUp();
+});
 start();

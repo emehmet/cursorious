@@ -1,6 +1,6 @@
 //! Chrome starts `cursorious chrome-extension://<id>/` for our extension. This
 //! process only passes messages between Chrome and the running application.
-use super::EXTENSION_ID;
+use super::EXTENSION_IDS;
 use std::{
     io::{self, ErrorKind},
     path::Path,
@@ -17,13 +17,15 @@ pub const MAX_TO_CHROME: usize = 1024 * 1024;
 pub const MAX_FROM_CHROME: usize = 8 * 1024 * 1024;
 /// Messages kept while the application is not there to take them.
 const MAX_WAITING: usize = 1024;
+/// Tells the extension that the application is there.
+const CONNECTED: &[u8] = br#"{"event":"connected"}"#;
 const RETRY: Duration = Duration::from_secs(2);
 
 /// Whether Chrome started this process, and for our extension.
 pub fn is_ours(arg: &str) -> bool {
     arg.strip_prefix("chrome-extension://")
         .and_then(|rest| rest.strip_suffix('/'))
-        == Some(EXTENSION_ID)
+        .is_some_and(|id| EXTENSION_IDS.contains(&id))
 }
 
 fn refused(why: &str) -> io::Error {
@@ -87,6 +89,8 @@ async fn pass(path: &Path, chrome: u32) -> io::Result<()> {
         end = &mut read => return end,
         stream = connect(path) => stream,
     };
+    // For the page of the extension. An older one knows no such event and does nothing.
+    write_frame(&mut tokio::io::stdout(), CONNECTED).await?;
     let (from, mut to) = stream.into_split();
     let up = async {
         let hello = serde_json::json!({"bridge": {"pid": chrome}});
@@ -154,7 +158,9 @@ mod tests {
 
     #[test]
     fn only_our_extension_starts_the_bridge() {
-        assert!(is_ours(&format!("chrome-extension://{EXTENSION_ID}/")));
+        for id in EXTENSION_IDS {
+            assert!(is_ours(&format!("chrome-extension://{id}/")));
+        }
         assert!(!is_ours(
             "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
         ));
@@ -179,7 +185,7 @@ mod tests {
             .flat_map(|b| [b >> 4, b & 15])
             .map(|half| (b'a' + half) as char)
             .collect();
-        assert_eq!(id, EXTENSION_ID);
+        assert_eq!(id, EXTENSION_IDS[0]);
     }
 
     #[tokio::test]
