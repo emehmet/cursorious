@@ -1,7 +1,10 @@
 //! Tells Chrome which binary to start for our extension: one small file in a
 //! folder that Chrome reads.
-use super::{EXTENSION_ID, HOST};
-use crate::turkish;
+use super::{channel, EXTENSION_ID, HOST};
+use crate::{consent, turkish};
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::{NSArray, NSString, NSURL};
 use serde_json::{json, Value};
 use std::{
     io::ErrorKind,
@@ -9,8 +12,12 @@ use std::{
 };
 
 /// Where Chrome looks for the hosts of this user.
-#[allow(dead_code)] // Task 11
-pub fn folder() -> Option<PathBuf> {
+fn folder() -> Option<PathBuf> {
+    // Tests stay away from the Chrome of the user.
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("CURSORIOUS_FOLDER") {
+        return Some(PathBuf::from(dir).join("NativeMessagingHosts"));
+    }
     let home = PathBuf::from(std::env::var_os("HOME")?);
     Some(home.join("Library/Application Support/Google/Chrome/NativeMessagingHosts"))
 }
@@ -20,8 +27,7 @@ fn file(folder: &Path) -> PathBuf {
 }
 
 /// Lets our extension, and no other, start `binary`.
-#[allow(dead_code)] // Task 11
-pub fn connect(folder: &Path, binary: &Path) -> Result<(), String> {
+fn connect(folder: &Path, binary: &Path) -> Result<(), String> {
     // The path would be gone as soon as the disk image is ejected. macOS may
     // also run a copy opened from there under a random path.
     let translocated = binary.iter().any(|part| part == "AppTranslocation");
@@ -44,15 +50,20 @@ pub fn connect(folder: &Path, binary: &Path) -> Result<(), String> {
         .and_then(|()| std::fs::write(file(folder), format!("{manifest:#}\n")))
         .map_err(|e| {
             if turkish() {
-                format!("Chrome’un klasörüne yazılamadı: {e}")
+                format!(
+                    "Chrome’un klasörüne yazılamadı: {e}\n\n{}",
+                    folder.display()
+                )
             } else {
-                format!("Could not write to Chrome’s folder: {e}")
+                format!(
+                    "Could not write to Chrome’s folder: {e}\n\n{}",
+                    folder.display()
+                )
             }
         })
 }
 
-#[allow(dead_code)] // Task 11
-pub fn disconnect(folder: &Path) -> Result<(), String> {
+fn disconnect(folder: &Path) -> Result<(), String> {
     match std::fs::remove_file(file(folder)) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(if turkish() {
             format!("Chrome’un klasöründen silinemedi: {e}")
@@ -63,9 +74,102 @@ pub fn disconnect(folder: &Path) -> Result<(), String> {
     }
 }
 
-#[allow(dead_code)] // Task 11
-pub fn is_connected(folder: &Path) -> bool {
-    file(folder).is_file()
+/// The one inside the application this binary belongs to.
+fn extension(binary: &Path) -> Result<PathBuf, String> {
+    let contents = binary.parent().and_then(Path::parent);
+    let folder = contents.map(|contents| contents.join("Resources/extension"));
+    let folder = folder.filter(|folder| folder.join("manifest.json").is_file());
+    folder.ok_or_else(|| {
+        if turkish() {
+            "Bu Cursorious kopyasında Chrome eklentisi yok."
+        } else {
+            "This copy of Cursorious has no Chrome extension in it."
+        }
+        .into()
+    })
+}
+
+// ----------------------------------------------------------------- the menu
+
+/// Whether the extension of a running Chrome is connected now.
+pub fn is_connected() -> bool {
+    !channel::all().is_empty()
+}
+
+/// What the menu item says.
+pub fn title(is_connected: bool, turkish: bool) -> &'static str {
+    match (is_connected, turkish) {
+        (false, true) => "Chrome’u bağla…",
+        (false, false) => "Connect Chrome…",
+        (true, true) => "Chrome bağlantısını kaldır",
+        (true, false) => "Disconnect Chrome",
+    }
+}
+
+/// For people who have never opened the page of the extensions.
+fn steps(turkish: bool) -> (&'static str, &'static str) {
+    if turkish {
+        (
+            "Chrome’u üç adımda bağla",
+            "1. Chrome’un adres çubuğuna chrome://extensions yaz ve Return’e bas.\n2. Sağ üstteki “Geliştirici modu” anahtarını aç.\n3. Finder’da seçili duran “extension” klasörünü o sayfanın üstüne sürükleyip bırak.\n\nChrome bağlanınca bu pencere kendiliğinden kapanır ve Cursorious menüsünde “Chrome bağlantısını kaldır” yazar.",
+        )
+    } else {
+        (
+            "Connect Chrome in three steps",
+            "1. Type chrome://extensions into the address bar of Chrome and press Return.\n2. Switch on “Developer mode” at the top right.\n3. Drag the folder “extension”, which is selected in the Finder, onto that page.\n\nOnce Chrome is connected, this window closes by itself and the Cursorious menu says “Disconnect Chrome”.",
+        )
+    }
+}
+
+/// The menu item. The dialog stays for a while, and the main thread has to stay free.
+pub fn toggle() {
+    std::thread::spawn(|| {
+        autoreleasepool(|_| {
+            let result = match is_connected() {
+                true => undo(),
+                false => set_up(),
+            };
+            if let Err(e) = result {
+                let (header, ok) = match turkish() {
+                    true => ("Chrome bağlantısı değiştirilemedi", "Tamam"),
+                    false => ("The connection to Chrome could not be changed", "OK"),
+                };
+                consent::explain(header, &e, ok, None, &|| false);
+            }
+        })
+    });
+}
+
+fn chrome_folder() -> Result<PathBuf, String> {
+    folder().ok_or("HOME is not set.".into())
+}
+
+fn set_up() -> Result<(), String> {
+    let binary = std::env::current_exe().map_err(|e| e.to_string())?;
+    let extension = extension(&binary)?;
+    connect(&chrome_folder()?, &binary)?;
+    let path = NSString::from_str(&extension.to_string_lossy());
+    let url = NSURL::fileURLWithPath(&path);
+    NSWorkspace::sharedWorkspace()
+        .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+    let (header, message) = steps(turkish());
+    // Also the way back when Chrome is closed or the folder was never dropped there.
+    let (ok, remove) = match turkish() {
+        true => ("Tamam", "Bağlantıyı kaldır"),
+        false => ("OK", "Disconnect"),
+    };
+    match consent::explain(header, message, ok, Some(remove), &is_connected) {
+        true => undo(),
+        false => Ok(()),
+    }
+}
+
+fn undo() -> Result<(), String> {
+    disconnect(&chrome_folder()?)?;
+    for channel in channel::all() {
+        channel.close();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -80,7 +184,6 @@ mod tests {
         let count = || std::fs::read_dir(&dir).unwrap().count();
         let binary = Path::new("/Applications/Cursorious.app/Contents/MacOS/cursorious");
 
-        assert!(!is_connected(&dir));
         for image in [
             "/Volumes/Cursorious/Cursorious.app/Contents/MacOS/cursorious",
             "/private/var/folders/ab/xyz/T/AppTranslocation/1234/d/Cursorious.app/Contents/MacOS/cursorious",
@@ -90,7 +193,6 @@ mod tests {
         }
 
         connect(&dir, binary).unwrap();
-        assert!(is_connected(&dir));
         assert_eq!(count(), 2);
         let file = std::fs::read(dir.join(format!("{HOST}.json"))).unwrap();
         let file: Value = serde_json::from_slice(&file).unwrap();
@@ -104,10 +206,46 @@ mod tests {
         );
 
         disconnect(&dir).unwrap();
-        assert!(!is_connected(&dir));
+        assert_eq!(count(), 1);
         assert!(dir.join("other.json").exists());
         // Nothing left to remove is not an error.
         disconnect(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn a_folder_that_cannot_be_written_is_named() {
+        let file = std::env::temp_dir().join(format!("cu-host-file-{}", std::process::id()));
+        std::fs::write(&file, "").unwrap();
+        let folder = file.join("NativeMessagingHosts");
+        let error = connect(&folder, Path::new("/Applications/x")).unwrap_err();
+        assert!(error.contains(folder.to_str().unwrap()), "{error}");
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn the_extension_is_the_one_in_the_application() {
+        let app = std::env::temp_dir().join(format!("cu-app-{}", std::process::id()));
+        let (binary, folder) = (
+            app.join("Contents/MacOS/cursorious"),
+            app.join("Contents/Resources/extension"),
+        );
+        assert!(extension(&binary).is_err());
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("manifest.json"), "{}").unwrap();
+        assert_eq!(extension(&binary), Ok(folder));
+        std::fs::remove_dir_all(&app).unwrap();
+    }
+
+    #[test]
+    fn the_dialog_tells_three_steps() {
+        for turkish in [true, false] {
+            let (_, message) = steps(turkish);
+            let numbered = message.lines().filter(|l| l.starts_with(char::is_numeric));
+            assert_eq!(numbered.count(), 3);
+            assert!(message.contains("chrome://extensions") && message.contains("“extension”"));
+            // It says what the menu shows afterwards.
+            assert!(message.contains(title(true, turkish)));
+            assert_ne!(title(true, turkish), title(false, turkish));
+        }
     }
 }

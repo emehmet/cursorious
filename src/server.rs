@@ -11,7 +11,7 @@ use crate::{
     consent, direct,
     guard::{self, Guard},
     hands::{self, Step},
-    launch, lock, notes, policy, show, stop, turkish,
+    image, launch, lock, notes, policy, show, stop, turkish,
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
@@ -122,9 +122,9 @@ fn tools() -> Value {
         json!({"type":"string","description":"Name of the application, for example Calculator"});
     let window = json!({"type":"string","description":"Title of the window to work with, as listed under windows when there are several, in the order they were opened. Add #2 for the second with the same title. Without it, the front window of the application. Send it with every call."});
     let positions = json!({"type":"boolean","description":"Also return the center of every text and control as [label, x, y], and of every area as [name, x, y, width, height]"});
-    let image = json!({"type":"boolean","description":"Also return a picture of the window. Only for applications that list no useful controls, or for something drawn such as an icon or a tooltip. The user has to switch this on. In Google Chrome everything but the page is painted over. Picture pixels divided by image_scale are window points."});
-    let look_tab = json!({"type":"string","description":"Only for Google Chrome: work with one tab instead of a window. The user goes on in their own tab meanwhile, and the tab does not come to the front. \"list\" returns the tabs that show a web page as [number, site], with the title where the user has allowed the site. A number from the list returns what that tab shows. The user allows each site once; frames of other sites are only named under frames_not_read. Without window and image."});
-    let do_tab = json!({"type":"string","description":"Only for Google Chrome: \"new\" opens the address in \"url\" in a new tab behind the user's, and returns its number and what it shows; with steps they run there. A number from look runs steps in that tab, also behind the user's, who goes on meanwhile. There press, fill, click, double_click, type, key, scroll, hover, wait_text and wait_ms work as in a window, with points measured from the top left corner of the page, and {\"go\":\"https://…\"} opens another page in it. type takes no \\t there; send {\"key\":\"tab\"} instead. The other steps do not work in a tab, as they need \"front\". A press on something risky is asked for right before it. Without window, open and image, and \"front\" is refused."});
+    let image = json!({"type":"boolean","description":"Also return a picture of the window. Only for applications that list no useful controls, or for something drawn such as an icon or a tooltip. The user has to switch this on. In a window of Google Chrome everything but the page is painted over. With tab it shows the part of the page that is in view, but there is none while a filled secret field or a frame of a site that is not allowed can be seen. Picture pixels divided by image_scale are points of the window or page."});
+    let look_tab = json!({"type":"string","description":"Only for Google Chrome: work with one tab instead of a window. The user goes on in their own tab meanwhile, and the tab does not come to the front. \"list\" returns the tabs that show a web page as [number, site], with the title where the user has allowed the site. A number from the list returns what that tab shows. The user allows each site once; frames of other sites are only named under frames_not_read. Without window, and the list without image."});
+    let do_tab = json!({"type":"string","description":"Only for Google Chrome: \"new\" opens the address in \"url\" in a new tab behind the user's, and returns its number and what it shows; with steps they run there. A number from look runs steps in that tab, also behind the user's, who goes on meanwhile. There press, fill, click, double_click, type, key, scroll, hover, wait_text and wait_ms work as in a window, with points measured from the top left corner of the page, and {\"go\":\"https://…\"} opens another page in it. type takes no \\t there; send {\"key\":\"tab\"} instead. The other steps do not work in a tab, as they need \"front\". A press on something risky is asked for right before it. Without window and open, and \"front\" is refused."});
     let url = json!({"type":"string","description":"The complete http or https address for \"tab\": \"new\". The user is shown it and allows each site once."});
     json!({"tools":[
         {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, named areas, the filled cells of a LibreOffice sheet, the address of a web page, and the menus of the menu bar. Fast, takes no screenshot and does not bring the window forward. An application that describes nothing, such as GnuCash, is read with text recognition instead; every text then comes with its position. The application has to be running.",
@@ -320,6 +320,19 @@ async fn allow_app(
     Ok(())
 }
 
+/// Comes before every other question about Chrome, see `consent::ask_about_sites`.
+async fn ask_about_sites(state: &State, ticket: u64) -> Result<(), String> {
+    let ask = state.ask.clone();
+    let work = move || {
+        consent::ask_about_sites(|header, message| ask(header, message, ticket, &|| false));
+    };
+    let _ = tokio::task::spawn_blocking(work).await;
+    match stop::count() == ticket {
+        true => Ok(()),
+        false => Err("Stopped by the user.".into()),
+    }
+}
+
 /// Asks for the sites that a window of Chrome shows, before anything is done there. The
 /// answer is the steps, see `window::allow`.
 async fn allow_window(
@@ -339,7 +352,7 @@ async fn allow_window(
             let view = hands::view(pid)?;
             let mut allowed = allowed.lock().unwrap_or_else(|e| e.into_inner());
             allowed.renew(ticket);
-            allowed.all = consent::allow_all();
+            allowed.all = consent::allow_all_sites();
             let is_bar = |name: &str| ax::means_bar(pid, name);
             window::allow(&mut allowed, &ask, &bundle, &view, steps, is_bar)
         })
@@ -423,7 +436,12 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         "look" => {
             let a: LookArgs = serde_json::from_value(args).map_err(invalid)?;
             if let Some(tab) = &a.tab {
-                let refused = [("window", a.window.is_some()), ("image", a.image)];
+                // The list is no page.
+                let is_list = tab == "list";
+                let refused = [
+                    ("window", a.window.is_some()),
+                    ("image", a.image && is_list),
+                ];
                 target = Some(in_tab(&a.app, tab, None, false, &refused)?);
             }
             (
@@ -444,7 +462,6 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                     ("window", a.window.is_some()),
                     ("front", a.front),
                     ("open", a.open),
-                    ("image", a.image),
                 ];
                 target = Some(in_tab(&a.app, tab, a.url.as_deref(), true, &refused)?);
             } else if a.url.is_some() {
@@ -491,6 +508,9 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         if chrome::channel::all().is_empty() {
             return Err(chrome::channel::why_none().into());
         }
+        if !matches!(target, Target::List) {
+            ask_about_sites(state, ticket).await?;
+        }
         if !consent::allow_all() {
             allow_app(state, &mut allowed, CHROME, false, ticket).await?;
         }
@@ -499,6 +519,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             target,
             steps,
             positions,
+            image: with_image.then(image::enabled),
             last,
         };
         let result = chrome::call(told, args, ticket, state.ask.clone()).await;
@@ -535,6 +556,9 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             return Err("Nothing can be dropped on Chrome from another application, as the site there is not asked for.".into());
         }
         receivers.push((name.clone(), found));
+    }
+    if window::is_chrome(&app.bundle) {
+        ask_about_sites(state, ticket).await?;
     }
     let allow_all = consent::allow_all();
     for app in std::iter::once(&app).chain(receivers.iter().map(|(_, app)| app)) {
@@ -1036,7 +1060,7 @@ mod tests {
             ),
             (
                 "look",
-                json!({"app": app, "tab": "1", "image": true}),
+                json!({"app": app, "tab": "list", "image": true}),
                 "image",
             ),
             (

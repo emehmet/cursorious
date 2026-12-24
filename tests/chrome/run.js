@@ -32,10 +32,10 @@ if (!names.length || !names.every(name => /^[a-z]+$/.test(name) && fs.existsSync
   process.exit(2);
 }
 
-/** `flags` are for Chrome, and so for all that run with it. */
+/** `flags` are for Chrome, and so for all that run with it, `settings` for the real application. */
 const tests = await Promise.all(names.map(async name => {
-  const { default: test, flags = [], isReal = false } = await import(`./${name}.js`);
-  return { name, test, flags, isReal };
+  const { default: test, flags = [], isReal = false, settings = [] } = await import(`./${name}.js`);
+  return { name, test, flags, isReal, settings };
 }));
 const started = Date.now();
 const sleep = ms => new Promise(done => setTimeout(done, ms));
@@ -173,8 +173,8 @@ const agent = {
     const id = ++agent.id;
     agent.socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: { app: 'Google Chrome', ...args } } })}\n`);
     const { result } = await until(`an answer to ${name}`, () => agent.lines.find(line => line.id === id), 30_000);
-    const [{ text }] = result.content;
-    return result.isError ? { error: text } : JSON.parse(text);
+    const [{ text }, picture] = result.content;
+    return result.isError ? { error: text } : { ...JSON.parse(text), ...(picture && { picture: picture.data }) };
   },
   /** What the user says, as `[part of the question, answer, milliseconds]`. */
   say: (...all) => fs.writeFileSync(answers, JSON.stringify(all.map(([part, says, after = 0]) => [part, says, after]))),
@@ -184,12 +184,12 @@ const agent = {
 };
 const sockets = ['mcp', 'chrome'].map(one => path.join(folder, `${one}.sock`));
 /** The application of one test, before the extension looks for it. */
-async function beginApplication(isReal) {
+async function beginApplication({ isReal, settings }) {
   Object.assign(app, { socket: null, lines: [], stop: 0, id: 0, connections: 0 });
   if (!isReal) return new Promise(done => server.listen(sockets[1], done));
   fs.rmSync(`${folder}/answers.asked`, { force: true });
   agent.say();
-  application = spawn(path.join(root, 'target/debug/cursorious'), [], {
+  application = spawn(path.join(root, 'target/debug/cursorious'), settings, {
     stdio: ['ignore', 'ignore', 'inherit'], env: { ...process.env, CURSORIOUS_FOLDER: folder, CURSORIOUS_ANSWERS: answers },
   });
   await until('the application listens', () => sockets.every(one => fs.existsSync(one)));
@@ -329,8 +329,8 @@ async function endTest() {
   for (const one of [hits, dialogs]) one.length = 0;
   fs.rmSync(downloads, { recursive: true, force: true });
 }
-async function begin(isReal) {
-  await beginApplication(isReal);
+async function begin({ isReal, settings }) {
+  await beginApplication({ isReal, settings });
   const { id } = await devtools('Extensions.loadUnpacked', { path: path.join(root, 'extension') });
   if (id !== EXTENSION) throw new Error(`the extension has the id ${id}`);
   // At first there is no `chrome` in it.
@@ -449,7 +449,7 @@ const starting = (async () => {
   }
   return seen;
 })();
-for (const { name, test, isReal } of tests) {
+for (const { name, test, isReal, settings } of tests) {
   const [began, before] = [Date.now(), failed];
   if (names.length > 1) console.log(`--- ${name}`);
   let late;
@@ -457,7 +457,7 @@ for (const { name, test, isReal } of tests) {
     fail(new Error(`${name} is not done after ${LIMIT / 1000} s. Waiting for ${JSON.stringify([...waiting.values()].map(one => one.what))}`));
   }, LIMIT)));
   try {
-    const t = await Promise.race([begin(isReal), tooLate]);
+    const t = await Promise.race([begin({ isReal, settings }), tooLate]);
     if (isStarting) {
       isStarting = false;
       console.log(`       while it started: ${JSON.stringify(await starting)}`);

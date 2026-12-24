@@ -642,3 +642,119 @@ test('a stop ends the reading', async () => {
   go();
   assert.ok((await reading).error);
 });
+
+// --- Pictures
+
+const PNG = 'cGljdHVyZQ==';
+/** `field` and `text` are what the page itself has, as `[left, top, width, height]` in pixels of the screen. */
+async function openToSee({ field = [0, 0, 100, 40], input = '', said = 'Total', frames = {}, png = PNG } = {}) {
+  await open();
+  const see = { field, input, said, frames: { near: null, far: null, ...frames } };
+  const snap = nodes => [{ id: 1 }, ...nodes];
+  answers['DOMSnapshot.captureSnapshot'] = (_, tab, session) => (session ? snapshot({ far: { nodes: snap([]) } }) : snapshot({
+    main: { nodes: snap([
+      { id: 3, bounds: see.field, input: see.input, attributes: { type: 'password' } }, { id: 4, bounds: [0, 200, 100, 20], text: see.said },
+    ]) },
+    near: { nodes: snap([]) },
+  }));
+  answers['Accessibility.getFullAXTree'] = ({ frameId }) => ({
+    nodes: tree(['RootWebArea', '', 1, {}, frameId === 'main' ? [['textbox', 'Field', 3], ['StaticText', see.said, 4]] : []]),
+  });
+  answers['DOM.getBoxModel'] = ({ backendNodeId }) => {
+    const box = see.frames[backendNodeId === 70 ? 'near' : 'far'];
+    // As Chrome says it, wrapped in JSON.
+    if (!box) throw new Error('{"code":-32000,"message":"Could not compute box model."}');
+    const [x, y, w, h] = box;
+    const quad = [x, y, x + w, y, x + w, y + h, x, y + h];
+    return { model: { width: w, height: h, content: quad, border: quad } };
+  };
+  answers['Page.captureScreenshot'] = () => ({ data: png });
+  return see;
+}
+const shot = (...sites) => ask('shot', { tab: 7, sites });
+const pictures = () => calls.filter(c => c.method === 'Page.captureScreenshot').length;
+
+test('an ordinary page in a hidden tab gives a picture', async () => {
+  await openToSee();
+  assert.deepEqual(await shot(A), { ok: { png: PNG } });
+  // Nothing brings the tab or Chrome to the front.
+  assert.ok(!calls.some(c => ['Page.bringToFront', 'tabs.update', 'Target.activateTarget'].includes(c.method)));
+});
+
+test('no picture while a filled secret field is in view', async () => {
+  const see = await openToSee({ input: 'x' });
+  assert.deepEqual([await shot(A), pictures()], [{ error: 'secret' }, 0]);
+  // The view is 900 by 600, with two pixels of the screen for one.
+  see.field = [0, 1300, 100, 40];
+  assert.deepEqual(await shot(A), { ok: { png: PNG } });
+  // What an editor holds is known from the other tree only.
+  Object.assign(see, { field: [0, 0, 100, 40], input: '' });
+  const { 'Accessibility.getFullAXTree': real } = answers;
+  answers['Accessibility.getFullAXTree'] = () => ({ nodes: tree(['textbox', 'Field', 3, { value: 'hunter-one' }]) });
+  assert.deepEqual(await shot(A), { error: 'secret' });
+  answers['Accessibility.getFullAXTree'] = real;
+  assert.deepEqual(await shot(A), { ok: { png: PNG } });
+});
+
+test('no picture when the field is filled only between the two checks', async () => {
+  const see = await openToSee();
+  answers['Page.captureScreenshot'] = () => {
+    see.input = 'hunter-one';
+    return { data: PNG };
+  };
+  assert.deepEqual([await shot(A), pictures()], [{ error: 'secret' }, 1]);
+});
+
+test('no picture while the page repeats a secret, wherever its field is', async () => {
+  const see = await openToSee({ field: [0, 9000, 100, 40], input: 'hunter-one', said: 'You typed hunter-one' });
+  assert.deepEqual(await shot(A), { error: 'secret' });
+  see.said = 'You typed something';
+  assert.deepEqual(await shot(A), { ok: { png: PNG } });
+});
+
+test('no picture with a frame in view that is not allowed', async () => {
+  const see = await openToSee({ frames: { far: [0, 300, 200, 100] } });
+  assert.deepEqual([await shot(A), await shot(A, C), pictures()], [{ error: 'site' }, { error: 'site' }, 0]);
+  assert.deepEqual(await shot(A, B), { ok: { png: PNG } });
+  assert.deepEqual(await shot(B), { error: 'site' }, 'nor of a page that is not allowed');
+  // Below the view nothing of it can be seen.
+  see.frames.far = [0, 700, 200, 100];
+  assert.deepEqual(await shot(A), { ok: { png: PNG } });
+  // It comes while the picture is taken.
+  answers['Page.captureScreenshot'] = () => {
+    see.frames.near = [0, 0, 10, 10];
+    return { data: PNG };
+  };
+  assert.deepEqual(await shot(A), { error: 'site' });
+  // Where it is cannot be found out.
+  see.frames.near = null;
+  answers['DOM.getFrameOwner'] = () => {
+    throw new Error('It broke.');
+  };
+  assert.deepEqual(await shot(A), { error: 'site' });
+});
+
+test('no picture of two pages, after a stop, or longer than the application takes', async () => {
+  await openToSee({ png: 'A'.repeat(8 * 1024 * 1024) });
+  assert.match((await shot(A)).error, /too large/);
+
+  await openToSee();
+  const { 'Page.getFrameTree': tree } = answers;
+  answers['Page.captureScreenshot'] = () => {
+    answers['Page.getFrameTree'] = (...args) => {
+      const answer = tree(...args);
+      if (!args[2]) answer.frameTree.frame.loaderId = 'new';
+      return answer;
+    };
+    return { data: PNG };
+  };
+  assert.match((await shot(A)).error, /changed/);
+
+  await openToSee();
+  const go = hold('Page.captureScreenshot');
+  const taking = shot(A);
+  await until('it is taken', pictures);
+  await ask('stop', { stop: 1 });
+  go();
+  assert.ok((await taking).error);
+});

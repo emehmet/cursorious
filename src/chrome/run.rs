@@ -13,6 +13,7 @@ use crate::{
     direct,
     guard::Guard,
     hands::{clean, is_missing, quoted, shorten, Fields, Names, Place, Step},
+    image,
     keys::{self, Named},
     lock,
     policy::{is_break, judge, judge_address, unnamed, Act, Element, Verdict},
@@ -40,6 +41,8 @@ const ATTACH: Duration = Duration::from_secs(15);
 const GO: Duration = Duration::from_secs(30);
 /// The extension gives up a little earlier itself, see read.js.
 const READ: Duration = Duration::from_secs(8);
+/// Two looks at the page and the picture between them. The extension gives up earlier.
+const SHOT: Duration = Duration::from_secs(20);
 /// Looking at an element and acting on it. A page may be slow.
 const ACT: Duration = or_in_tests(10_000, 1000);
 /// How long a name is waited for.
@@ -65,6 +68,10 @@ const NO_SITE: &str =
 const UNSAVED: &str = "The page holds text that is not saved, so it stays.";
 /// Its name could be what must not be told.
 const UNTOLD: &str = "A field has changed what was typed, and what it holds now cannot be told.";
+const SITE_SHOWN: &str =
+    "There is no picture, as the page shows a frame of another site that is not allowed.";
+const SECRET_SHOWN: &str =
+    "There is no picture while a filled secret field, such as a password, a code or a card, or its content can be seen.";
 const NO_PAGE: &str = "This tab shows no page of the web, and only those can be used.";
 
 pub enum Target {
@@ -77,6 +84,8 @@ pub struct Args {
     /// `None` only looks.
     pub steps: Option<Vec<Step>>,
     pub positions: bool,
+    /// A picture is wanted, and whether the user has switched that on.
+    pub image: Option<bool>,
     /// The agent needs the tab no longer after this.
     pub last: bool,
 }
@@ -471,7 +480,7 @@ fn work(
     let _guard = keep_user(tab.channel.pid());
     let _working = tab.channel.work(tab.chrome_tab);
     let mut run = Run::new(tab, questions, client, args.steps.is_some(), args.positions);
-    run.is_last = args.last;
+    (run.is_last, run.image) = (args.last, args.image);
     run.all(url, args.steps.as_deref()).map_err(|mut e| {
         // With the page it has been told already.
         if run.sure().is_ok() && !e.contains("\nThe page now: ") {
@@ -665,6 +674,8 @@ pub struct Run<'a> {
     acts: bool,
     is_last: bool,
     positions: bool,
+    /// As in `Args`.
+    image: Option<bool>,
     started: Instant,
     /// How much of the time since then was spent on questions and other events.
     away: Duration,
@@ -711,6 +722,7 @@ impl<'a> Run<'a> {
             acts,
             is_last: false,
             positions,
+            image: None,
             started: Instant::now(),
             away: Duration::ZERO,
             waited: Duration::ZERO,
@@ -876,7 +888,7 @@ impl<'a> Run<'a> {
         }
         match steps {
             Some(steps) => self.steps(steps),
-            None => self.read().map(|page| self.report(&page)),
+            None => self.read().and_then(|page| self.told(&page)),
         }
     }
 
@@ -902,7 +914,7 @@ impl<'a> Run<'a> {
             }
         }
         match self.settled() {
-            Ok(page) => Ok(self.report(&page)),
+            Ok(page) => self.told(&page),
             Err(e) => {
                 self.sure()?;
                 let ran = match n {
@@ -937,6 +949,45 @@ impl<'a> Run<'a> {
             true => Ok(()),
             false => Err(Failure::Stopped.to_string()),
         }
+    }
+    /// With the picture, if one is wanted. A missing one is no failure, as the steps
+    /// have already run.
+    fn told(&mut self, page: &Page) -> Result<Value, String> {
+        let picture = self.image.map(|is_on| match is_on {
+            true => self.picture(page),
+            false => Err(image::SWITCHED_OFF.into()),
+        });
+        self.sure()?;
+        let mut result = self.report(page);
+        match picture {
+            None => {}
+            Some(Ok(picture)) => {
+                result["image"] = json!(picture.data);
+                result["image_scale"] = json!(picture.scale);
+            }
+            Some(Err(e)) => result["image_error"] = json!(e),
+        }
+        Ok(result)
+    }
+    /// The extension takes none that would show what `read` leaves out.
+    fn picture(&mut self, page: &Page) -> Result<image::Picture, String> {
+        if !page.is_read() {
+            return Err("There is no picture, as the page could not be read.".into());
+        }
+        let allowed = &self.tab.allowed;
+        let mut sites = allowed.sites.clone();
+        // Only with the questions switched off there are more of them.
+        let shown = page.frames.iter().map(|frame| &*frame.site);
+        let shown = shown.chain([&*page.url]).flat_map(Site::of);
+        sites.extend(shown.filter(|site| allowed.may(site)));
+        let sites: Vec<String> = sites.iter().map(Site::to_string).collect();
+        let answer = self.request("shot", json!({"sites": sites}), SHOT);
+        let answer = answer.map_err(|e| match e.as_str() {
+            "site" => SITE_SHOWN.into(),
+            "secret" => SECRET_SHOWN.into(),
+            _ => e,
+        })?;
+        image::of_tab(answer["png"].as_str().unwrap_or_default(), page.size)
     }
     fn report(&self, page: &Page) -> Value {
         let mut result = describe(page, self.tab.number, self.positions, self.started);
@@ -1610,6 +1661,7 @@ pub mod tests {
         pub allowed: Allowed,
         pub user: User<'a>,
         pub is_last: bool,
+        pub image: Option<bool>,
     }
     impl<'a> Client<'a> {
         pub fn new(says: impl FnMut(&str) -> bool + Send + 'a) -> Self {
@@ -1619,6 +1671,7 @@ pub mod tests {
                 allowed,
                 user: User::new(says),
                 is_last: false,
+                image: None,
             }
         }
         pub fn that_may(address: &str) -> Self {
@@ -1637,6 +1690,7 @@ pub mod tests {
                 target,
                 steps,
                 positions: false,
+                image: self.image,
                 last: self.is_last,
             };
             let Client { allowed, user, .. } = self;
@@ -1739,6 +1793,84 @@ pub mod tests {
             "{long}"
         );
         assert_eq!(chrome.commands(), ["tabs"], "nothing is attached");
+    }
+
+    /// A look with a picture, where the extension answers `shot` with this. Also gives
+    /// the sites it was sent, for each time.
+    fn pictured(client: &mut Client, is_on: bool, shot: Value) -> (Value, Vec<Value>) {
+        let place = Place::new();
+        client.allowed.renew(stop::count());
+        client.allowed.sites.insert(Site::of(SHOP).unwrap());
+        client.image = Some(is_on);
+        let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);
+        let target = Target::Number(chrome.number(7));
+        let result = client.call(&mut chrome, target, None, |chrome, command| {
+            if command["cmd"] != "shot" {
+                return false;
+            }
+            let mut answer = shot.clone();
+            answer["id"] = command["id"].clone();
+            chrome.is_told(answer);
+            true
+        });
+        let shots = chrome.heard.iter().filter(|c| c["cmd"] == "shot");
+        let sites = shots.map(|c| c["sites"].clone()).collect();
+        (result.unwrap(), sites)
+    }
+    /// One black pixel.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn a_picture_comes_with_the_page() {
+        let mut client = Client::new(|question| panic!("{question}"));
+        let (page, sites) = pictured(&mut client, true, json!({"ok": {"png": PNG}}));
+        assert_eq!(page["title"], "Cart");
+        assert!(page["image"].as_str().unwrap().starts_with("iVBOR"));
+        assert_eq!(page["image_scale"], 1.0 / 900.0);
+        assert_eq!(page["image_error"], Value::Null);
+        assert_eq!(sites, [json!(["https://shop.example"])]);
+    }
+    #[test]
+    fn no_picture_while_a_secret_is_filled() {
+        let mut client = Client::new(|question| panic!("{question}"));
+        let (page, _) = pictured(&mut client, true, json!({"error": "secret"}));
+        assert_eq!(
+            (&page["title"], &page["image"]),
+            (&json!("Cart"), &Value::Null)
+        );
+        assert_eq!(page["image_error"], SECRET_SHOWN);
+    }
+    #[test]
+    fn no_picture_with_a_frame_that_is_not_allowed() {
+        let mut client = Client::new(|question| panic!("{question}"));
+        let (page, sites) = pictured(&mut client, true, json!({"error": "site"}));
+        assert_eq!(
+            (&page["title"], &page["image"]),
+            (&json!("Cart"), &Value::Null)
+        );
+        assert_eq!(page["image_error"], SITE_SHOWN);
+        assert_eq!(sites, [json!(["https://shop.example"])]);
+        // With the questions switched off the frames of the page count as allowed.
+        client.allowed.all = true;
+        let (_, sites) = pictured(&mut client, true, json!({"error": "site"}));
+        let sites: HashSet<_> = sites[0].as_array().unwrap().iter().collect();
+        let wanted = [
+            json!("https://shop.example"),
+            json!("https://frame.example"),
+        ];
+        assert_eq!(sites, wanted.iter().collect());
+    }
+    #[test]
+    fn a_picture_needs_the_switch() {
+        let mut client = Client::new(|question| panic!("{question}"));
+        let (page, sites) = pictured(&mut client, false, json!({"ok": {"png": PNG}}));
+        // As for windows.
+        assert_eq!(page["image_error"], image::SWITCHED_OFF);
+        assert_eq!(
+            (&page["title"], &page["image"]),
+            (&json!("Cart"), &Value::Null)
+        );
+        assert!(sites.is_empty(), "nothing is taken");
     }
 
     #[test]
@@ -2280,6 +2412,7 @@ pub mod tests {
             target: Target::New(Url::parse(SHOP).unwrap()),
             steps: Some(vec![]),
             positions: false,
+            image: None,
             last: false,
         };
         let Client { allowed, user, .. } = &mut client;

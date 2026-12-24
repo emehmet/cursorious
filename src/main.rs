@@ -70,6 +70,10 @@ define_class!(
         fn toggle_show(&self, _sender: Option<&AnyObject>) {
             show::toggle();
         }
+        #[unsafe(method(toggleChrome:))]
+        fn toggle_chrome(&self, _sender: Option<&AnyObject>) {
+            chrome::host::toggle();
+        }
         #[unsafe(method(editNotes:))]
         fn edit_notes(&self, _sender: Option<&AnyObject>) {
             std::thread::spawn(notes::edit);
@@ -85,6 +89,10 @@ define_class!(
             }
             if item.action() == Some(sel!(toggleShow:)) {
                 item.setState(show::enabled() as isize);
+            }
+            if item.action() == Some(sel!(toggleChrome:)) {
+                let title = chrome::host::title(chrome::host::is_connected(), turkish());
+                item.setTitle(&NSString::from_str(title));
             }
             true
         }
@@ -205,6 +213,10 @@ fn main() {
     let show_item = item(show_title, sel!(toggleShow:));
     unsafe { show_item.setTarget(Some(&target)) };
     menu.addItem(&show_item);
+    // It says what it does right before the menu opens.
+    let chrome_item = item(chrome::host::title(false, turkish()), sel!(toggleChrome:));
+    unsafe { chrome_item.setTarget(Some(&target)) };
+    menu.addItem(&chrome_item);
     let notes_item = item(notes_title, sel!(editNotes:));
     unsafe { notes_item.setTarget(Some(&target)) };
     menu.addItem(&notes_item);

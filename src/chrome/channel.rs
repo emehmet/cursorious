@@ -26,7 +26,10 @@ use tokio::{
         unix::{OwnedReadHalf, OwnedWriteHalf},
         UnixStream,
     },
-    sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+    sync::{
+        mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
+        Notify,
+    },
 };
 
 /// What the extension has to speak.
@@ -267,6 +270,8 @@ pub struct Channel {
     out: UnboundedSender<String>,
     state: Mutex<State>,
     news: Condvar,
+    /// The user has disconnected Chrome.
+    closed: Notify,
 }
 
 /// A call works in this tab as long as this exists.
@@ -437,6 +442,11 @@ impl Channel {
         self.news.notify_all();
     }
 
+    /// The bridge ends with it, and the extension lets every tab go.
+    pub fn close(&self) {
+        self.closed.notify_one();
+    }
+
     /// The tab is let go. What has happened there is told to the next call all the same.
     pub fn release(&self, chrome_tab: i64) {
         self.tell("release", json!({"tab": chrome_tab}));
@@ -605,6 +615,7 @@ async fn client(stream: UnixStream, owner: u32) -> Option<()> {
         out,
         state: Mutex::default(),
         news: Condvar::new(),
+        closed: Notify::new(),
     });
     let _open = Open(channel.clone());
     lock(&CHANNELS).push(channel.clone());
@@ -613,7 +624,11 @@ async fn client(stream: UnixStream, owner: u32) -> Option<()> {
             channel.receive(&line);
         }
     };
-    tokio::select! { _ = read_lines => {}, _ = write_lines(write, lines) => {} }
+    tokio::select! {
+        _ = read_lines => {},
+        _ = write_lines(write, lines) => {},
+        _ = channel.closed.notified() => {},
+    }
     Some(())
 }
 
@@ -1366,6 +1381,18 @@ pub mod tests {
         );
         chrome.shows(7, 3);
         assert_eq!(chrome.command()["cmd"], "activate");
+    }
+
+    #[test]
+    fn a_closed_channel_ends_the_bridge() {
+        let place = Place::new();
+        let (mut one, other) = (place.chrome(), place.chrome());
+        one.write.set_read_timeout(Some(LONG)).unwrap();
+        one.channel.close();
+        wait_for("it stays", || one.channel.is_gone());
+        assert!(!other.channel.is_gone());
+        // The bridge reads the end, and Chrome closes the port with it.
+        assert_eq!(one.read.read_line(&mut String::new()).unwrap(), 0);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 // application, and this carries it out.
 import * as act from './act.js';
 import { connect } from './link.js';
-import { hide, read } from './read.js';
+import { hide, read, shot } from './read.js';
 import * as tabs from './tabs.js';
 import * as windows from './windows.js';
 
@@ -15,6 +15,7 @@ const commands = {
   activate: ({ tab }) => windows.activate(tab),
   read,
   hide,
+  shot,
   go: ({ tab, url, stop }) => tabs.go(tab, url, stop),
   held: ({ hold, allow }) => tabs.decide(hold, allow === true),
   dialog: ({ tab, dialog, accept }) => tabs.answer(tab, dialog, accept === true),

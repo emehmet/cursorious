@@ -34,11 +34,21 @@ pub async fn call(told: &Told, args: Args, ticket: u64, ask: Ask) -> Result<Valu
         let _last = args.last.then(lock::Last::tab);
         let mut allowed = allowed.lock().unwrap_or_else(|e| e.into_inner());
         allowed.renew(ticket);
-        allowed.all = consent::allow_all();
+        allowed.all = consent::allow_all_sites();
         let mut questions = Dialogs::new(ask, ticket);
         autoreleasepool(|_| run::call(&mut allowed, &mut questions, &client, &args))
     };
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|_| "The call failed unexpectedly.".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_versions_agree() {
+        let manifest = include_str!("../../extension/manifest.json");
+        let manifest: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+    }
 }

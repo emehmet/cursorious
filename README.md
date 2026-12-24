@@ -80,6 +80,42 @@ when you press Esc twice. "Show its window and pointer" in the menu turns it off
 No step waits for the drawing. Filling a form took 663 ms without it and 666 ms
 with it, two clicks 755 and 742 ms (medians of six).
 
+## One tab in Chrome
+
+In Google Chrome the agent can work in one tab while you go on in another, in the same
+window. It reads the page as text, and presses, types and scrolls there. Its tab does not
+come to the front, and your window is not reserved. Tabs it opens stand in a group with its
+name and stay open when it is done.
+
+**To connect Chrome,** choose "Connect Chrome…" in the menu. The Finder shows a folder
+named `extension`, and a dialog tells the three steps:
+
+1. Open `chrome://extensions` in Chrome.
+2. Switch on "Developer mode" at the top right.
+3. Drag the folder onto that page.
+
+The menu then says "Disconnect Chrome", which undoes it. It needs Chrome 125 or later. After
+an update of Cursorious, restart Chrome once so that it loads the new extension.
+
+**What you are asked:**
+
+- Once, until you stop it or Cursorious quits: whether the agent may use Chrome, then
+  each site before it is read or opened, and each tab of yours before the agent does
+  something in it. `mail.google.com` and `docs.google.com` are two sites. A frame of another
+  site inside a page is one of its own.
+- Every time: a risky press, right before it, and leaving the page in a tab of yours.
+- Always, also with "Allow everything, don't ask": a yes-or-no question of the page, and
+  leaving a page with text that is not saved.
+
+If "Allow everything" was on before version 1.2, you are asked once whether it includes the
+sites in Chrome. No answer within 45 seconds is a no. The sites are also asked for when the
+agent uses the Chrome window without a tab.
+
+**The bar in Chrome** that says "Cursorious started debugging this browser" is how Chrome
+shows that an extension works in a tab. It goes about eight seconds after the last call.
+**Cancel in that bar is the same as Stop.** The sign in the corner names the site. If you
+type or click in the agent's tab, the agent waits until you have paused for two seconds.
+
 ## How reliable
 
 We ran tasks of
@@ -227,6 +263,11 @@ been scrolled out of view is scrolled into view first. With `"open": true` it
 starts the application first, if it is not running or has no
 window. Only installed applications can be started, not one in a download folder.
 
+In Google Chrome both tools take `"tab"`: `look` with `"list"` returns the open tabs with
+their sites, `do` with `"new"` and `"url"` opens one behind yours, and a number from the list
+works with that tab. `{"go": "https://…"}` opens another page in it. Menus and dragging do
+not work in a tab.
+
 When an application has several windows, the answer lists their titles under
 `windows`. Both tools take `"window": "notes.txt"` to work with one of them. Text
 and keys go to that window only.
@@ -284,6 +325,10 @@ permission; restart Cursorious after you allow it. The agent gets a single
 picture when it asks for one. It shows the windows of that one application and
 nothing else on your screen, and it is not saved to disk. Hiding keys and card
 numbers does not work in pictures.
+
+A picture of a tab in Chrome needs the same switch, but not Screen Recording, as Chrome
+takes it. There is none while a filled secret field or a frame of a site you have not
+allowed is in view.
 
 With pictures on, an application that describes nothing at all, such as GnuCash,
 can be read as well: Cursorious recognizes the text in its window with Apple's
@@ -345,7 +390,8 @@ No notes were used in the benchmark runs above.
   buttons without asking you.
 - **Some applications are never available,** including common terminals, code
   editors, password managers, System Settings and Cursorious itself.
-- **Password fields** are not read, and typing into one is refused.
+- **Password fields** are not read, and typing into one is refused. In a tab of Chrome this
+  is also true of fields for one-time codes and cards.
 - **No network port.** The app listens on a Unix socket that only your user
   account can open. There are no shell, file or clipboard tools.
 
@@ -359,7 +405,8 @@ No notes were used in the benchmark runs above.
   text is not. Only allow applications whose content you are willing to share.
 - Text in a window can contain instructions written to trick an agent. The
   tools tell the agent to treat it as data, but cannot guarantee that it does.
-- Web browsers are not blocked. Think before you allow one.
+- Web browsers are not blocked. Think before you allow one. Only in Google Chrome you are
+  asked for each site.
 - In a tab of Chrome a page can always press its own buttons and fill its own fields. So
   one that works against the agent can also make a press or a text land on another part
   of the same page. What goes to other sites is held back, with a few gaps: a page that
@@ -367,6 +414,26 @@ No notes were used in the benchmark runs above.
   frame that crashes and comes back in the moment of an input. A field that turns into a
   password while it is typed into can keep what was typed.
 - Editors that use `designMode` cannot be typed into in a tab.
+- Tabs work in Google Chrome only, not in Beta, Dev, Canary, Chromium or other browsers. A
+  picture of a whole Chrome window needs macOS 14.2 or later.
+- Chrome lets a tab go when it shows a PDF, or when another extension puts a frame into the
+  page, as some password managers do. The agent is told.
+- In a tab only you choose files and use sign-in windows. Calendars and similar pop-ups of
+  Chrome are filled in by value, not pressed.
+- Nobody asks about unsaved text when you quit Chrome or close the agent's tab during a
+  call, or when a page goes back to one that Chrome has kept.
+- "Back" in the agent's tab loads the page again.
+- A question of the page can bring Chrome to the front for a moment. So can a page that
+  opens a tab in an unusual way, and one request to that address may have gone out by then.
+- Your questions show titles and addresses of tabs as they are, also when something private
+  is in them. The agent sees a title once you have allowed the site.
+- In a tab, password fields, one-time codes and card fields are hidden, also where the page
+  repeats them. A secret that is split up or encoded is not recognised, nor one that you
+  type while a call only waits.
+- Without `tab`, through the window, only password fields are hidden, not one-time codes,
+  card codes or a password that is being shown. The list Chrome shows after a download can
+  stop the work until you close it, and a frame of another site that appears in the last
+  moment before a press can get it.
 - Windows on another desktop (Space) are usually not listed.
 - Some applications, Pinta among them, do not describe their controls to macOS.
   There the agent needs window pictures.
@@ -389,6 +456,8 @@ No notes were used in the benchmark runs above.
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
+node --test extension/test/
+cargo build && node tests/chrome/run.js shot   # in a Chrome of its own, which shows a window
 ```
 
 | File | Purpose |
@@ -411,6 +480,8 @@ cargo clippy --all-targets -- -D warnings
 | `src/consent.rs` | The approval dialog |
 | `src/stop.rs` | Double Esc |
 | `src/server.rs` | MCP, the socket and the stdio bridge |
+| `src/chrome/` | Work in one tab of Chrome, and the sites you have allowed |
+| `extension/` | The Chrome extension, which carries out what the app decides |
 
 ## License
 

@@ -620,3 +620,65 @@ export async function read({ tab, sites, stop }) {
     })),
   };
 }
+
+// --- A picture of it
+
+/** The application takes no longer line, see bridge.rs. This leaves room for what is around the picture. */
+const LONGEST_PICTURE = 8 * 1024 * 1024 - 1024;
+/** What Chrome says of the place of something that is not shown. */
+const NOT_SHOWN = /Could not compute box model/;
+
+/**
+ * Whether a secret field with something in it can be seen, or a secret elsewhere in what
+ * is seen. Where the frame is may be unknown, and then all of it counts as seen.
+ */
+function showsSecret({ nodes, boxes, seen }, hide) {
+  const isSeen = ({ rect }) => !seen || isIn(rect, seen);
+  const filled = new Set(nodes.filter(node => text(node.value?.value)).map(node => node.backendDOMNodeId));
+  const isShown = ([id, box]) => box.secret && isSeen(box) && (filled.has(id) || box.contents.some(text));
+  if ([...boxes].some(isShown)) return true;
+  const of = part => new Map([[null, part]]);
+  const { controls, texts, areas } = compact(of(nodes), of(boxes), of(seen), LIMITS, hide);
+  return [...controls, ...texts, ...areas].some(item => isSeen(item) && /\[hidden\]/.test(`${item.name} ${item.value}`));
+}
+
+/** Fails if the view shows what `read` would not give. Otherwise it tells the documents in it. */
+async function sight(tab, sites) {
+  const all = await frames(tab);
+  const isAllowed = allowing(sites);
+  if (!isAllowed(all[0])) throw new Error('site');
+  const view = measure(tab, all[0]);
+  const place = placing(tab, all, view);
+  // One whose place cannot be found out counts as shown.
+  const isShown = frame => place(frame).then(({ seen: [, , w, h] }) => w > 0 && h > 0, error => !NOT_SHOWN.test(error.message));
+  const areShown = await Promise.all(all.map(isShown));
+  const shown = all.filter((_, i) => areShown[i]);
+  if (!shown.every(isAllowed)) throw new Error('site');
+  const parts = await Promise.all(shown.map(reading(tab, all, view)));
+  // Also those of frames that are not shown, as far as the last look has found them.
+  const hide = hidingAll(secretsIn(parts).union(remembered(tab, all[0].loader) ?? new Set()));
+  if (parts.some(part => showsSecret(part, hide))) throw new Error('secret');
+  return shown.map(({ frame, loader }) => `${frame} ${loader}`).join();
+}
+
+/**
+ * The part of the page that can be seen, as a PNG. Only the error tells why there is
+ * none: `site` for a frame that is not allowed, `secret` for a filled secret field.
+ */
+export async function shot({ tab, sites, stop }) {
+  if (!Array.isArray(sites)) throw new Error('The sites are missing.');
+  const inTime = async work => {
+    const late = wait(PAGE).then(() => {
+      throw new Error('The page does not answer, so there is no picture.');
+    });
+    const result = await Promise.race([work, late]);
+    check(stop);
+    return result;
+  };
+  const before = await inTime(sight(tab, sites));
+  const { data } = await inTime(command(tab, null, 'Page.captureScreenshot', { format: 'png' }));
+  // Something may have come into view before it was taken.
+  if ((await inTime(sight(tab, sites))) !== before) throw new Error(PAGE_CHANGED);
+  if (data.length > LONGEST_PICTURE) throw new Error('The picture is too large.');
+  return { png: data };
+}

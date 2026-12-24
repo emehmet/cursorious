@@ -1,0 +1,60 @@
+// A picture of a tab behind the user's: it shows that page, changes nothing there,
+// and there is none while it would show a secret or a site nobody has allowed.
+export const sizeOf = png => {
+  const bytes = Buffer.from(png, 'base64');
+  return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
+};
+
+export default async t => {
+  const { app, load, ok, page, quiet, site, otherSite, sleep, until } = t;
+  const { tab } = await app.ask('open', { group: 'Claude' });
+  await app.ask('attach', { tab });
+  const shot = (...sites) => app.ask('shot', { tab, sites }).catch(error => ({ error: error.message }));
+  const isPicture = ({ png }) => /^iVBOR/.test(png);
+
+  await load(tab, `${site}/secrets.html`);
+  await page(tab, `(() => {
+    document.body.innerHTML = '<div style="position:fixed;inset:0;background:rgb(10,200,30)"></div>';
+    window.resized = 0;
+    addEventListener('resize', () => resized++);
+  })()`);
+  let png;
+  await quiet('a picture is taken behind the tab of the user', async () => ({ png } = await shot(site)), isPicture);
+  const wanted = await page(tab, '[innerWidth * devicePixelRatio, innerHeight * devicePixelRatio]');
+  ok('it has every pixel of the view', `${sizeOf(png)}` === `${wanted}`, sizeOf(png), wanted);
+  // Read by the page itself, so that no library is needed.
+  const color = await page(tab, `(async () => {
+    const image = new Image();
+    image.src = 'data:image/png;base64,${png}';
+    await image.decode();
+    const context = Object.assign(document.createElement('canvas'), { width: 9, height: 9 }).getContext('2d');
+    context.drawImage(image, 0, 0);
+    return [...context.getImageData(5, 5, 1, 1).data];
+  })()`);
+  ok('it shows the page of the agent', Math.abs(color[1] - 200) < 40 && color[0] < 120 && color[2] < 120, color);
+  ok('the page does not notice', (await page(tab, 'resized')) === 0);
+
+  await load(tab, `${site}/secrets.html`);
+  const secret = await shot(site);
+  ok('there is none while a filled secret field is in view', secret.error === 'secret', secret.error);
+  await page(tab, `document.querySelectorAll('input, textarea').forEach(field => (field.value = '')); document.querySelector('[contenteditable]').textContent = ''`);
+  // One is in a closed shadow, and its value stays.
+  ok('nor while one is left', (await shot(site)).error === 'secret');
+  await page(tab, `document.getElementById('host').remove(); document.querySelectorAll('p, button').forEach(one => one.remove())`);
+  // An attribute still tells what was in the field.
+  await page(tab, `document.querySelectorAll('input').forEach(field => field.removeAttribute('value')); document.querySelector('textarea').textContent = ''`);
+  const empty = await shot(site);
+  ok('but there is with empty ones', isPicture(empty), empty.error);
+
+  await load(tab, `${site}/read.html?localhost`);
+  const above = await shot(site);
+  ok('a frame of another site below the view does not matter', isPicture(above), above.error);
+  await page(tab, 'document.getElementById("frame").scrollIntoView()');
+  await until('the frame is there', async () => (await app.ask('read', { tab, sites: [site, otherSite] })).frames[0]?.read);
+  const some = await shot(site);
+  ok('there is none with it in view', some.error === 'site', some.error);
+  const all = await shot(site, otherSite);
+  ok('unless it is allowed', isPicture(all), all.error);
+  await sleep(100);
+  ok('nor of a page that is not allowed', (await shot(otherSite)).error === 'site');
+};

@@ -9,11 +9,12 @@ use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize, Type};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGDataProvider,
-    CGImage, CGImageAlphaInfo, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
+    CGImage, CGImageAlphaInfo, CGInterpolationQuality, CGPreflightScreenCaptureAccess,
+    CGRequestScreenCaptureAccess,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSDataBase64EncodingOptions, NSDictionary, NSError, NSPoint, NSRect,
-    NSSize, NSUserDefaults,
+    ns_string, NSArray, NSData, NSDataBase64DecodingOptions, NSDataBase64EncodingOptions,
+    NSDictionary, NSError, NSPoint, NSRect, NSSize, NSString, NSUserDefaults,
 };
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
@@ -31,6 +32,9 @@ use std::{
 
 /// Models shrink larger pictures, and then their coordinates no longer fit.
 const MAX_SIDE: f64 = 1500.0;
+/// For tabs of Chrome too.
+pub const SWITCHED_OFF: &str =
+    "Window pictures are switched off. The user can allow them in the Cursorious menu.";
 
 pub fn enabled() -> bool {
     NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("allowImages"))
@@ -48,7 +52,7 @@ pub fn toggle() {
 pub struct Picture {
     /// A PNG, encoded as Base64.
     pub data: String,
-    /// Picture pixels per window point.
+    /// Picture pixels per point of the window or page.
     pub scale: f64,
 }
 
@@ -68,6 +72,52 @@ pub fn take(pid: i32, ticket: u64, pages: Option<&[ax::Rect]>) -> Result<Picture
         return Err("Stopped by the user.".into());
     }
     Ok(Picture { data, scale })
+}
+
+/// From a PNG the extension has taken of a tab. `size`: of the page, in points. It becomes
+/// as large as one of a window.
+pub fn of_tab(png: &str, size: [i64; 2]) -> Result<Picture, String> {
+    let unclear = "The picture from Chrome cannot be read.";
+    let image = decode(png).ok_or(unclear)?;
+    let [w, h] = size.map(|side| side as f64);
+    if w < 1.0 || h < 1.0 {
+        return Err(unclear.into());
+    }
+    let taken = CGImage::width(Some(&image)) as f64 / w;
+    let scale = (MAX_SIDE / w.max(h)).min(1.0).min(taken);
+    let image = resized(&image, w * scale, h * scale).ok_or(unclear)?;
+    let data = encode(&image).ok_or("The picture could not be encoded.")?;
+    Ok(Picture { data, scale })
+}
+fn decode(png: &str) -> Option<CFRetained<CGImage>> {
+    let data = NSData::initWithBase64EncodedString_options(
+        NSData::alloc(),
+        &NSString::from_str(png),
+        NSDataBase64DecodingOptions::empty(),
+    )?;
+    let image = NSBitmapImageRep::imageRepWithData(&data)?.CGImage()?;
+    Some(Type::retain(&*image))
+}
+fn resized(image: &CGImage, w: f64, h: f64) -> Option<CFRetained<CGImage>> {
+    let (w, h) = (w.round().max(1.0), h.round().max(1.0));
+    let space = CGColorSpace::new_device_rgb()?;
+    let alpha = CGImageAlphaInfo::PremultipliedLast.0;
+    let (columns, rows) = (w as usize, h as usize);
+    let context = unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            columns,
+            rows,
+            8,
+            0,
+            Some(&space),
+            alpha,
+        )
+    }?;
+    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+    let whole = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w, h));
+    CGContext::draw_image(Some(&context), whole, Some(image));
+    CGBitmapContextCreateImage(Some(&context))
 }
 
 /// Before macOS 14.2 the previews and bubbles of a window cannot be left out.
@@ -168,10 +218,7 @@ unsafe impl Send for Shot {}
 /// application may be in it, such as a preview of a tab.
 fn shoot(pid: i32, zoom: f64, alone: bool) -> Result<(Shot, f64), String> {
     if !enabled() {
-        return Err(
-            "Window pictures are switched off. The user can allow them in the Cursorious menu."
-                .into(),
-        );
+        return Err(SWITCHED_OFF.into());
     }
     if !CGPreflightScreenCaptureAccess() {
         return Err("Cursorious has no Screen Recording permission. The user can allow it in System Settings > Privacy & Security, then restart Cursorious.".into());
@@ -343,7 +390,7 @@ mod tests {
     #[test]
     fn pictures_are_off_until_the_user_switches_them_on() {
         assert!(!enabled());
-        assert!(take(1, stop::count(), None).is_err_and(|e| e.contains("switched off")));
+        assert!(take(1, stop::count(), None).is_err_and(|e| e == SWITCHED_OFF));
     }
 
     /// A picture whose every pixel tells where it is.
@@ -377,6 +424,32 @@ mod tests {
         rows.flat_map(|r| r.chunks(4).map(|p| p.try_into().unwrap()))
             .collect()
     }
+    #[test]
+    fn a_picture_of_a_tab_has_a_pixel_for_each_point() {
+        // The screen has two pixels for one point, and a large page is made smaller.
+        for (pixels, points, wanted, scale) in [
+            ((180, 120), [90, 60], (90, 60), 1.0),
+            ((90, 60), [90, 60], (90, 60), 1.0),
+            ((400, 300), [3000, 2250], (400, 300), 400.0 / 3000.0),
+            ((3200, 20), [2000, 12], (1500, 9), 0.75),
+        ] {
+            let sent = encode(&sample(pixels.0, pixels.1)).unwrap();
+            let picture = of_tab(&sent, points).unwrap();
+            assert_eq!(picture.scale, scale);
+            let found = decode(&picture.data).unwrap();
+            let size = (CGImage::width(Some(&found)), CGImage::height(Some(&found)));
+            assert_eq!(size, wanted);
+        }
+        for (sent, points) in [
+            ("", [90, 60]),
+            ("bm90IGEgcGljdHVyZQ==", [90, 60]),
+            ("%", [90, 60]),
+        ] {
+            assert!(of_tab(sent, points).is_err());
+        }
+        assert!(of_tab(&encode(&sample(9, 9)).unwrap(), [0, 0]).is_err());
+    }
+
     #[test]
     fn everything_but_the_pages_is_painted_over() {
         let (w, h) = (80, 60);
