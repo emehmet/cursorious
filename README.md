@@ -90,8 +90,8 @@ whole screen, so Cursorious asks first, right before the step that needs it:
   it asks again. Calls that come meanwhile run in front as well.
 - An agent can also send `"front": true` to work in front from the first step on. You are
   asked just the same.
-- With "Allow everything, don't ask" the window comes to the front without a question. The
-  sign still shows it, and Esc twice ends it.
+- You are asked this with "Allow everything, don't ask" as well. That setting switches off
+  the other questions only.
 
 ### See where it works
 
@@ -447,11 +447,11 @@ No notes were used in the benchmark runs above.
 - **Press Esc twice to stop.** The running call ends and all approvals are
   withdrawn. The menu bar icon can do the same.
 - **The whole screen needs your yes too,** right before a step that does not work behind
-  your windows.
-- **You can switch the questions off** with "Allow everything, don't ask" in the
+  your windows. No setting switches this question off.
+- **You can switch the other questions off** with "Allow everything, don't ask" in the
   menu. It is off by default, an agent has no tool to turn it on, and pressing
   Esc twice turns it off again. The agent can then press delete, send and pay
-  buttons, and use the whole screen, without asking you.
+  buttons without asking you.
 - **Some applications are never available,** including common terminals, code
   editors, password managers, System Settings and Cursorious itself.
 - **Password fields** are not read, and typing into one is refused. In a tab of Chrome this

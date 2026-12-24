@@ -169,7 +169,7 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":look_tab,"positions":positions,"image":image}},
          "annotations":{"readOnlyHint":true}},
         {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. In Chrome's window for files rows_left_out counts the rows that are not in view: press or double_click such a file by its exact name, which scrolls to it, or use scroll. Add #2 to a name for the second control with that name. One without a name is given as look shows it, here and in fill: \"[TextField]\" or \"[PopUpButton]#2\"; such a number can change when controls come or go.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button and checks the result. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move, drag_to, pressing a pop-up button and some other steps need the window in front. Just send them: Cursorious asks the user itself when it comes to such a step, and then goes on there. If the user says no, the steps before it have run; do not send it again unless they tell you to.",
-         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":do_tab,"url":url,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the window to the front from the first step on and use the real pointer and keyboard. This reserves the whole screen, so Cursorious asks the user itself, unless they have switched its questions off. Usually leave it out, as a step that needs the front asks for it. Only to reach a window on another desktop, or when an answer names it."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The user then has the window, the tab or the screen back at once. Without it that takes 8 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
+         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":do_tab,"url":url,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the window to the front from the first step on and use the real pointer and keyboard. This reserves the whole screen, so Cursorious asks the user itself, also when they have switched its other questions off. Usually leave it out, as a step that needs the front asks for it. Only to reach a window on another desktop, or when an answer names it."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The user then has the window, the tab or the screen back at once. Without it that takes 8 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
     ]})
 }
 
@@ -405,10 +405,11 @@ fn front_question(app: &str, need: Need, turkish: bool) -> (String, String) {
         ),
     }
 }
-/// Comes before the window goes to the front, every time. `all`: the questions are off.
-fn allow_front(ask: &Ask, app: &str, need: Need, ticket: u64, all: bool) -> Result<(), String> {
+/// Comes before the window goes to the front, every time, also when the user has switched
+/// the other questions off.
+fn allow_front(ask: &Ask, app: &str, need: Need, ticket: u64) -> Result<(), String> {
     let (header, message) = front_question(app, need, turkish());
-    let is_yes = all || ask(&header, &message, ticket, &|| false);
+    let is_yes = ask(&header, &message, ticket, &|| false);
     if stop::count() != ticket {
         return Err("Stopped by the user.".into());
     }
@@ -717,7 +718,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     };
     if front && !goes_on {
         let (ask, name) = (state.ask.clone(), app.name.clone());
-        let work = move || allow_front(&ask, &name, Need::Sent, ticket, consent::allow_all());
+        let work = move || allow_front(&ask, &name, Need::Sent, ticket);
         tokio::task::spawn_blocking(work)
             .await
             .map_err(|_| "The call failed unexpectedly.".to_string())??;
@@ -823,7 +824,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                 }
             };
             let go_front = |need: Need| {
-                allow_front(&ask, &name, need, ticket, consent::allow_all())?;
+                allow_front(&ask, &name, need, ticket)?;
                 is_front.set(true);
                 hold_screen()
             };
@@ -1155,21 +1156,20 @@ mod tests {
     }
 
     #[test]
-    fn the_screen_is_asked_for_unless_the_questions_are_off() {
+    fn the_screen_is_asked_for_every_time() {
         let _alone = stop::ALONE.lock().unwrap_or_else(|e| e.into_inner());
         let ticket = stop::count();
-        let ask = |says: bool, need, all| {
+        // No setting reaches it, so it cannot be switched off.
+        let ask = |says: bool, need| {
             let client = Client::new(says);
-            let result = allow_front(&client.state.ask, "Pinta", need, ticket, all);
+            let result = allow_front(&client.state.ask, "Pinta", need, ticket);
             (result, client.asked())
         };
-        let (result, asked) = ask(true, Need::Drag, false);
+        let (result, asked) = ask(true, Need::Drag);
         assert!(result.is_ok() && asked.len() == 1);
         assert!(asked[0].contains("“Pinta”"), "{asked:?}");
-        let (result, asked) = ask(false, Need::Drag, true);
-        assert!(result.is_ok() && asked.is_empty());
         for need in [Need::Drag, Need::Sent] {
-            let (result, asked) = ask(false, need, false);
+            let (result, asked) = ask(false, need);
             assert_eq!(asked.len(), 1);
             assert!(result.unwrap_err().contains("did not allow"));
         }
@@ -1178,7 +1178,7 @@ mod tests {
             stop::stop();
             false
         });
-        let error = allow_front(&stops, "Pinta", Need::Drag, ticket, false).unwrap_err();
+        let error = allow_front(&stops, "Pinta", Need::Drag, ticket).unwrap_err();
         assert_eq!(error, "Stopped by the user.");
     }
 
