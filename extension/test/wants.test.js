@@ -210,6 +210,17 @@ test('what became secret after the last look is known from the next input on', a
     assert.equal(await whileStuck('Code 482913'), null, 'nobody knows what is secret now');
   }
 });
+test('a page that is only busy is not told of from before', async t => {
+  await ready();
+  begin();
+  page.loader = 'first';
+  await ask('read', { tab: 7, sites: ['https://a.example'] });
+  answers['Page.getFrameTree'] = () => new Promise(() => {});
+  const work = ask('hide', { tab: 7, sites: ['https://a.example'], page: 'first', texts: ['Code 482913'] });
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now + 2000);
+  assert.deepEqual((await work).ok, [null]);
+});
 test('the secrets of a page count whatever else is asked about', async () => {
   await ready();
   begin();

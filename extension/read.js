@@ -463,12 +463,14 @@ function reading(tab, all, view) {
 const secretsIn = parts => parts.reduce((all, part) => all.union(part.secrets), new Set());
 /**
  * Keeps those of the document `page` for the time when it cannot answer. Frames that
- * were not looked at this time keep theirs. Null for one that did not answer.
+ * were not looked at this time keep theirs. Null for one that did not answer, which
+ * counts only as long as it is among `all`.
  */
-function remember(tab, page, found) {
+function remember(tab, page, all, found) {
   const known = memory(tab);
   if (known.page !== page) Object.assign(known, { page, frames: new Map() });
   for (const [frame, secrets] of found) known.frames.set(frame, secrets ?? null);
+  for (const [frame, secrets] of known.frames) if (!secrets && !all.some(one => one.frame === frame)) known.frames.delete(frame);
 }
 /** Null if it is another document, or one of the frames has not answered. */
 function remembered(tab, page) {
@@ -492,7 +494,7 @@ export async function hiding(tab, sites, ms) {
     const parts = await Promise.all(all.filter(isWanted).map(reading(tab, all, measure(tab, all[0]))));
     // These may already be of the next page.
     if ((await frames(tab))[0].loader !== page) return null;
-    remember(tab, page, parts.map(part => [part.frame.frame, part.secrets]));
+    remember(tab, page, all, parts.map(part => [part.frame.frame, part.secrets]));
     const secrets = secretsIn(parts);
     return { parts, hide: hidingAll(secrets), page, secrets };
   };
@@ -600,7 +602,7 @@ export async function read({ tab, sites, stop }) {
     after.some(now => now.frame === frame && now.loader === loader && now.origin === origin);
   if (!isSame(main)) throw new Error(PAGE_CHANGED);
   const known = [page, ...rest.filter(Boolean)];
-  remember(tab, main.loader, [main, ...others].filter(frame => working.has(frame)).map(frame =>
+  remember(tab, main.loader, all, [main, ...others].filter(frame => working.has(frame)).map(frame =>
     [frame.frame, known.find(part => part.frame === frame)?.secrets]));
   const hide = hidingAll(secretsIn(known));
   const parts = known.filter(part => isSame(part.frame));

@@ -1,5 +1,5 @@
 // The tabs the debugger is attached to.
-import { AHEAD, BINDING, GUARD, LEAVE, ON, WOULD_ASK, off } from './guard.js';
+import { AHEAD, BINDING, GUARD, LEAVE, ON, WOULD_ASK, leaveBy, off } from './guard.js';
 import { ARRIVED, GATE, HOLD, WORLD } from './gate.js';
 import { EMPTY, Told, check, send } from './link.js';
 import { expect } from './opened.js';
@@ -216,7 +216,7 @@ async function takeBack(state, session) {
     const all = await tree(state, session).catch(() => []);
     // Before the guard here too, see `prepare`.
     await Promise.allSettled(all.map(frame => inWorld(state, frame, state.shutting ?? GATE)));
-    await everywhere(state, state.isOn ? `${GUARD}; ${ON}` : GUARD, session);
+    await (state.isOn ? guardOn(state, session) : everywhere(state, GUARD, session));
   }
 }
 const removeScript = (state, session, identifier) =>
@@ -759,6 +759,29 @@ function hearArrival(state, session, payload, context) {
 }
 
 /**
+ * Until the page has heard that it may leave. While the page itself is busy nothing
+ * runs in it, but a frame of another site must not keep the guards off by that. The
+ * time of a dialog is that of the user, so after one the frame gets its time anew.
+ */
+async function mayLeave(state, session, context) {
+  const run = expression =>
+    tell(state, session, 'Runtime.evaluate', { expression, contextId: context, returnByValue: true }).then(a => a.result?.value, () => null);
+  if (!session) return void (await run(LEAVE));
+  for (let hadDialog = true; hadDialog;) {
+    hadDialog = false;
+    let [isOver, isTooLate] = [false, false];
+    let end = Date.now() + AHEAD;
+    run(leaveBy(end)).then(value => ([isOver, isTooLate] = [true, value === false]));
+    while (!isOver && Date.now() < end + PATIENCE) {
+      await wait(10);
+      if (!state.dialog) continue;
+      hadDialog = true;
+      end = Date.now() + AHEAD;
+    }
+    if (!isTooLate) return;
+  }
+}
+/**
  * Closing a page and going back may send no request that could be held. So Chrome
  * has to ask itself, and until then the guards of all frames are off.
  */
@@ -766,7 +789,7 @@ async function leaves(state, session, context) {
   if (!state.isOn || state.isLeaving) return;
   state.isLeaving = true;
   await everywhere(state, off(AHEAD), undefined, AHEAD);
-  await tell(state, session, 'Runtime.evaluate', { expression: LEAVE, contextId: context }).catch(() => {});
+  await mayLeave(state, session, context);
   await wait(PATIENCE);
   state.isLeaving = false;
   // With the end of a dialog they are on again too.

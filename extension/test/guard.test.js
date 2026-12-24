@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import vm from 'node:vm';
-import { GUARD, LEAVE, ON, off } from '../guard.js';
+import { GUARD, LEAVE, ON, leaveBy, off } from '../guard.js';
 
 /** As much of a page as the guard touches at its start. */
 function newPage() {
@@ -16,14 +16,13 @@ function newPage() {
     window = globalThis;
     class EventTarget { addEventListener() {} removeEventListener() {} dispatchEvent() {} }
     class Node extends EventTarget { get parentNode() {} get isConnected() {} get nodeType() {} }
-    class Element extends Node { attachShadow() {} getAttribute() {} querySelectorAll() { return []; } getRootNode() {} }
+    class Element extends Node { attachShadow() {} getAttribute() {} querySelectorAll() { return []; } getRootNode() {} setAttribute(name, value) { this.got = value; } }
     class HTMLElement extends Element { click() {} }
     class HTMLFormElement extends HTMLElement { submit() {} }
     class HTMLVideoElement extends HTMLElement { requestPictureInPicture() { note('pip'); } }
     class HTMLIFrameElement extends HTMLElement {
       get src() { return this.got; }
       set src(url) { this.got = url; }
-      setAttribute(name, value) { this.got = value; }
     }
     class Document extends Node { get defaultView() {} open() {} write() {} writeln() {} querySelectorAll() { return []; } }
     class History { back() { note('back'); } forward() {} go(n) { note('go ' + n); } }
@@ -101,6 +100,13 @@ test('leaving without a request waits until the guards are off', () => {
     assert.equal(real.filter(one => one === what).length, 1);
   }
   assert.deepEqual(said, Array(3).fill({ what: 'leaves' }));
+  // Too late it says so, and can be let go once more.
+  run('close()');
+  real.length = 0;
+  assert.equal(run(leaveBy(Date.now() - 1)), false);
+  assert.deepEqual(real, []);
+  assert.notEqual(run(leaveBy(Date.now() + 1000)), false);
+  assert.deepEqual(real, ['close']);
 });
 
 test('a frame does not get the address of another application', () => {
@@ -115,4 +121,10 @@ test('a frame does not get the address of another application', () => {
   assert.deepEqual(said, Array(2).fill({ what: 'app', url: 'zoommtg://b.example/1' }));
   run(off(0));
   assert.equal(frame('src = $', 'zoommtg://b.example/1'), 'zoommtg://b.example/1');
+  // Consent tools put their own in its place, and have to hear of frames too.
+  run(`globalThis.heard = [];
+    const real = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function (name, value) { heard.push(value); return real.call(this, name, value); };`);
+  assert.equal(frame('setAttribute("src", $)', '/x'), '/x');
+  assert.equal(run('heard.join()'), '/x');
 });

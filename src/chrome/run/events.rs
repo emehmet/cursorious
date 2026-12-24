@@ -70,7 +70,6 @@ impl Run<'_> {
         let (started, away) = (Instant::now(), self.away);
         let result = loop {
             if self.wants.is_flooded() {
-                self.refuse_waiting();
                 break Err(TOO_MUCH.into());
             }
             match self.wants.later.pop_front().map(|event| self.handle(event)) {
@@ -81,6 +80,10 @@ impl Run<'_> {
             }
         };
         if result.is_err() {
+            // Also when a question before it has ended the call.
+            if self.wants.is_flooded() {
+                self.refuse_waiting();
+            }
             self.free_quotes();
         }
         // Some of it may have been counted on the way.
@@ -1630,6 +1633,13 @@ mod tests {
         assert_eq!(decisions(&chrome), [(json!(5), json!(false))]);
     }
 
+    fn wait_for_the_last_one(channel: &Channel) {
+        let is_last = |e: &Event| matches!(e, Event::Download { name, .. } if name == "59");
+        wait_for("the last one", || {
+            let last = |e: &Event| is_last(e).then_some(());
+            channel.find(stop::count(), last).is_some()
+        });
+    }
     #[test]
     fn a_yes_is_delivered_however_much_has_come_meanwhile() {
         let place = Place::new();
@@ -1642,11 +1652,7 @@ mod tests {
         ] {
             let channel = chrome.fake.channel.clone();
             let mut client = client(move |_| {
-                let is_last = |e: &Event| matches!(e, Event::Download { name, .. } if name == "59");
-                wait_for("the last one", || {
-                    let last = |e: &Event| is_last(e).then_some(());
-                    channel.find(stop::count(), last).is_some()
-                });
+                wait_for_the_last_one(&channel);
                 true
             });
             let mut all = vec![event];
@@ -1659,6 +1665,26 @@ mod tests {
             given.extend(loads.iter().map(|(_, allow)| *allow == true));
             assert_eq!(given, expected);
             assert_eq!(opens(&chrome), 0);
+        }
+    }
+
+    #[test]
+    fn what_waits_is_answered_also_when_the_question_before_it_ends_the_call() {
+        let place = Place::new();
+        let mut chrome = shop(&place);
+        for (first, says) in [(tab7(popup(NEWS)), true), (held(NEWS, false), false)] {
+            let channel = chrome.fake.channel.clone();
+            let mut client = client(move |_| {
+                wait_for_the_last_one(&channel);
+                says
+            });
+            let mut all = vec![first, dialog("confirm", "Sure?")];
+            all.push(with(held(SHOP, false), "hold", json!(6)));
+            all.push(with(dialog("alert", "Saved"), "dialog", json!(4)));
+            all.extend((0..60).map(|n| tab7(file(n))));
+            all_at_once(&mut client, &mut chrome, all).unwrap_err();
+            assert_eq!(answers(&chrome), [false, true]);
+            assert_eq!(decisions(&chrome).last(), Some(&(json!(6), json!(false))));
         }
     }
 

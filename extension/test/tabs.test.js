@@ -912,6 +912,55 @@ test('nor does the next call, as closing takes a moment', async () => {
   await until('the guards are on again', () => toldGuards().at(-1) === '3000');
   assert.ok(Date.now() - left >= 290, `${Date.now() - left}`);
 });
+test('nor does a page from those Chrome keeps, that leaves again', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  calls.length = 0;
+  happens(7, 'Page.frameNavigated', { frame: { id: 'main 7', loaderId: 'r', url: 'https://a.example/' }, type: 'BackForwardCacheRestore' });
+  await waits(100);
+  says({ what: 'leaves' });
+  await until('the page may leave', () => toldGuards().includes('leave()'));
+  await waits(250);
+  assert.equal(toldGuards().at(-1), 'leave()');
+  await until('the guards are on again', () => toldGuards().at(-1) === '3000');
+});
+/** A frame of another site that says it leaves and is busy from then on. Gives what lets it go on. */
+async function hangs() {
+  await start();
+  await ask('attach', { tab: 7 });
+  happens(7, 'Target.attachedToTarget', { sessionId: 's', targetInfo: { type: 'iframe', targetId: 'f' } });
+  await until('the frame is prepared', () => calls.some(c => c.session === 's' && c.method === 'Target.setAutoAttach'));
+  await settle();
+  calls.length = 0;
+  const busy = [];
+  answers['Runtime.evaluate'] = ({ expression }, tab, session) =>
+    (session === 's' && /\?\.leave\(/.test(expression) ? new Promise(done => busy.push(value => done({ result: { value } }))) : {});
+  says({ what: 'leaves' }, undefined, 's');
+  await until('the frame may leave', () => busy.length === 1);
+  return busy;
+}
+const mayLeave = () => calls.filter(c => c.session === 's' && /\?\.leave\(/.test(c.params?.expression)).map(c => Number(/leave\((\d*)\)/.exec(c.params.expression)[1]));
+const isOnAgain = () => calls.some(c => !c.session && /, 3000, 0\)$/.test(c.params?.expression));
+test('a frame that hangs while it leaves does not keep the guards off', async () => {
+  await hangs();
+  await until('the guards are on again', isOnAgain, 5000);
+  // What it hears too late does nothing any more.
+  assert.ok(mayLeave()[0] < Date.now());
+});
+test('but the user has their time for its message', async () => {
+  const busy = await hangs();
+  opens('alert');
+  await waits(3800);
+  assert.ok(!isOnAgain());
+  happens(7, 'Page.javascriptDialogClosed', { result: true });
+  // It was too late for the frame only because of the message.
+  busy[0](false);
+  await until('it may leave once more', () => busy.length === 2);
+  assert.ok(mayLeave()[1] > Date.now());
+  assert.ok(!isOnAgain());
+  busy[1](true);
+  await until('the guards are on again', isOnAgain);
+});
 test('every call puts the guard in anew, as a page can take it over between two', async () => {
   await start();
   await ask('attach', { tab: 7 });

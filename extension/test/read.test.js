@@ -455,6 +455,27 @@ test('the secrets of a frame that was read count for what the page says', async 
   answers['Page.getFrameTree'] = tree;
   assert.ok(!(await said()).includes('nearcode77'));
 });
+test('a frame that is gone does not keep a page unknown', async () => {
+  const said = async () => {
+    happens(7, 'Page.javascriptDialogOpening', { type: 'alert', message: '', url: A });
+    const { ok } = await ask('hide', { tab: 7, sites: [A], page: 'loader main', texts: ['Saved'] });
+    happens(7, 'Page.javascriptDialogClosed', { result: true });
+    return ok[0];
+  };
+  await open();
+  const { 'Page.getFrameTree': tree, 'Accessibility.getFullAXTree': nodes } = answers;
+  const never = () => new Promise(() => {});
+  answers['Accessibility.getFullAXTree'] = params => (params.frameId === 'near' ? never() : nodes(params));
+  await read(A, C);
+  // The page takes it out.
+  answers['Page.getFrameTree'] = (...args) => {
+    const { frameTree } = tree(...args);
+    return { frameTree: { ...frameTree, childFrames: frameTree.childFrames?.filter(one => one.frame.id !== 'near') } };
+  };
+  await read(A);
+  answers['Accessibility.getFullAXTree'] = never;
+  assert.equal(await said(), 'Saved');
+});
 test('nothing is told of a page while a frame has not said what is secret in it', async () => {
   await open();
   const nodes = answers['Accessibility.getFullAXTree'];

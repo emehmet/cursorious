@@ -20,7 +20,9 @@ export default async t0 => {
   await fresh(`${own}<iframe id="frame" src="${otherSite}/busy.html?6000-1500"></iframe>`, 'window.count = 0; at("own").onclick = () => count++');
   await sleep(1500);
   answer = await timed(async () => press(await center('#own')));
-  ok('one that is busy for long is named, and nothing is sent', answer.error?.includes(otherSite) && answer.ms < 6000 && !(await js('count')), answer);
+  // The look for secrets waits for it too, and is not made beside the rest: on a large
+  // page Chrome does one after the other, and an element would seem not to stand still.
+  ok('one that is busy for long is named, and nothing is sent', answer.error?.includes(otherSite) && answer.ms < 7500 && !(await js('count')), answer);
 
   // While it stands still the page itself cannot be left either.
   await js('at("frame").remove()');

@@ -106,7 +106,9 @@ function guard(secret) {
   };
   lateOn(window, 'close');
   for (const name of ['back', 'forward', 'go']) lateOn(History.prototype, name);
-  state.leave = () => {
+  /** False if it is too late, as the guards may be on again. */
+  state.leave = until => {
+    if (now() > until) return false;
     const leave = pending;
     pending = null;
     leave?.();
@@ -164,9 +166,10 @@ function guard(secret) {
       if (!isStopped(address)) apply(src.set, this, [address]);
     },
   });
-  const { setAttribute } = frames;
+  // Looked up each time, as a page may put its own there later.
+  const inherited = Object.getPrototypeOf(frames);
   frames.setAttribute = function (name, value) {
-    if (!/^src$/i.test(name) || !isStopped(value)) apply(setAttribute, this, arguments);
+    if (!/^src$/i.test(name) || !isStopped(value)) apply(inherited.setAttribute, this, arguments);
   };
 
   const baseTarget = () => document.querySelector('base[target]')?.getAttribute('target');
@@ -429,6 +432,8 @@ export const ON = set(AHEAD, 0);
 export const off = opens => set(0, opens);
 /** What the page has called to leave, once the guards are off. */
 export const LEAVE = 'window.__cursorious?.leave()';
+/** The same until this time. */
+export const leaveBy = until => `window.__cursorious?.leave(${until})`;
 /** Null also where no guard runs or one from before an update of the extension. */
 export const SECRETS = 'window.__cursorious?.secrets?.() ?? null';
 export const WOULD_ASK = '!!window.__cursorious?.wouldAsk()';
