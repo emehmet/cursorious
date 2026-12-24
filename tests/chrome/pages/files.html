@@ -1,0 +1,9 @@
+<!doctype html><meta charset="utf-8"><title>Upload</title>
+<p><input type="file" id="one" aria-label="Paper">
+<p><input type="file" id="many" multiple aria-label="Papers">
+<p><button onclick="document.title = 'Pressed'">Weiter</button>
+<script>
+  for (const input of [one, many]) input.onchange = async () => {
+    window.got = await Promise.all([...input.files].map(async f => [f.name, await f.text()]));
+  };
+</script>

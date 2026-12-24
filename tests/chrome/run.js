@@ -33,10 +33,10 @@ if (!names.length || !names.every(name => /^[a-z]+$/.test(name) && fs.existsSync
   process.exit(2);
 }
 
-/** `flags` are for Chrome, and so for all that run with it, `settings` for the real application. */
+/** `flags` and `preferences` are for Chrome, and so for all that run with it, `settings` for the real application. */
 const tests = await Promise.all(names.map(async name => {
-  const { default: test, flags = [], isReal = false, settings = [] } = await import(`./${name}.js`);
-  return { name, test, flags, isReal, settings };
+  const { default: test, flags = [], preferences = {}, isReal = false, settings = [] } = await import(`./${name}.js`);
+  return { name, test, flags, preferences, isReal, settings };
 }));
 const started = Date.now();
 const sleep = ms => new Promise(done => setTimeout(done, ms));
@@ -105,6 +105,11 @@ const folder = path.join(temporary, 'c');
 const downloads = path.join(temporary, 'd');
 fs.mkdirSync(path.join(profile, 'NativeMessagingHosts'), { recursive: true });
 fs.mkdirSync(folder, { mode: 0o700 });
+const preferences = Object.assign({}, ...tests.map(one => one.preferences));
+if (Object.keys(preferences).length) {
+  fs.mkdirSync(path.join(profile, 'Default'));
+  fs.writeFileSync(path.join(profile, 'Default/Preferences'), JSON.stringify(preferences));
+}
 fs.writeFileSync(path.join(profile, 'NativeMessagingHosts', `${HOST}.json`), JSON.stringify({
   name: HOST,
   description: 'Cursorious',
