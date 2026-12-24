@@ -290,7 +290,9 @@ filled rows each, as their rules are often there; the sheet and cell in view are
 selected again afterwards. It stops at the first problem and says which step
 failed. If the window shows the
 same as before, the answer says so under `unchanged`. A control or text that has
-been scrolled out of view is scrolled into view first. With `"open": true` it
+been scrolled out of view is scrolled into view first. Of a long list in Chrome's window
+for files only the rows in view are read, and `rows_left_out` counts the others: press or
+double-click such a file by its exact name, or use `scroll`. With `"open": true` it
 starts the application first, if it is not running or has no
 window. Only installed applications can be started, not one in a download folder.
 
