@@ -49,14 +49,13 @@ itself and keeps none of it, so if it quits, macOS gives the input back.
 
 Some things do not work behind other windows:
 
-- **Hovering, dragging and opening a menu button** need the front. The agent then has
-  to ask for the whole screen with `"front": true`. The window comes to the front, all
-  your input is held back, and a sign at the bottom of the screen says so. A step
-  borrows the pointer and puts it back.
+- **Hovering, dragging and opening a menu button** need the front. When the agent comes
+  to such a step, [Cursorious asks you](#when-a-step-needs-the-whole-screen).
 - **Clicking at a point and scrolling** work in applications of Apple, Chromium
   browsers, Electron and Qt applications, Word and Pinta. Some others, LibreOffice
   among them, would take such a click for one at the place where your pointer is. There
-  Cursorious refuses it. Pressing by name, filling fields and menus still work.
+  Cursorious asks for the front too. Pressing by name, filling fields and menus work
+  without it.
 - **You in another window of the same application:** an application has one keyboard for
   all its windows. While you are in it, the agent can press controls by name, but it
   does not click or type.
@@ -69,6 +68,30 @@ sent back at once. If you go to it yourself, with a click, the Dock, Command-Tab
 Spotlight, you stay there. A file or link that you open in it while the agent works may
 need a second or third try. A click of the agent can change the order of the windows
 behind yours. Yours stays on top.
+
+### When a step needs the whole screen
+
+Behind other windows only the window of the agent is reserved. In front it is always the
+whole screen, so Cursorious asks first, right before the step that needs it:
+
+> **Let the AI agent use the whole screen for “Pinta”?**
+> The next step (dragging) does not work behind other windows. The window comes to the
+> front. Until the work is done your mouse and keyboard do nothing in any application.
+> Press Esc twice to stop.
+
+- **Allow:** the agent goes on with that step, and the rest of the call runs in front too.
+  A sign at the bottom of the screen says that it is in use. A step borrows the pointer and
+  puts it back.
+- **Don't Allow,** Esc or no answer within 45 seconds: the call stops there, and the agent
+  is told which step it was. The steps before it have run.
+- **A yes lasts as long as the screen stays reserved,** for this agent and this application
+  only. That ends as soon as the agent says that a call is its last, and otherwise eight
+  seconds after the last call. Calls that come meanwhile run in front as well. Then it asks
+  again.
+- An agent can also send `"front": true` to work in front from the first step on. You are
+  asked just the same.
+- With "Allow everything, don't ask" the window comes to the front without a question. The
+  sign still shows it, and Esc twice ends it.
 
 ### See where it works
 
@@ -319,17 +342,18 @@ and keys go to that window only.
 | Fill cells in LibreOffice | `{"fill": {"B2": "paid", "C2": "12.50"}}` |
 | Choose from the menu bar, without opening it | `{"menu": ["File", "Save"]}` |
 | List what a menu holds | `{"menu": ["File"]}` |
-| Rest the pointer (needs `"front": true`) | `{"hover": "Actions"}` `{"hover": [120, 80]}` |
+| Rest the pointer (in front) | `{"hover": "Actions"}` `{"hover": [120, 80]}` |
 | Click, double-click | `{"click": [120, 80]}` `{"double_click": "notes.txt"}` |
-| Reorder a list by name (needs `"front": true`) | `{"move": {"item": "Milk", "above": "Bread"}}` |
-| Drag one stroke (needs `"front": true`) | `{"drag": [[10, 10], [200, 90]]}` |
-| Drag to another application (needs `"front": true`) | `{"drag_to": {"from": [80, 120], "app": "TextEdit", "to": [200, 150]}}` |
+| Reorder a list by name (in front) | `{"move": {"item": "Milk", "above": "Bread"}}` |
+| Drag one stroke (in front) | `{"drag": [[10, 10], [200, 90]]}` |
+| Drag to another application (in front) | `{"drag_to": {"from": [80, 120], "app": "TextEdit", "to": [200, 150]}}` |
 | Type, press a key | `{"type": "hello"}` `{"key": "cmd+z"}` |
 | Type around a circle | `{"type_ring": {"center": [300, 300], "radius": 180, "items": ["12", "1"]}}` |
 | Scroll | `{"scroll": [200, 200, 5]}` |
 | Wait | `{"wait_text": "Done"}` `{"wait_ms": 200}` |
 
-Points are measured from the top-left corner of the window.
+Points are measured from the top-left corner of the window. Steps marked "in front" ask you
+for the whole screen, see [above](#when-a-step-needs-the-whole-screen).
 
 ## Install
 
@@ -418,10 +442,12 @@ No notes were used in the benchmark runs above.
   and similar words in English and Turkish, Quit, Cmd+Q, and Return after typing.
 - **Press Esc twice to stop.** The running call ends and all approvals are
   withdrawn. The menu bar icon can do the same.
+- **The whole screen needs your yes too,** right before a step that does not work behind
+  your windows.
 - **You can switch the questions off** with "Allow everything, don't ask" in the
   menu. It is off by default, an agent has no tool to turn it on, and pressing
   Esc twice turns it off again. The agent can then press delete, send and pay
-  buttons without asking you.
+  buttons, and use the whole screen, without asking you.
 - **Some applications are never available,** including common terminals, code
   editors, password managers, System Settings and Cursorious itself.
 - **Password fields** are not read, and typing into one is refused. In a tab of Chrome this
@@ -494,7 +520,7 @@ No notes were used in the benchmark runs above.
   reach Cursorious then. Click Stop or use the menu bar icon instead.
 - Behind other windows an item of a pop-up button is picked by typing its name, and the
   letters may pick another one on the way. Cursorious therefore does this only while its
-  questions are off. Otherwise the agent has to ask for the front.
+  questions are off. Otherwise it asks you for the front and opens the menu there.
 - The first time an application has to be read from pictures after an installation, macOS
   prepares its text recognition. That can take from half a minute to a few minutes, and
   no other call is taken meanwhile.

@@ -155,6 +155,9 @@ static BUTTONS: Mutex<Vec<[f64; 4]>> = Mutex::new(Vec::new());
 /// Where the sign for a window is. A click on it leads to that window.
 static SIGN: Mutex<Vec<[f64; 4]>> = Mutex::new(Vec::new());
 
+/// Goes up each time the whole screen is given back.
+static SCREENS: AtomicU64 = AtomicU64::new(0);
+
 fn guard<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -164,6 +167,29 @@ fn claimed() -> Option<Claim> {
     match &guard(&KEPT)[FRONT] {
         Some((Kept::Window(claim), _)) => Some(claim.clone()),
         _ => None,
+    }
+}
+
+/// While the whole screen is kept, also between two calls: a number that is another one
+/// once the user has had it back.
+pub fn screen() -> Option<u64> {
+    let kept = guard(&KEPT);
+    let is_screen = matches!(kept[FRONT], Some((Kept::Screen, _)));
+    is_screen.then(|| SCREENS.load(SeqCst))
+}
+fn replace(place: usize, new: (Kept, String)) -> Option<(Kept, String)> {
+    let mut kept = guard(&KEPT);
+    let is_screen = place == FRONT && new.0 == Kept::Screen;
+    let before = kept[place].replace(new);
+    if !is_screen {
+        gave_back(&before);
+    }
+    before
+}
+/// Only while `KEPT` is locked.
+fn gave_back(before: &Option<(Kept, String)>) {
+    if matches!(before, Some((Kept::Screen, _))) {
+        SCREENS.fetch_add(1, SeqCst);
     }
 }
 
@@ -220,7 +246,7 @@ impl Hold {
             // Hovering may have kept it, and clicks are let through from now on.
             mouse::give_back();
         }
-        let before = guard(&KEPT)[place].replace((kept, label.into()));
+        let before = replace(place, (kept, label.into()));
         if place == FRONT {
             KEYS.store(keys, SeqCst);
         }
@@ -297,9 +323,11 @@ pub fn release_for_question() {
 fn free(place: usize) {
     {
         let mut kept = guard(&KEPT);
-        if kept[place].take().is_none() {
+        let before = kept[place].take();
+        if before.is_none() {
             return;
         }
+        gave_back(&before);
         LOCKED.store(kept.iter().any(Option::is_some), SeqCst);
     }
     if place == FRONT {
@@ -981,6 +1009,30 @@ pub mod tests {
         assert!(LOCKED.load(SeqCst));
         release();
         assert_eq!(kept(), [None, None]);
+    }
+    #[test]
+    fn each_time_the_screen_is_given_back_it_counts_as_another() {
+        let _alone = guard(&stop::ALONE);
+        keep([document(), tab()]);
+        assert_eq!(screen(), None);
+        let mut seen = vec![];
+        for give_back in [release_for_question, release, || free(FRONT)] {
+            keep([Some(Kept::Screen), tab()]);
+            assert_eq!(screen(), screen());
+            seen.push(screen().unwrap());
+            give_back();
+            assert_eq!(screen(), None);
+        }
+        seen.dedup();
+        assert_eq!(seen.len(), 3);
+        // The next call works behind others again.
+        keep([Some(Kept::Screen), None]);
+        let before = screen();
+        replace(FRONT, (document().unwrap(), "AI".into()));
+        assert_eq!(screen(), None);
+        keep([Some(Kept::Screen), None]);
+        assert!(before.is_some() && screen() != before);
+        release();
     }
     #[test]
     fn the_sign_for_a_tab_names_its_site_and_has_no_warning() {

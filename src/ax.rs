@@ -925,6 +925,35 @@ pub fn share_chosen(pid: i32) {
     remember_windows(pid);
 }
 
+/// The whole screen belongs to the agent from now on, so there is no window of the
+/// user to stay away from. The one it works in now becomes the chosen one, which may
+/// be a dialog that its steps have opened.
+pub fn claim_chosen(pid: i32) {
+    let Some(app) = application(pid) else {
+        return;
+    };
+    let now = front_window(&app);
+    let list = open_windows(&app);
+    let mut known: Vec<u32> = list.iter().map(|(number, _)| *number).collect();
+    known.extend(focused_window(&app).and_then(|w| w.window()));
+    let number = now.as_ref().and_then(|w| w.window());
+    // A sheet is not listed itself.
+    let is_it = |(n, w): &(u32, Cf)| {
+        Some(*n) == number || sheets(w).any(|s| number.is_some() && s.window() == number)
+    };
+    let found = list.into_iter().find(is_it);
+    let found = found.or_else(|| Some((number?, now?)));
+    CHOICE.with_borrow_mut(|choice| {
+        let Some(choice) = choice.as_mut().filter(|c| c.pid == pid) else {
+            return;
+        };
+        choice.shared = false;
+        if let Some((number, window)) = found {
+            (choice.number, choice.window, choice.known) = (number, window, known);
+        }
+    });
+}
+
 /// The title of a dialog that has to be finished before any other window of the
 /// application reacts, if that is not the chosen one.
 pub fn blocking_dialog(pid: i32) -> Option<String> {
@@ -1140,7 +1169,7 @@ pub fn screen_locked() -> bool {
 pub fn no_window(pid: i32) -> String {
     match with_choice(Some(pid), |_| ()) {
         Some(()) => "The chosen window is not open any more.".into(),
-        None => "The application has no open window here. One on another desktop is not listed. To reach it, ask the user, then send do with \"front\": true.".into(),
+        None => "The application has no open window here. One on another desktop is not listed. To reach it, send do with \"front\": true, for which the user is asked.".into(),
     }
 }
 
