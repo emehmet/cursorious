@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { answers, ask, calls, happens, hold, start, tabs, until } from './fake.js';
+import { canBeSeen } from '../inspect.js';
 import { boxesOf, compact } from '../read.js';
 
 const LIMITS = { controls: 600, texts: 2000, characters: 30_000, areas: 40 };
@@ -671,7 +672,7 @@ async function openToSee({ field = [0, 0, 100, 40], input = '', said = 'Total', 
   };
   answers['DOM.resolveNode'] = ({ backendNodeId }) => ({ object: { objectId: `${backendNodeId}` } });
   answers['Runtime.callFunctionOn'] = ({ functionDeclaration, objectId }) => {
-    assert.match(functionDeclaration, /checkVisibility.*opacityProperty: true/s);
+    assert.match(functionDeclaration, /^function canBeSeen\(.*checkVisibility.*opacityProperty/s);
     if (!see.hidden) throw new Error('It broke.');
     return { result: { value: !see.hidden.includes(Number(objectId)) } };
   };
@@ -777,6 +778,23 @@ test('what nobody can see does not refuse a picture', async () => {
   assert.deepEqual(await shot(A), { error: 'secret' });
   Object.assign(filled, { said: 'Total', hidden: null });
   assert.deepEqual(await shot(A), { error: 'secret' }, 'it is not known');
+});
+
+test('that something is transparent counts only where nothing of it can be drawn', () => {
+  const [TOP, OPAQUE] = [':modal, :popover-open, :fullscreen', 'iframe, frame, object, embed, input[type=password]'];
+  /** Whether it counts for an element that these match, with what is around it. */
+  const counts = (...path) => {
+    const dom = () => ({ pathOf: () => path, is: (one, selector) => one === selector });
+    globalThis.Element = class { checkVisibility(asked) { return asked; } };
+    const { visibilityProperty, opacityProperty } = Function('dom', `'use strict'; return ${canBeSeen}`)(dom).call(path[0]);
+    assert.equal(visibilityProperty, true);
+    return opacityProperty;
+  };
+  assert.equal(counts(OPAQUE, 'div'), true);
+  // A code is often drawn in boxes of its own, behind a field that nobody can see.
+  assert.equal(counts('input', 'div'), false);
+  // These are drawn without what is around them.
+  assert.equal(counts(OPAQUE, TOP, 'div'), false);
 });
 
 test('no picture of two pages, after a stop, or longer than the application takes', async () => {

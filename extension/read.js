@@ -2,6 +2,7 @@
 // there and how it is divided. The full tree of a long page has many megabytes.
 import { WORLD } from './gate.js';
 import { SECRETS } from './guard.js';
+import { canBeSeen, inPage } from './inspect.js';
 import { check, cut } from './link.js';
 import { command, contextOf, frames, memory, stuck } from './tabs.js';
 
@@ -628,9 +629,6 @@ const LONGEST_PICTURE = 8 * 1024 * 1024 - 1024;
 /** What Chrome says of the place of something that is not shown. */
 const NOT_SHOWN = /Could not compute box model/;
 
-const checkVisible = String(function () {
-  return Element.prototype.checkVisibility.call(this, { visibilityProperty: true, opacityProperty: true });
-});
 /** Whether Chrome draws this element of a frame. One it says nothing of counts as drawn. */
 async function isDrawn(tab, frame, backendNodeId) {
   const objectGroup = `${WORLD} ${++groups}`;
@@ -638,7 +636,7 @@ async function isDrawn(tab, frame, backendNodeId) {
     // The page can change nothing of that world.
     const { executionContextId } = await command(tab, frame, 'Page.createIsolatedWorld', { frameId: frame.frame, worldName: WORLD });
     const { object } = await command(tab, frame, 'DOM.resolveNode', { backendNodeId, executionContextId, objectGroup });
-    const params = { functionDeclaration: checkVisible, objectId: object.objectId, returnByValue: true };
+    const params = { functionDeclaration: inPage(canBeSeen), objectId: object.objectId, returnByValue: true };
     return (await command(tab, frame, 'Runtime.callFunctionOn', params)).result.value !== false;
   } catch {
     return true;

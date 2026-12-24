@@ -59,5 +59,5 @@ export default async ({ agent, devtools, downloads, inWorker, ok, page, site, sl
   const asleep = await inWorker(`chrome.tabs.discard(${theirs}).then(tab => tab.id)`);
   const { tabs } = await agent.call('look', { tab: 'list' });
   const sleeping = await agent.call('look', { tab: String(Math.max(...tabs.map(one => one[0]))) });
-  ok('a tab that is asleep is told and sleeps on', /This tab is asleep\. Open its address in a new tab\./.test(sleeping.error) && (await of(asleep)).discarded, sleeping, await of(asleep));
+  ok('a tab that is asleep is told and sleeps on', /This tab is asleep\. Open its address in a new tab, or ask the user to open this one\./.test(sleeping.error) && (await of(asleep)).discarded, sleeping, await of(asleep));
 };

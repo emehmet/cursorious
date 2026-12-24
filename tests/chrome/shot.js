@@ -48,6 +48,26 @@ export default async t => {
   const filled = await shot(site);
   ok('and with a filled one that nobody can see', isPicture(filled), filled.error);
   ok('but there is with empty ones', isPicture(empty), empty.error);
+  // A dialog is drawn without what is around it, also around a slot it shows something in.
+  const refuses = async (what, change) => {
+    await page(tab, `(() => { ${change} })()`);
+    const { error, png } = await shot(site);
+    ok(`there is none with a filled one ${what}`, error === 'secret', error, !!png);
+  };
+  await refuses('in a dialog of something transparent', `
+    document.body.insertAdjacentHTML('beforeend', '<div id="clear" style="opacity:0"><dialog><input type="password" value="hunter-two"></dialog></div>');
+    document.querySelector('dialog').showModal();`);
+  await refuses('in a slot of such a dialog', `
+    const clear = document.getElementById('clear');
+    clear.innerHTML = '<div><input type="password" value="hunter-two"></div>';
+    const root = clear.firstChild.attachShadow({ mode: 'open' });
+    root.innerHTML = '<dialog><slot></slot></dialog>';
+    root.firstChild.showModal();`);
+  await refuses('for a code, which is often drawn beside it', `
+    document.getElementById('clear').innerHTML = '<input autocomplete="one-time-code" value="998877">';`);
+  await page(tab, `document.getElementById('clear').innerHTML = '<input type="password" value="hunter-two">'`);
+  const clear = await shot(site);
+  ok('and one with a transparent password', isPicture(clear), clear.error);
 
   await load(tab, `${site}/read.html?localhost`);
   const above = await shot(site);

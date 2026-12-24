@@ -43,6 +43,18 @@ export function isShown() {
   return Element.prototype.checkVisibility.call(this, { visibilityProperty: true });
 }
 
+/**
+ * Whether a frame or a field can be in a picture. A transparent field for a code often has
+ * its digits drawn beside it. And a dialog, a pop-up or what fills the screen is drawn
+ * without what is around it, so then being transparent does not count at all.
+ */
+export function canBeSeen() {
+  const { pathOf, is } = dom();
+  const opacityProperty = is(this, 'iframe, frame, object, embed, input[type=password]')
+    && !pathOf(this).some(e => is(e, ':modal, :popover-open, :fullscreen'));
+  return Element.prototype.checkVisibility.call(this, { visibilityProperty: true, opacityProperty });
+}
+
 /** Where this node can be pressed: its own place, then those of its labels. */
 export function places() {
   const { typeOf, rectsOf, is } = dom();

@@ -100,12 +100,12 @@ fn sites_question(turkish: bool) -> (&'static str, &'static str) {
     if turkish {
         (
             "“Hepsine izin ver” Chrome’daki siteler için de geçerli olsun mu?",
-            "Bu ayar açık. İzin verirsen yapay zekâ Chrome’da bütün siteleri ve senin sekmelerini de sormadan okuyup kullanabilir. İzin vermezsen ayar kapanır ve sorular geri gelir. Bu bir kez sorulur.",
+            "Bu ayar açık. İzin verirsen yapay zekâ Chrome’da bütün siteleri ve senin sekmelerini de sormadan okuyup kullanabilir. İzin vermezsen ayar kapanır ve sorular geri gelir. Yanıt verene kadar sorulur.",
         )
     } else {
         (
             "Should “Allow everything” include the sites in Chrome?",
-            "This setting is on. If you allow it, the AI agent can also read and use every site and your own tabs in Chrome without asking. If you don’t, the setting is switched off and the questions come back. You are asked this once.",
+            "This setting is on. If you allow it, the AI agent can also read and use every site and your own tabs in Chrome without asking. If you don’t, the setting is switched off and the questions come back. You are asked until you answer.",
         )
     }
 }
@@ -316,7 +316,13 @@ mod tests {
         // Switching it on again says that it is about sites too.
         for turkish in [true, false] {
             assert!(allow_all_question(turkish).1.contains("Chrome"));
-            assert!(sites_question(turkish).1.contains("Chrome"));
+            let question = sites_question(turkish).1;
+            assert!(question.contains("Chrome"));
+            let until = ["until you answer", "Yanıt verene kadar"][usize::from(turkish)];
+            assert!(
+                question.contains(until),
+                "without an answer it is asked again"
+            );
         }
     }
 }

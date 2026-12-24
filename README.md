@@ -440,7 +440,8 @@ No notes were used in the benchmark runs above.
   looked at, so a chat may mark messages as read. Until the tab is let go, pages that need
   a service worker, such as some that work offline, may not load.
 - Nobody asks about unsaved text when you quit Chrome or close the agent's tab during a
-  call, or when a page goes back to one that Chrome has kept.
+  call, or when a page goes back to one that Chrome has kept. Nor when a page changes its
+  view without loading a new one; only the page itself can ask then.
 - "Back" in the agent's tab loads the page again.
 - A question of the page can bring Chrome to the front for a moment. So can a page that
   opens a tab in an unusual way, and one request to that address may have gone out by then.

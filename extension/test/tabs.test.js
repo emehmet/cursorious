@@ -463,7 +463,7 @@ test('a tab that is asleep is not attached', async () => {
   await start();
   for (const asleep of [{ discarded: true }, { status: 'unloaded' }]) {
     tabs[7] = asleep;
-    assert.deepEqual(await ask('attach', { tab: 7 }), { error: 'This tab is asleep. Open its address in a new tab.' });
+    assert.deepEqual(await ask('attach', { tab: 7 }), { error: 'This tab is asleep. Open its address in a new tab, or ask the user to open this one.' });
     assert.equal(count(7, 'attach'), 0);
   }
   tabs[7] = { discarded: false, status: 'complete' };

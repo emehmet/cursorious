@@ -23,7 +23,7 @@ const busy = site => `A part of the page${site ? ` from ${site}` : ''} does not 
 /** Until a page that was about to be left is gone, or stays. */
 const LEAVES = 1000;
 const LONGEST_PAYLOAD = 64 * 1024;
-const ASLEEP = 'This tab is asleep. Open its address in a new tab.';
+const ASLEEP = 'This tab is asleep. Open its address in a new tab, or ask the user to open this one.';
 
 /** What is attached or about to be, by the id of the tab. */
 const attached = new Map();
