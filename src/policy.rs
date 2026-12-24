@@ -222,8 +222,6 @@ pub struct Element {
     pub download: bool,
     /// Where a press or Return sends the form, if that is another address.
     pub action: Option<String>,
-    /// Leaving this page would bring Chrome's own question to the front.
-    pub would_ask: bool,
 }
 
 /// Stands for a text that did not come.
@@ -247,7 +245,6 @@ impl Default for Element {
             href: Some(String::new()),
             download: true,
             action: Some(String::new()),
-            would_ask: true,
         }
     }
 }
@@ -286,7 +283,6 @@ const RETURN_ALONE: &str = "Press return without other keys here.";
 const NO_ADDRESS: &str =
     "The address of this link cannot be read, so it is not opened. Leave it to the user.";
 const NO_WEB: &str = "This link does not open a page of the web. Leave it to the user.";
-const UNSAVED: &str = "This may leave the page, which has text that is not saved. Leave it to the user, or open the address in a new tab.";
 
 /// Whether a step may reach this element of a page.
 pub fn judge(element: Option<&Element>, act: &Act) -> Verdict {
@@ -500,16 +496,6 @@ impl Element {
         let sends = self.submits || (by.is_return() && self.editable);
         if let (Some(action), true) = (&self.action, sends) {
             notes.extend(leads(action, false)?);
-        }
-        let is_link = |role: &str| role.eq_ignore_ascii_case("link");
-        let leaves = self.href.is_some()
-            || self.submits
-            || is_link(&self.role)
-            || self.around.iter().any(|(role, _)| is_link(role))
-            // Return in a line of its own sends the form around it.
-            || (by.is_return() && self.editable && self.role != "TextArea");
-        if self.would_ask && leaves {
-            return Err(UNSAVED.into());
         }
 
         // A press there only moves the keyboard, so what it is for does not matter.
@@ -802,6 +788,7 @@ const PAGE_PHRASES: &[&str] = &[
     "close account",
     "log off",
     "move to trash",
+    "move to bin",
     "place bid",
     "check out",
 ];
@@ -815,6 +802,8 @@ const PAGE_FORMS: &[(&[&str], &[&str])] = &[
             "siparişini",
             "siparişinizi",
             "teklif",
+            "teklifi",
+            "teklifimi",
         ],
         &["ver", "verin"],
     ),
@@ -860,12 +849,12 @@ const PAGE_FORMS: &[(&[&str], &[&str])] = &[
         &["çık", "çıkın"],
     ),
     (&["hemen", "şimdi"], &["al", "alın"]),
-    (&["çöpe"], &["taşı", "taşıyın"]),
+    (&["çöpe", "çöp kutusuna"], &["taşı", "taşıyın"]),
     (&["bağış"], &["yap", "yapın"]),
     (&["para"], &["çek", "çekin"]),
 ];
-/// May stand inside a phrase: "Cancel my order", "Place a bid".
-const FILLERS: &[&str] = &["my", "your", "a"];
+/// May stand inside a phrase: "Cancel my order", "Place a bid", "Log me out".
+const FILLERS: &[&str] = &["my", "your", "me", "a"];
 /// Whole names: refusing a request is never the risky answer, and dates are no
 /// way out.
 const HARMLESS: &[&str] = &[
@@ -1255,7 +1244,7 @@ mod tests {
             "role": "Button", "name": "", "text": "", "around": [], "site": SITE,
             "submits": false, "search": false, "secret": false, "secret_form": false,
             "editable": false, "canvas": false, "href": null, "download": false,
-            "action": null, "would_ask": false,
+            "action": null,
         });
         for (key, value) in given.as_object().unwrap() {
             assert!(whole.get(key).is_some(), "{key}");
@@ -1372,11 +1361,6 @@ mod tests {
                 Go,
             ),
             (link("mailto:a@b.c"), Press, Refuse),
-            (
-                json!({"role": "Link", "name": "Home", "href": "https://example.com/", "would_ask": true}),
-                Press,
-                Refuse,
-            ),
             (json!({"name": "Report", "download": true}), Press, Ask),
             (canvas(), Press, Once),
             (canvas(), Type("abc"), Once),
@@ -1575,24 +1559,6 @@ mod tests {
                 Ask,
             ),
             (field(json!({})), Key("space"), Go),
-            // Return may lead away, from a text of several lines it does not.
-            (field(json!({"would_ask": true})), Key("return"), Refuse),
-            (field(json!({"would_ask": true})), Type("a\n"), Refuse),
-            (
-                field(json!({"role": "TextArea", "would_ask": true})),
-                Key("return"),
-                Ask,
-            ),
-            (
-                json!({"name": "Next", "submits": true, "would_ask": true}),
-                Press,
-                Refuse,
-            ),
-            (
-                json!({"name": "Next", "around": [["Link", "Next"]], "would_ask": true}),
-                Press,
-                Refuse,
-            ),
             // Text.
             (field(json!({})), Type("a\tb"), Refuse),
             (field(json!({})), Type("a\u{1b}"), Refuse),
@@ -2360,10 +2326,15 @@ mod tests {
             "Abonelikten çık",
             "Üyelikten çık",
             "Move to trash",
+            "Move to bin",
             "Çöpe taşı",
+            "Çöp kutusuna taşı",
             "Place bid",
             "Place a bid",
             "Teklif ver",
+            "Teklifi ver",
+            "Teklifimi verin",
+            "Log me out",
             "Donate",
             "Bağış yap",
             "Withdraw",

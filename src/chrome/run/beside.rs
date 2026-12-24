@@ -211,6 +211,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_click_on_allow_is_no_work_in_the_tab() {
+        let place = Place::new();
+        let mut delete = control("Button", "Delete");
+        delete["text"] = json!("Delete");
+        let mut chrome = page_of(&place, vec![delete]);
+        // As the dialog does it.
+        let says = |_: &str| {
+            let before = presence::Before::now();
+            presence::seen(true);
+            before.take_back();
+            true
+        };
+        let mut client = worker(says, &chrome);
+        let _looks = Looks::at(&mut chrome);
+        let what = json!(vec![json!({"press": "Delete"}); 7]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+        assert_eq!((client.user.asked.len(), chrome.acts().len()), (7, 7));
+    }
+
+    #[test]
     fn a_question_is_no_work_in_the_tab() {
         let place = Place::new();
         let mut delete = control("Button", "Delete");

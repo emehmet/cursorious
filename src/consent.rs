@@ -40,6 +40,7 @@ extern "C" {
 const ALL: &str = "allowAll";
 /// The user knows that the setting above is also about the sites in Chrome.
 const SITES: &str = "allowAllSites";
+const NO_ANSWER: &str = "Nothing was done, as the user has not answered whether “Allow everything” includes the sites in Chrome. The next call asks again.";
 fn is_on(key: &str) -> bool {
     NSUserDefaults::standardUserDefaults().boolForKey(&NSString::from_str(key))
 }
@@ -68,30 +69,32 @@ pub fn set_allow_all(on: bool) {
 }
 
 /// Before the first call for a site. Before version 1.2 the setting was not about
-/// sites, so whoever had switched it on then is asked once.
-pub fn ask_about_sites(ask: impl FnOnce(&str, &str) -> bool) {
+/// sites, so whoever had switched it on then is asked once. Fails without an answer.
+pub fn ask_about_sites(ask: impl FnOnce(&str, &str) -> Option<bool>) -> Result<(), String> {
     let get = |key: &str| match key {
         ALL => allow_all(),
         _ => is_on(key),
     };
     let (header, message) = sites_question(turkish());
-    covers_sites(get, set, || ask(header, message));
+    let answer = covers_sites(get, set, || ask(header, message));
+    answer.map(|_| ()).ok_or(NO_ANSWER.into())
 }
-/// Anything but a yes brings all questions back.
+/// A no brings all questions back. Without an answer nothing changes, as nobody may be
+/// there, or Esc was meant for something else. Then the next call asks again.
 fn covers_sites(
     get: impl Fn(&str) -> bool,
     set: impl Fn(&'static str, bool),
-    ask: impl FnOnce() -> bool,
-) -> bool {
+    ask: impl FnOnce() -> Option<bool>,
+) -> Option<bool> {
     if !get(ALL) || get(SITES) {
-        return get(ALL);
+        return Some(get(ALL));
     }
-    let is_yes = ask();
+    let is_yes = ask()?;
     set(SITES, true);
     if !is_yes {
         set(ALL, false);
     }
-    is_yes
+    Some(is_yes)
 }
 fn sites_question(turkish: bool) -> (&'static str, &'static str) {
     if turkish {
@@ -198,7 +201,7 @@ fn show(
     // Nobody could click the answer.
     crate::lock::release_for_question();
     let escapes = stop::escapes();
-    let switch = presence::last_switch();
+    let mut before = presence::Before::now();
     // The application may be showing a question of its own at the same time.
     let header = &format!("Cursorious: {header}");
     let texts = [header, message, deny, allow];
@@ -242,6 +245,7 @@ fn show(
         let mut answer = None;
         loop {
             stop::keep_awake();
+            before.follow();
             let mut flags = 0;
             if CFUserNotificationReceiveResponse(dialog, 0.1, &mut flags) == 0 {
                 answer = match flags & 3 {
@@ -261,7 +265,7 @@ fn show(
         if answer.is_some() {
             // The key press is reported separately and may arrive a little later.
             std::thread::sleep(Duration::from_millis(150));
-            presence::take_back(switch);
+            before.take_back();
         }
         answer.filter(|_| stop::count() == ticket && stop::escapes() == escapes)
     }
@@ -275,7 +279,7 @@ mod tests {
     /// The settings that are on, without those of this Mac.
     struct Kept(RefCell<HashSet<&'static str>>);
     impl Kept {
-        fn sites(&self, ask: impl FnOnce() -> bool) -> bool {
+        fn sites(&self, ask: impl FnOnce() -> Option<bool>) -> Option<bool> {
             let get = |key: &str| self.0.borrow().contains(key);
             let set = |key: &'static str, on: bool| {
                 match on {
@@ -291,21 +295,24 @@ mod tests {
     fn allow_all_is_asked_again_once_for_sites() {
         let never = || panic!("asked");
         let kept = Kept(RefCell::new(HashSet::new()));
-        assert!(!kept.sites(never), "the setting is off");
+        assert_eq!(kept.sites(never), Some(false), "the setting is off");
         assert!(kept.0.borrow().is_empty());
 
         kept.0.borrow_mut().insert("allowAll");
-        assert!(kept.sites(|| true));
+        assert_eq!(kept.sites(|| Some(true)), Some(true));
         assert_eq!(
             *kept.0.borrow(),
             HashSet::from(["allowAll", "allowAllSites"])
         );
-        assert!(kept.sites(never), "only once");
+        assert_eq!(kept.sites(never), Some(true), "only once");
 
         let kept = Kept(RefCell::new(HashSet::from(["allowAll"])));
-        assert!(!kept.sites(|| false));
+        // Nobody has answered, or Esc was pressed for something else.
+        assert_eq!(kept.sites(|| None), None);
+        assert_eq!(*kept.0.borrow(), HashSet::from(["allowAll"]));
+        assert_eq!(kept.sites(|| Some(false)), Some(false));
         assert_eq!(*kept.0.borrow(), HashSet::from(["allowAllSites"]));
-        assert!(!kept.sites(never));
+        assert_eq!(kept.sites(never), Some(false));
         // Switching it on again says that it is about sites too.
         for turkish in [true, false] {
             assert!(allow_all_question(turkish).1.contains("Chrome"));

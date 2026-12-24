@@ -362,7 +362,7 @@ fn list(allowed: &Allowed) -> Result<Value, String> {
             };
             let number = channel::tab_number(&channel, tab.tab);
             let mut entry = vec![json!(number), json!(site.to_string())];
-            if allowed.may(&site) || allowed.own.contains(&number) {
+            if allowed.may(&site) {
                 entry.push(json!(shorten(&tab.title)));
             }
             tabs.push(entry);
@@ -1453,7 +1453,7 @@ pub mod tests {
         json!({
             "role": role, "name": name, "text": "", "around": [], "submits": false, "search": false,
             "secret": false, "secret_form": false, "editable": role.starts_with("Text"), "canvas": false,
-            "href": null, "download": false, "action": null, "would_ask": false, "opens": null, "under": null,
+            "href": null, "download": false, "action": null, "opens": null, "under": null,
             "disabled": false,
         })
     }
@@ -1754,7 +1754,7 @@ pub mod tests {
     }
 
     #[test]
-    fn the_list_shows_titles_only_for_allowed_sites_and_own_tabs() {
+    fn the_list_shows_titles_only_for_allowed_sites() {
         let place = Place::new();
         let mut chrome = Browser::new(
             &place,
@@ -1783,7 +1783,8 @@ pub mod tests {
             [
                 json!([n(7), "https://shop.example", "Cart"]),
                 json!([n(8), "https://news.example"]),
-                json!([n(9), "https://other.example", "Own"]),
+                // Opened by the agent, and the user has gone elsewhere in it.
+                json!([n(9), "https://other.example"]),
             ]
         );
         assert_eq!(tabs.len(), 4);

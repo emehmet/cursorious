@@ -695,7 +695,7 @@ pub mod tests {
             let runtime = Runtime::new().unwrap();
             let served = dir.clone();
             runtime.spawn(async move { serve(&served).await.unwrap() });
-            presence::take_back(0);
+            presence::Before::default().take_back();
             Place {
                 runtime: Some(runtime),
                 dir,
@@ -1354,13 +1354,13 @@ pub mod tests {
         wait_for("no event", || chrome.waiting_events() == 1);
         let _ = channel.request(stop::count(), "read", json!({}), ms(50), &mut |_event| {
             // A question is open.
-            let before = presence::last_switch();
+            let before = presence::Before::now();
             presence::seen(true);
             chrome.shows(7, 3);
             assert!(chrome.hears_nothing());
             // Then they click "Allow".
             presence::seen(true);
-            presence::take_back(before);
+            before.take_back();
             assert!(chrome.hears_nothing());
             Ok(())
         });
@@ -1372,12 +1372,12 @@ pub mod tests {
         let place = Place::new();
         let mut chrome = place.chrome();
         let _working = chrome.channel.work(7);
-        let before = presence::last_switch();
+        let before = presence::Before::now();
         presence::seen(true);
-        presence::take_back(before);
+        before.take_back();
         assert!(
-            presence::quiet_for() < Duration::from_secs(1),
-            "it is input"
+            presence::quiet_for() > Duration::from_secs(1),
+            "nor is it work"
         );
         chrome.shows(7, 3);
         assert_eq!(chrome.command()["cmd"], "activate");

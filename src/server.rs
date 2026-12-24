@@ -256,12 +256,15 @@ fn show_question(header: &str, message: &str, ticket: u64, is_over: &dyn Fn() ->
         let question = format!("{header}\n{message}");
         return answer_from(&file, &question, ticket, is_over);
     }
-    let (allow, deny) = if turkish() {
+    let (allow, deny) = buttons();
+    consent::ask(header, message, allow, deny, ticket, is_over)
+}
+fn buttons() -> (&'static str, &'static str) {
+    if turkish() {
         ("İzin ver", "İzin verme")
     } else {
         ("Allow", "Don’t Allow")
-    };
-    consent::ask(header, message, allow, deny, ticket, is_over)
+    }
 }
 async fn ask(state: &State, header: String, message: String, ticket: u64) -> bool {
     let ask = state.ask.clone();
@@ -321,14 +324,16 @@ async fn allow_app(
 }
 
 /// Comes before every other question about Chrome, see `consent::ask_about_sites`.
-async fn ask_about_sites(state: &State, ticket: u64) -> Result<(), String> {
-    let ask = state.ask.clone();
+async fn ask_about_sites(ticket: u64) -> Result<(), String> {
     let work = move || {
-        consent::ask_about_sites(|header, message| ask(header, message, ticket, &|| false));
+        let (allow, deny) = buttons();
+        consent::ask_about_sites(|header, message| {
+            consent::answer(header, message, allow, deny, ticket, &|| false)
+        })
     };
-    let _ = tokio::task::spawn_blocking(work).await;
+    let answer = tokio::task::spawn_blocking(work).await;
     match stop::count() == ticket {
-        true => Ok(()),
+        true => answer.map_err(|_| "The call failed unexpectedly.".to_string())?,
         false => Err("Stopped by the user.".into()),
     }
 }
@@ -509,7 +514,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             return Err(chrome::channel::why_none().into());
         }
         if !matches!(target, Target::List) {
-            ask_about_sites(state, ticket).await?;
+            ask_about_sites(ticket).await?;
         }
         if !consent::allow_all() {
             allow_app(state, &mut allowed, CHROME, false, ticket).await?;
@@ -558,7 +563,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         receivers.push((name.clone(), found));
     }
     if window::is_chrome(&app.bundle) {
-        ask_about_sites(state, ticket).await?;
+        ask_about_sites(ticket).await?;
     }
     let allow_all = consent::allow_all();
     for app in std::iter::once(&app).chain(receivers.iter().map(|(_, app)| app)) {

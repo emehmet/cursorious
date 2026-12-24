@@ -24,8 +24,7 @@ use url::Url;
 // The bubble after a download counts as one too. Measured: it was still open after 40 s.
 pub const QUESTION: &str = "Chrome shows something that only the user can answer or close, such as a question of the page or the list of the last downloads.";
 pub const NO_ADDRESS: &str = "The page in this window does not tell its address, so its site cannot be checked and nothing is shown. It may still be loading.";
-pub const NO_PAGE: &str =
-    "This window shows neither a page of the web nor a new tab, so it cannot be used.";
+pub const NO_PAGE: &str = "This window shows neither a page of the web nor a new tab, so it cannot be used. Send \"tab\": \"new\" with \"url\", or ask the user to open a web page in it.";
 /// It has a search box of its own, and shows what the user often visits.
 pub const NEW_TAB: &str = "This is a new tab, whose page is neither read nor used here. To open a page, fill the address bar and send Return in the same call, or send \"tab\": \"new\" with \"url\".";
 pub const FRAME: &str = "That is in a frame of a site that the user has not been asked about, so nothing was sent. Such frames are listed under frames_not_read.";
@@ -136,8 +135,14 @@ fn shown(address: &str) -> Shown {
 /// (chrome/browser/search/search.cc, not measured).
 fn is_new_tab_of_google(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
-    let is_web = matches!(url.scheme(), "http" | "https");
-    is_web && host.starts_with("www.google.") && url.path().starts_with("/_/chrome/newtab")
+    // Google has one for every country, such as google.de, google.com.tr and google.co.uk.
+    let is_country = |end: &str| end.len() == 2 && end.bytes().all(|b| b.is_ascii_lowercase());
+    let is_google = host.strip_prefix("www.google.").is_some_and(|end| {
+        let second = end.strip_prefix("com.").or(end.strip_prefix("co."));
+        end == "com" || is_country(second.unwrap_or(end))
+    });
+    let is_web = url.scheme() == "https" && url.port().is_none();
+    is_web && is_google && url.path() == "/_/chrome/newtab"
 }
 /// The page of a new tab. The window can be used, but not that page.
 pub fn is_new_tab(address: Option<&str>) -> bool {
@@ -1850,6 +1855,9 @@ mod tests {
                 "chrome://newtab/",
                 "chrome://new-tab-page/",
                 "https://www.google.com/_/chrome/newtab?ie=UTF-8",
+                "https://www.google.de/_/chrome/newtab",
+                "https://www.google.com.tr/_/chrome/newtab?ie=UTF-8",
+                "https://www.google.co.uk/_/chrome/newtab",
             ] {
                 assert_eq!(needed(bundle, &some(&[own])).unwrap(), [], "{own}");
             }
@@ -1858,6 +1866,14 @@ mod tests {
                 "https://www.google.com/search?q=/_/chrome/newtab",
                 "https://shop.example/_/chrome/newtab",
                 "https://google.shop.example/_/chrome/newtab",
+                "https://www.google.shop.example/_/chrome/newtab",
+                "https://www.google.com.shop.example/_/chrome/newtab",
+                "https://www.google.co.shop/_/chrome/newtab",
+                "https://www.google.shop/_/chrome/newtab",
+                "http://www.google.com/_/chrome/newtab",
+                "https://www.google.com:8443/_/chrome/newtab",
+                "https://www.google.com/_/chrome/newtabs",
+                "https://www.google.com/_/chrome/newtab/x",
             ] {
                 assert_eq!(needed(bundle, &some(&[site])).unwrap().len(), 1, "{site}");
             }
@@ -1874,6 +1890,9 @@ mod tests {
             ] {
                 let error = needed(bundle, &some(&[refused])).unwrap_err();
                 assert_eq!(error, NO_PAGE, "{refused}");
+                // It says what can be done instead.
+                assert!(error.contains(r#""tab": "new" with "url""#), "{error}");
+                assert!(error.contains("ask the user to open"), "{error}");
             }
             assert_eq!(needed(bundle, &[None]).unwrap_err(), NO_ADDRESS);
             assert_eq!(needed(bundle, &[]).unwrap_err(), NO_ADDRESS);
