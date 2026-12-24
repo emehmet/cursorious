@@ -14,7 +14,7 @@ export const settings = ['--windows'];
 export const preferences = { selectfile: { last_directory: folder } };
 
 export default async t => {
-  const { agent, devtools, inWorker, ok, otherSite, page, site, sleep, until, user } = t;
+  const { agent, devtools, inWorker, isInFront, ok, otherSite, page, site, sleep, until, user } = t;
   fs.mkdirSync(path.join(folder, 'inner'));
   for (const name of ['one.txt', 'two.txt', 'inner/three.txt']) fs.writeFileSync(path.join(folder, name), `text of ${name}`);
   const says = (...all) => agent.say(...all, ['“Google Chrome” uygulamasını', true], ['use “Google Chrome”', true]);
@@ -42,12 +42,38 @@ export default async t => {
   const opened = await call({ press: field });
   ok('the panel is read, and asks nothing', quiet(opened) && await lists('one.txt'), opened, await call());
 
-  // A key would be lost there, or go to the page.
+  // Behind other windows a key would be lost, or go to the page. This Chrome may come to
+  // the front for a moment, and there the panel takes keys, but gives no file without a yes.
+  // No text with a slash: that opens the sheet for a folder. What the keys choose there is
+  // replaced by the press after them.
   says();
-  for (const step of [{ key: 'cmd+shift+g' }, { type: folder }, { key: 'return' }]) {
-    const lost = await call(step);
-    ok(`${Object.keys(step)[0]} behind other windows is told to do nothing`, /keys do not reach/.test(lost.error) && !lost.asked.length, lost);
+  const watched = async step => {
+    const seen = new Set([await isInFront()]);
+    let isOver = false;
+    const work = call(step).finally(() => (isOver = true));
+    while (!isOver) seen.add((await Promise.all([isInFront(), sleep(50)]))[0]);
+    const result = await work;
+    seen.add(await isInFront());
+    return { result, seen };
+  };
+  let refused = 0;
+  for (const step of [{ key: 'down' }, { type: 'two' }, { key: 'return' }]) {
+    const what = Object.entries(step)[0].join(' ');
+    let { result, seen } = await watched(step);
+    for (let i = 1; i < 3 && seen.size > 1; i++) ({ result, seen } = await watched(step));
+    if (seen.size > 1) {
+      console.log('NOT MEASURED', what, 'as this Chrome came to the front or left it each time');
+    } else if (seen.has(true)) {
+      await sleep(300);
+      ok(`${what} in front gives no file without a yes`, (await got()) === null, result, await got());
+    } else {
+      const isRefused = /keys do not reach/.test(result.error) && !result.asked.length;
+      if (isRefused) refused++;
+      ok(`${what} behind other windows is told to do nothing`, isRefused, result);
+    }
   }
+  ok('keys were refused behind other windows at least once', refused);
+  ok('and no file has arrived by them', (await got()) === null, await got());
 
   const chosen = await call({ press: 'one.txt' });
   const button = (await call()).controls.find(one => /^(Open|Aç)$/.test(one));

@@ -401,6 +401,7 @@ async function begin({ isReal, settings }) {
     const { sure } = await app.ask('press', { tab, aim: token, count: 1 });
     if (!sure) throw new Error('it is not sure that the press arrived');
   };
+  const isInFront = async () => (await inFront()).pid === chrome.pid;
   const isUserShown = () => inWorker(`chrome.tabs.get(${user.tab}).then(t => t.active)`);
 
   /** Looks all the time until the function it gives is called: the tab of the user is shown and Chrome is not in front. */
@@ -423,7 +424,7 @@ async function begin({ isReal, settings }) {
   };
 
   return {
-    WELCOME, agent, app, connectTo, endBridge, evaluate, watching, windows, devtools, dialogs, downloads, giveBack, hits, inWorker, isUserShown, ok, otherSite, page, place, pressAt, sessions, site, sleep, until,
+    WELCOME, agent, app, connectTo, endBridge, evaluate, watching, windows, devtools, dialogs, downloads, giveBack, hits, inWorker, isInFront, isUserShown, ok, otherSite, page, place, pressAt, sessions, site, sleep, until,
     user: user.tab,
     press: async (tab, selector) => pressAt(tab, await place(tab, selector)),
     /** Loads a page through the application and allows what is held for it. */
