@@ -18,9 +18,9 @@ impl Bridge {
     fn start(name: &str) -> Bridge {
         // From the source: with any other id the binary would open its menu.
         let id = include_str!("../src/chrome/mod.rs")
-            .split("EXTENSION_IDS: &[&str] = &[\"")
+            .split("EXTENSION_IDS: &[&str] = &[")
             .nth(1)
-            .and_then(|rest| rest.split('"').next())
+            .and_then(|rest| rest.split('"').nth(1))
             .unwrap();
         let dir = std::env::temp_dir().join(format!("cu-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

@@ -241,6 +241,7 @@ fn main() {
     }
     status.setMenu(Some(&menu));
 
+    chrome::host::update();
     std::thread::spawn(serve);
     app.run();
     drop((status, target, awake));

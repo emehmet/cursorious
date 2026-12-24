@@ -79,6 +79,16 @@ fn disconnect(folder: &Path) -> Result<(), String> {
     }
 }
 
+/// Brings what an older version of this same application has written up to date.
+fn refresh(folder: &Path, binary: &Path) {
+    let old = std::fs::read(file(folder)).ok();
+    let old: Option<Value> = old.and_then(|old| serde_json::from_slice(&old).ok());
+    if old.is_some_and(|old| old["path"].as_str() == binary.to_str()) {
+        // Without it the connection stays as it was, and the menu can make it anew.
+        let _ = connect(folder, binary);
+    }
+}
+
 /// The one inside the application this binary belongs to.
 fn extension(binary: &Path) -> Result<PathBuf, String> {
     let contents = binary.parent().and_then(Path::parent);
@@ -95,6 +105,13 @@ fn extension(binary: &Path) -> Result<PathBuf, String> {
 }
 
 // ----------------------------------------------------------------- the menu
+
+/// When the application starts: an update may have brought further extensions.
+pub fn update() {
+    if let (Some(folder), Ok(binary)) = (folder(), std::env::current_exe()) {
+        refresh(&folder, &binary);
+    }
+}
 
 /// Whether the extension of a running Chrome is connected now.
 pub fn is_connected() -> bool {
@@ -207,7 +224,10 @@ mod tests {
         assert_eq!(file["type"], "stdio");
         assert_eq!(
             file["allowed_origins"],
-            json!(["chrome-extension://micgjhnmnjmbghcgalblmeeekkdnbklf/"])
+            json!([
+                "chrome-extension://micgjhnmnjmbghcgalblmeeekkdnbklf/",
+                "chrome-extension://omfkfjcejiaofimeahoklbdgmlobbjjo/"
+            ])
         );
 
         disconnect(&dir).unwrap();
@@ -217,6 +237,31 @@ mod tests {
         disconnect(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// People who connected before the extension was in the store have only one id there.
+    #[test]
+    fn a_connection_made_by_an_older_version_gets_every_extension() {
+        let dir = std::env::temp_dir().join(format!("cu-host-old-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = Path::new("/Applications/Cursorious.app/Contents/MacOS/cursorious");
+        let read =
+            || -> Value { serde_json::from_slice(&std::fs::read(file(&dir)).unwrap()).unwrap() };
+
+        // Who has not connected, or has disconnected, stays so.
+        refresh(&dir, binary);
+        assert!(!file(&dir).exists());
+
+        let old = json!({"name": HOST, "path": binary, "type": "stdio", "allowed_origins": ["chrome-extension://old/"]});
+        std::fs::write(file(&dir), old.to_string()).unwrap();
+        // Another copy, such as one that is being developed, does not take it over.
+        refresh(&dir, Path::new("/Users/ada/target/debug/cursorious"));
+        assert_eq!(read(), old);
+        refresh(&dir, binary);
+        assert_eq!(read()["allowed_origins"], json!(origins()));
+        assert_eq!(read()["path"], old["path"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_folder_that_cannot_be_written_is_named() {
         let file = std::env::temp_dir().join(format!("cu-host-file-{}", std::process::id()));
