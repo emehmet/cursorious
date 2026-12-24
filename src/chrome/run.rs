@@ -1,9 +1,11 @@
 //! Runs one call in tabs of Chrome: what the user is asked, what happens there
 //! meanwhile, and what the agent gets to see. The extension only carries out.
+mod beside;
 mod events;
 
 use super::{
     channel::{self, Channel, Event, Failure},
+    leaving::Stay,
     page::{describe, Page},
     sites::{site_shown, web, Allowed, Site},
 };
@@ -12,6 +14,7 @@ use crate::{
     guard::Guard,
     hands::{clean, is_missing, quoted, shorten, Fields, Names, Place, Step},
     keys::{self, Named},
+    lock, owners,
     policy::{is_break, judge, judge_address, unnamed, Act, Element, Verdict},
     server, stop, turkish,
 };
@@ -74,6 +77,8 @@ pub struct Args {
     /// `None` only looks.
     pub steps: Option<Vec<Step>>,
     pub positions: bool,
+    /// The agent needs the tab no longer after this.
+    pub last: bool,
 }
 
 // ----------------------------------------------------------------- questions
@@ -381,6 +386,7 @@ fn open(
     let answer = channel.request(allowed.ticket, "open", group, QUICK, &mut |_| Ok(()));
     let answer = answer.map_err(|e| e.to_string())?;
     let chrome_tab = opened(&answer)?;
+    let _stay = Stay::begin(&channel, chrome_tab, args.last);
     let number = channel::tab_number(&channel, chrome_tab);
     allowed.own.insert(number);
     let ticket = allowed.ticket;
@@ -414,6 +420,7 @@ fn use_tab(
 ) -> Result<Value, String> {
     let gone = || format!("There is no tab {number}. Look again with \"tab\": \"list\".");
     let (channel, chrome_tab) = channel::find_tab(number).ok_or_else(gone)?;
+    let _stay = Stay::begin(&channel, chrome_tab, args.last);
     let tabs = tabs_of(&channel, allowed.ticket).map_err(|e| e.to_string())?;
     let tab = tabs.into_iter().find(|t| t.tab == chrome_tab);
     let tab = tab.ok_or_else(gone)?;
@@ -456,9 +463,13 @@ fn work(
     url: Option<&Url>,
     args: &Args,
 ) -> Result<Value, String> {
+    if args.steps.is_none() {
+        lock::touch_tab();
+    }
     let _guard = keep_user(tab.channel.pid());
     let _working = tab.channel.work(tab.chrome_tab);
     let mut run = Run::new(tab, questions, client, args.steps.is_some(), args.positions);
+    run.is_last = args.last;
     run.all(url, args.steps.as_deref()).map_err(|mut e| {
         // With the page it has been told already.
         if run.sure().is_ok() && !e.contains("\nThe page now: ") {
@@ -649,10 +660,13 @@ pub struct Run<'a> {
     wants: Wants,
     /// Otherwise it only looks.
     acts: bool,
+    is_last: bool,
     positions: bool,
     started: Instant,
     /// How much of the time since then was spent on questions and other events.
     away: Duration,
+    /// Of this, how long the agent has waited for a user who works in this tab.
+    waited: Duration,
     /// The page as a step has read it, for the next name in the same step.
     page: Option<Page>,
     /// Questions one yes is enough for.
@@ -669,6 +683,11 @@ pub struct Run<'a> {
     is_refused: bool,
     /// Sites the user has said no to. Nobody is asked twice in a call.
     refused: HashSet<Site>,
+    /// The sign on the screen, and what it says.
+    sign: Option<(Site, Option<lock::Hold>)>,
+    /// From the first input on, so that Chrome does not seem to come to the front
+    /// because of something the user did.
+    work: Option<owners::Work>,
 }
 impl Drop for Run<'_> {
     fn drop(&mut self) {
@@ -690,9 +709,11 @@ impl<'a> Run<'a> {
             client: client.into(),
             wants: Wants::default(),
             acts,
+            is_last: false,
             positions,
             started: Instant::now(),
             away: Duration::ZERO,
+            waited: Duration::ZERO,
             page: None,
             agreed: HashSet::new(),
             is_attached: false,
@@ -701,6 +722,8 @@ impl<'a> Run<'a> {
             has_acted: false,
             is_refused: false,
             refused: HashSet::new(),
+            sign: None,
+            work: None,
         };
         run.watch(None);
         run
@@ -759,9 +782,32 @@ impl<'a> Run<'a> {
         self.handle_all()
     }
 
+    /// Tells the user where the agent works, as long as it does more than look.
+    fn show(&mut self, site: &Site) -> Result<(), String> {
+        if !self.acts || self.sign.as_ref().is_some_and(|(shown, _)| shown == site) {
+            return Ok(());
+        }
+        // Tests show nothing on the screen of whoever runs them.
+        let hold = match cfg!(test) || server::answers().is_some() {
+            true => None,
+            false => Some(lock::Hold::tab(
+                &site_shown(site),
+                &self.client,
+                self.is_last,
+            )?),
+        };
+        self.sign = Some((site.clone(), hold));
+        Ok(())
+    }
+    /// Something is about to be sent that can change the page.
+    fn begin(&mut self) {
+        self.has_acted = true;
+        self.work.get_or_insert_with(owners::Work::start);
+    }
+
     /// The site of the address has to be allowed. Every redirect comes as an event.
     fn go(&mut self, url: &Url) -> Result<(), String> {
-        self.has_acted = true;
+        self.begin();
         self.is_going = true;
         let answer = self.request("go", json!({"url": url.as_str()}), GO);
         self.is_going = false;
@@ -801,6 +847,7 @@ impl<'a> Run<'a> {
             self.ask_risky(&what)?;
         }
         self.ask_for(url.as_str())?;
+        self.give_way()?;
         // The yes was about that page. Titles change by themselves.
         if let Some(left) = left {
             if self.read()?.url != left {
@@ -825,6 +872,7 @@ impl<'a> Run<'a> {
     }
 
     fn all(&mut self, url: Option<&Url>, steps: Option<&[Step]>) -> Result<Value, String> {
+        self.show(&self.tab.site.clone())?;
         self.attach()?;
         if let Some(url) = url {
             self.go(url)?;
@@ -925,7 +973,8 @@ impl<'a> Run<'a> {
             Step::Key(combo) => self.key(combo),
             Step::Scroll([x, y, lines]) => {
                 let args = json!({"x": x, "y": y, "lines": lines});
-                self.has_acted = true;
+                self.give_way()?;
+                self.begin();
                 self.request("scroll", args, ACT).map(|_| ())
             }
             Step::WaitText(text) => self.wait_text(text),
@@ -1074,6 +1123,8 @@ impl<'a> Run<'a> {
 
     /// What is there, once all its sites are allowed. Nothing is judged yet.
     fn aim(&mut self, query: Value) -> Result<Aimed, String> {
+        // It takes the pointer there, and scrolls.
+        self.give_way()?;
         let mut sites = self.tab.allowed.sites.clone();
         // Each time for a site more, and the page may change meanwhile.
         for _ in 0..5 {
@@ -1174,7 +1225,10 @@ impl<'a> Run<'a> {
         has_arrived(&answer)
     }
     fn act(&mut self, cmd: &str, args: Value) -> Result<Value, String> {
-        (self.has_acted, self.is_refused) = (true, false);
+        // What was aimed at is checked by the extension, also after a wait.
+        self.give_way()?;
+        self.begin();
+        self.is_refused = false;
         let answer = shown_as_changed(self.request(cmd, args, ACT));
         answer.map_err(|e| match self.is_refused {
             true => format!("{e} The input was on its way then and may have taken effect."),
@@ -1255,8 +1309,11 @@ impl<'a> Run<'a> {
             if line.is_empty() {
                 continue;
             }
-            let aimed = self.aim_same(first, text, &agreed)?;
+            let mut aimed = self.aim_same(first, text, &agreed)?;
             for part in parts(line) {
+                if self.give_way()? {
+                    aimed = self.aim_same(first, text, &agreed)?;
+                }
                 let answer = self.act("insert", json!({"aim": aimed.token, "text": part}))?;
                 has_arrived(&answer)?;
                 *typed += part.chars().count();
@@ -1310,6 +1367,7 @@ impl<'a> Run<'a> {
             if !self.tab.allowed.may(&site) {
                 return Err(elsewhere(&site));
             }
+            self.show(&site)?;
             // Only with the questions switched off a site can be new here.
             if page.is_read() || !sites.insert(site) {
                 return Ok(page);
@@ -1557,6 +1615,7 @@ pub mod tests {
     pub struct Client<'a> {
         pub allowed: Allowed,
         pub user: User<'a>,
+        pub is_last: bool,
     }
     impl<'a> Client<'a> {
         pub fn new(says: impl FnMut(&str) -> bool + Send + 'a) -> Self {
@@ -1565,6 +1624,7 @@ pub mod tests {
             Client {
                 allowed,
                 user: User::new(says),
+                is_last: false,
             }
         }
         pub fn that_may(address: &str) -> Self {
@@ -1583,8 +1643,9 @@ pub mod tests {
                 target,
                 steps,
                 positions: false,
+                last: self.is_last,
             };
-            let Client { allowed, user } = self;
+            let Client { allowed, user, .. } = self;
             during(
                 &mut [browser],
                 || call(allowed, user, "Claude", &args),
@@ -2225,8 +2286,9 @@ pub mod tests {
             target: Target::New(Url::parse(SHOP).unwrap()),
             steps: Some(vec![]),
             positions: false,
+            last: false,
         };
-        let Client { allowed, user } = &mut client;
+        let Client { allowed, user, .. } = &mut client;
         during(
             browsers,
             || call(allowed, user, "Claude", &args),
@@ -2387,19 +2449,19 @@ pub mod tests {
         crate::hands::validate(&steps, false).unwrap();
         Some(steps)
     }
-    fn page_of(place: &Place, controls: Vec<Value>) -> Browser {
+    pub fn page_of(place: &Place, controls: Vec<Value>) -> Browser {
         let mut chrome = Browser::new(place, &[(7, SHOP, "Cart")]);
         chrome.controls = controls;
         chrome
     }
     /// A client that may work in the tab of the shop.
-    fn worker<'a>(says: impl FnMut(&str) -> bool + Send + 'a, chrome: &Browser) -> Client<'a> {
+    pub fn worker<'a>(says: impl FnMut(&str) -> bool + Send + 'a, chrome: &Browser) -> Client<'a> {
         let mut client = Client::new(says);
         client.allowed.sites.insert(Site::of(SHOP).unwrap());
         client.allowed.tabs.insert(chrome.number(7));
         client
     }
-    fn run_steps(
+    pub fn run_steps(
         client: &mut Client,
         chrome: &mut Browser,
         what: Value,
@@ -3344,6 +3406,23 @@ pub mod tests {
             error.contains("\"Never\" did not appear within 5 seconds."),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_agent_counts_as_busy_from_its_first_input_on() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![control("Button", "Bold")]);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        let mut works = Vec::new();
+        let what = json!([{"wait_ms": 1}, {"press": "Bold"}]);
+        run_steps(&mut client, &mut chrome, what, |_, command| {
+            works.push((command["cmd"].to_string(), owners::works()));
+            false
+        })
+        .unwrap();
+        let of = |cmd: &str| works.iter().find(|(c, _)| c.contains(cmd)).unwrap().1;
+        assert_eq!([of("attach"), of("press"), of("idle")], [0, 1, 1]);
+        assert_eq!(owners::works(), 0);
     }
 
     #[test]

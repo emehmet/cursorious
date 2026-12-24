@@ -122,21 +122,6 @@ test('a stop in the middle of attach leaves no tab attached', async () => {
   }
 });
 
-test('a stop between press and release sends no more input', async () => {
-  await start();
-  await ask('attach', { tab: 7 });
-  begin();
-  const { ok } = await aim();
-  const go = holdPress();
-  calls.length = 0;
-  const press = ask('press', { tab: 7, aim: ok.token, count: 2 });
-  await until('the press', () => methods(7).includes('Input.dispatchMouseEvent'));
-  await ask('stop', { stop: 1 });
-  go();
-  assert.deepEqual(await press, { error: 'stopped' });
-  assert.equal(methods(7).filter(m => m === 'Input.dispatchMouseEvent').length, 1);
-});
-
 test('an error always has a text', async () => {
   await start();
   assert.deepEqual(await ask('eval'), { error: 'Unknown command: eval' });

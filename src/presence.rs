@@ -25,7 +25,6 @@ fn since(time: u64) -> Duration {
     }
 }
 /// How long the user has done nothing. Without any input it is endless.
-#[allow(dead_code)] // Task 10
 pub fn quiet_for() -> Duration {
     since(SEEN.load(SeqCst))
 }

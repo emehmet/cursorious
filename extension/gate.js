@@ -29,6 +29,9 @@ export function gate(dom, hold) {
   const LONGEST = 5000;
   /** Said by the guard when a document has been opened anew, see there. */
   const OPENED = 'cursorious';
+  /** Let go by act.js because the call has ended meanwhile: far outside, or with every modifier. */
+  const isLetGo = event => (event.type === 'keyup' ? event.ctrlKey && event.altKey && event.metaKey && event.shiftKey
+    : /^(pointer|mouse)up$/.test(event.type) && event.clientX < -10_000);
   /** The last few, as an event can come long after it was sent. */
   const inputs = [];
   /** What the page was given to hear and Chrome has not written yet, with its input. */
@@ -98,8 +101,13 @@ export function gate(dom, hold) {
     }
     if (kind === 'press') {
       if (MOVES.includes(type)) return true;
+      // The page has to hear that the button is up, but not of a click that comes of it.
+      input.isLetGo ||= isLetGo(event);
+      if (input.isLetGo && /click$/.test(type)) return false;
       return isFirst ? tell(input, isPressed(event, input)) : input.isRight !== false;
     }
+    // A button of the page would be pressed by it.
+    if (isLetGo(event)) return false;
     if (type === 'click') return (input.isRight !== false && isCaused(event, input)) || tell(input, false);
     const isRight = isTyped(event, input);
     if (isFirst) input.isReturn = event.key === 'Enter';

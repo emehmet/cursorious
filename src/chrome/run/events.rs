@@ -473,6 +473,7 @@ impl Run<'_> {
         let answer = self.ask_inside("open", json!({"group": self.client}), QUICK)?;
         let chrome_tab = opened(&answer)?;
         let channel = self.tab.channel.clone();
+        let _stay = Stay::begin(&channel, chrome_tab, self.is_last);
         let number = channel::tab_number(&channel, chrome_tab);
         self.tab.allowed.own.insert(number);
         let _working = channel.work(chrome_tab);

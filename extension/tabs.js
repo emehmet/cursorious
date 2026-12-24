@@ -94,6 +94,8 @@ const newState = tab => ({
   onReport: [],
   /** Input that is on its way, by its number: from which frame its arrival counts, and what was said. */
   inputs: new Map(),
+  /** Lets go of the button or key that is down for the page. */
+  letUp: null,
   /** Until its end no new frame begins to run. */
   shut: null,
   /** What shuts a frame meanwhile. */
@@ -386,6 +388,7 @@ async function leave(state) {
   state.turn++;
   clearInterval(state.timer);
   await briefly([
+    state.letUp?.(),
     dialog && !dialog.isOfUser && answerDialog(state, dialog, false),
     ...failHeld(state),
     guardOff(state),
@@ -419,7 +422,7 @@ async function rest(state) {
   state.turn++;
   clearInterval(state.timer);
   if (state.dialog) settleAlone(state, state.dialog);
-  await briefly([...failHeld(state, one => one.isTold), guardOff(state)]);
+  await briefly([state.letUp?.(), ...failHeld(state, one => one.isTold), guardOff(state)]);
   await unwatch(state);
   if (state.isGone) return;
   // What came too late for an answer Chrome has let go itself.
@@ -600,6 +603,24 @@ export function pressing(tab) {
   const state = working(tab);
   state.pressedAt = state.inputAt = Date.now();
   catchAllFiles(state, true);
+}
+
+/**
+ * A button or key is about to go down. Should the tab be let go or rest before it is
+ * up again, `params` are sent at once, as nothing else can be after that. The page may
+ * be busy with the first one, so nobody waits for its end. Gives what to call before
+ * it goes up in the usual way.
+ */
+export function holding(tab, frame, method, params) {
+  const state = working(tab);
+  const letUp = () => {
+    state.letUp = null;
+    return tell(state, frame.session, method, params).catch(() => {});
+  };
+  state.letUp = letUp;
+  return () => {
+    if (state.letUp === letUp) state.letUp = null;
+  };
 }
 
 /** Runs in the world of its own that a frame has. */

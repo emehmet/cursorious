@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { keyOf } from '../keys.js';
-import { answers, ask, calls, happens, methods, start, until } from './fake.js';
-import { SITE, aim, begin, page } from './page.js';
+import { answers, ask, calls, happens, hold, methods, start, until } from './fake.js';
+import { SITE, aim, begin, holdPress, page } from './page.js';
 
 const inputs = () => calls.filter(c => /^Input\./.test(c.method) && c.params.type !== 'mouseMoved').map(c => c.params);
 async function open() {
@@ -589,8 +589,38 @@ test('a stop while it is looked at sends nothing', async () => {
   page.asked = name => name === 'askGuard' && (stop = ask('stop', { stop: 1 }));
   assert.deepEqual(await ask('press', { tab: 7, aim: ok.token, count: 1 }), { error: 'stopped' });
   await stop;
+  page.asked = null;
   assert.deepEqual(inputs(), []);
 });
+
+for (const [end, fields, says] of [['stop', { stop: 1 }, { error: 'stopped' }], ['idle', { tab: 7 }, { ok: { sure: false } }]]) {
+  test(`${end} lets go at once of a button and a key that are down, and completes neither`, async () => {
+    await open();
+    let { ok } = await aim();
+    // The page is busy with the press, so there is no answer yet.
+    let goOn = holdPress();
+    const pressing = ask('press', { tab: 7, aim: ok.token, count: 2 });
+    await until('the press', () => inputs().length);
+    const ending = ask(end, fields);
+    await until('the release', () => inputs().length > 1);
+    goOn();
+    assert.deepEqual(await pressing, says);
+    assert.ok((await ending).ok);
+    assert.deepEqual(inputs().map(p => [p.type, p.x, p.y]), [['mousePressed', 50, 40], ['mouseReleased', -30000, -30000]]);
+
+    await open();
+    ({ ok } = await aim({ focus: true }));
+    goOn = hold('Input.dispatchKeyEvent');
+    const typing = ask('key', { tab: 7, aim: ok.token, key: 'space' });
+    await until('the key', () => inputs().length);
+    const over = ask(end, fields);
+    await until('the key goes up', () => inputs().length > 1);
+    goOn();
+    assert.deepEqual(await typing, says);
+    assert.ok((await over).ok);
+    assert.deepEqual(inputs().map(p => [p.type, p.key, p.modifiers]), [['keyDown', ' ', 0], ['keyUp', ' ', 15]]);
+  });
+}
 
 test('scroll turns lines into pixels', async () => {
   await open();

@@ -1,0 +1,27 @@
+<!doctype html><title>Halted</title>
+<button id="busy" style="width:120px;height:40px">Busy</button>
+<script>
+  // What the page hears, also in its frame. It is busy while a button or key goes down,
+  // so that something can come between that and the release.
+  const log = [];
+  let isDragging = false;
+  let slow = 0;
+  const at = id => document.getElementById(id);
+  onmessage = e => (e.data.slow === undefined ? log.push(e.data) : (slow = e.data.slow));
+  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'keydown', 'keyup']) {
+    addEventListener(type, () => (window === top ? log.push(type) : parent.postMessage(type, '*')));
+  }
+  addEventListener('mousedown', () => (isDragging = true));
+  addEventListener('mouseup', () => (isDragging = false));
+  for (const type of ['mousedown', 'keydown']) {
+    at('busy').addEventListener(type, () => {
+      for (const end = performance.now() + slow; performance.now() < end;);
+    });
+  }
+  if (location.search === '?around') {
+    const frame = document.createElement('iframe');
+    frame.src = `http://localhost:${location.port}/halted.html?inside`;
+    frame.style = 'position:absolute;left:0;top:100px;width:300px;height:100px;border:0';
+    document.body.append(frame);
+  }
+</script>

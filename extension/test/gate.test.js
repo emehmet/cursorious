@@ -309,6 +309,29 @@ test('what can only be the user’s goes on everywhere', () => {
   }
 });
 
+test('what is let go because of a stop completes no press', () => {
+  const { state, field } = page();
+  const own = field();
+  chrome.focus(own);
+  const heard = [];
+  chrome.onPage = ({ type }) => heard.push(type);
+  const press = at => () => {
+    for (const type of ['pointerdown', 'mousedown']) chrome.send(type, own, { clientX: 5, clientY: 5 });
+    for (const type of ['pointerup', 'mouseup', 'click']) chrome.send(type, own, { ...at, detail: 1 });
+  };
+  during(state, 'press', own, press({ clientX: 5, clientY: 5 }));
+  assert.deepEqual(heard.splice(0), ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']);
+  // The page hears that the button is up, but of no click.
+  during(state, 'press', own, press({ clientX: -30000, clientY: -29000 }));
+  assert.deepEqual(heard.splice(0), ['pointerdown', 'mousedown', 'pointerup', 'mouseup']);
+  during(state, 'key', own, () => {
+    chrome.send('keydown', own);
+    const all = { ctrlKey: true, altKey: true, metaKey: true, shiftKey: true };
+    assert.equal(chrome.send('keyup', own, all), false, 'a button does nothing then');
+  });
+  assert.deepEqual(heard, ['keydown']);
+});
+
 test('Return in a field presses the button of its form', () => {
   const { state, field } = page();
   const [own, button, other] = [field(), field(), field()];

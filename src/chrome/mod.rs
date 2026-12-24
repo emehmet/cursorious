@@ -3,12 +3,13 @@
 pub mod bridge;
 pub mod channel;
 pub mod host;
+pub mod leaving;
 pub mod page;
 pub mod run;
 pub mod sites;
 pub mod window;
 
-use crate::{consent, server::Told};
+use crate::{consent, lock, server::Told};
 use objc2::rc::autoreleasepool;
 use run::{Args, Ask, Dialogs};
 use serde_json::Value;
@@ -30,6 +31,7 @@ pub fn stop() {
 pub async fn call(told: &Told, args: Args, ticket: u64, ask: Ask) -> Result<Value, String> {
     let (allowed, client) = (told.allowed.clone(), told.client());
     let work = move || {
+        let _last = args.last.then(lock::Last::tab);
         let mut allowed = allowed.lock().unwrap_or_else(|e| e.into_inner());
         allowed.renew(ticket);
         allowed.all = consent::allow_all();

@@ -109,7 +109,7 @@ pub fn answer(
     is_over: &dyn Fn() -> bool,
 ) -> Option<bool> {
     // Nobody could click the answer.
-    crate::lock::release();
+    crate::lock::release_for_question();
     let escapes = stop::escapes();
     let switch = presence::last_switch();
     // The application may be showing a question of its own at the same time.

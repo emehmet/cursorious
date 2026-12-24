@@ -6,12 +6,18 @@ import { choose, hasKeyboard, setValue, takeKeyboard, valueOf } from './inspect.
 import { keyOf } from './keys.js';
 import { Told, check } from './link.js';
 import { hiding, lookForSecrets, telling } from './read.js';
-import { command, pressing } from './tabs.js';
+import { command, holding, pressing } from './tabs.js';
 
 /** What Chrome scrolls for one line of a wheel. */
 const LINE = 40;
 /** Beside everything, so that nothing else is let go on. */
 const BESIDE = [-1, -1];
+/**
+ * Where a button is let go, and with which modifiers a key, when the call ends while
+ * it is down. By this the gate knows that nothing may come of it, see gate.js.
+ */
+const FAR = -30_000;
+const ALL_MODIFIERS = 15;
 /** Until the gate has said that an input has arrived. */
 const ARRIVES = 300;
 /** Of a text, before the field is looked at again. */
@@ -108,12 +114,16 @@ export async function press({ tab, aim: number, count, stop }) {
         check(stop);
         return mouse(tab, of, type, at, { button: 'left', buttons, clickCount });
       };
+      const release = { type: 'mouseReleased', x: FAR, y: FAR, button: 'left', buttons: 0, clickCount };
+      const forget = holding(tab, frame, 'Input.dispatchMouseEvent', release);
       let isRight;
       try {
         await send(frame, 'mousePressed', 1, local);
         isRight = await input.arrived(ARRIVES);
+        forget();
         await send(frame, 'mouseReleased', 0, isRight ? local : BESIDE);
       } catch (error) {
+        forget();
         // The frame may have gone with the button still down.
         await send(null, 'mouseReleased', 0, BESIDE);
         throw error;
@@ -139,9 +149,14 @@ const strike = (tab, stop, { frame, input }, params) =>
     return input.ended(ARRIVES);
   });
 async function stroke(tab, frame, params, stop) {
-  await command(tab, frame, 'Input.dispatchKeyEvent', { type: params.text ? 'keyDown' : 'rawKeyDown', ...params });
-  check(stop);
   const { text, unmodifiedText, commands, ...up } = params;
+  const forget = holding(tab, frame, 'Input.dispatchKeyEvent', { type: 'keyUp', ...up, modifiers: ALL_MODIFIERS });
+  try {
+    await command(tab, frame, 'Input.dispatchKeyEvent', { type: params.text ? 'keyDown' : 'rawKeyDown', ...params });
+  } finally {
+    forget();
+  }
+  check(stop);
   await command(tab, frame, 'Input.dispatchKeyEvent', { type: 'keyUp', ...up });
 }
 

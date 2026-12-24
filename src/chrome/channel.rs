@@ -309,7 +309,6 @@ impl Channel {
     }
 
     /// Whether this is the active tab of the Chrome window that has the focus.
-    #[allow(dead_code)] // Task 10
     pub fn is_shown(&self, chrome_tab: i64) -> bool {
         lock(&self.state).shown == Some(chrome_tab)
     }
@@ -436,6 +435,11 @@ impl Channel {
     pub fn stop(&self) {
         self.tell("stop", json!({}));
         self.news.notify_all();
+    }
+
+    /// The tab is let go. What has happened there is told to the next call all the same.
+    pub fn release(&self, chrome_tab: i64) {
+        self.tell("release", json!({"tab": chrome_tab}));
     }
 
     /// One line from the extension.
