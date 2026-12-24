@@ -17,9 +17,24 @@ export async function follow(handle) {
   else disconnect(handle);
 }
 
-let asking = null;
-/** Opens the page, but never twice by itself. */
-export const askOnce = () => (asking ??= ask().finally(() => (asking = null)));
+let [isAsking, isWanted] = [false, false];
+/**
+ * Opens the page, but never twice by itself. Who calls during an attempt may be the
+ * window that it lacks, so then there is another one, which does nothing if the page is open.
+ */
+export async function askOnce() {
+  isWanted = true;
+  if (isAsking) return;
+  isAsking = true;
+  try {
+    while (isWanted) {
+      isWanted = false;
+      await ask();
+    }
+  } finally {
+    isAsking = false;
+  }
+}
 async function ask() {
   if ((await answer()) !== undefined) return;
   await chrome.storage.local.set({ agreed: false });

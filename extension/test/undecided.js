@@ -9,15 +9,31 @@ const seen = { early: early !== null, atStart, leftAtStart, alarms };
 const { create } = chrome.tabs;
 const opened = [];
 let hasWindow = false;
+let wait = null;
 chrome.tabs.create = async params => {
-  if (!hasWindow) throw new Error('No current window');
+  // What there is when it is asked for counts, however long the answer takes.
+  const isThere = hasWindow;
+  await wait;
+  if (!isThere) throw new Error('No current window');
   opened.push(params);
   return create(params);
 };
 chrome.runtime.onInstalled.fire({ reason: 'install' });
 await settle();
 seen.withoutWindow = { ...stored };
+// The window comes while the attempt without one has no answer yet.
+let answer;
+wait = new Promise(done => (answer = done));
+chrome.runtime.onStartup.fire();
+await settle();
 hasWindow = true;
+chrome.windows.onCreated.fire({ id: 10 });
+chrome.windows.onCreated.fire({ id: 11 });
+await settle();
+seen.openedTooEarly = opened.length;
+answer();
+await settle();
+seen.openedMeanwhile = [...opened];
 chrome.windows.onCreated.fire({ id: 10 });
 chrome.runtime.onStartup.fire();
 await settle();

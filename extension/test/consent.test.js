@@ -20,6 +20,8 @@ test('without an answer nothing is connected, read or attached', async () => {
   assert.deepEqual(seen.atStart, []);
   assert.deepEqual(seen.leftAtStart, [77], 'not even one that was left behind');
   assert.deepEqual(seen.withoutWindow, {}, 'it is asked once there is a window');
+  assert.equal(seen.openedTooEarly, 0);
+  assert.deepEqual(seen.openedMeanwhile, [{ url: 'welcome.html' }], 'also when the window comes during an attempt');
   assert.deepEqual(seen.opened, [{ url: 'welcome.html' }], 'the question opens once');
   assert.deepEqual(seen.stored, { agreed: false });
   assert.ok(!seen.undecided);
