@@ -90,6 +90,7 @@ extern "C" {
     fn CFBooleanGetTypeID() -> usize;
     fn CFGetTypeID(value: Ref) -> usize;
     fn CFEqual(a: Ref, b: Ref) -> u8;
+    fn CFNumberCreate(alloc: Ref, kind: isize, value: *const c_void) -> Ref;
     fn CFNumberGetTypeID() -> usize;
     fn CFNumberGetValue(number: Ref, kind: isize, out: *mut c_void) -> u8;
     fn CFRetain(value: Ref) -> Ref;
@@ -215,6 +216,34 @@ impl Cf {
     fn reveal(&self) -> bool {
         Cf::text("AXScrollToVisible")
             .is_some_and(|a| unsafe { AXUIElementPerformAction(self.0, a.0) } == OK)
+            // Measured: nothing in a panel for files knows that action.
+            || in_panel(self) && self.scroll_to_middle().is_some()
+    }
+    /// Moves the scroll bar around it until it is in the middle.
+    fn scroll_to_middle(&self) -> Option<()> {
+        let (_, y) = self.rect()?.center();
+        self.scroll_bar(|view| y - view.center().1)
+    }
+    /// Moves the content of the scroll area around it. Measured: input does not reach a
+    /// panel behind other windows, but its scroll bar takes a value. `down`: by how many
+    /// points, from where that area is.
+    fn scroll_bar(&self, down: impl FnOnce(&Rect) -> f64) -> Option<()> {
+        let (mut content, mut area) = (self.again(), self.get("AXParent")?);
+        for _ in 0..8 {
+            if area.role() == "AXScrollArea" {
+                break;
+            }
+            let next = area.get("AXParent")?;
+            content = std::mem::replace(&mut area, next);
+        }
+        let bar = area.get("AXVerticalScrollBar")?;
+        let (content, view) = (content.rect()?, area.rect()?);
+        let share = share_of(&content, &view, down(&view))?;
+        // 13: a double.
+        let share =
+            Cf::owned(unsafe { CFNumberCreate(ptr::null(), 13, (&share as *const f64).cast()) })?;
+        let key = Cf::text("AXValue")?;
+        (unsafe { AXUIElementSetAttributeValue(bar.0, key.0, share.0) } == OK).then_some(())
     }
     /// Whether something around it ends before its center, as a list does when
     /// it has been scrolled. Pages report a position all the same.
@@ -253,6 +282,19 @@ impl Cf {
                 })
                 .collect()
         }
+    }
+    /// What to read of a list in a panel for files, and how many rows that leaves out.
+    /// Measured: 1200 rows take over 4 s, and all of them come before the first name.
+    fn rows_to_read(&self) -> (Vec<Cf>, usize) {
+        const MOST: usize = 60;
+        let count = self.elements("AXRows").len();
+        if count <= MOST {
+            return (self.children(), 0);
+        }
+        let mut rows = self.elements("AXVisibleRows");
+        let left_out = count.saturating_sub(rows.len());
+        rows.extend(self.get("AXHeader"));
+        (rows, left_out)
     }
     /// The window server's number of the window this belongs to.
     fn window(&self) -> Option<u32> {
@@ -338,6 +380,13 @@ impl Node for Cf {
         let is_it = |b: Cf| unsafe { CFEqual(b.0, self.0) } != 0;
         window.get("AXDefaultButton").is_some_and(is_it)
     }
+}
+
+/// The value of a scroll bar once the content has moved up by `down` more points in the
+/// part that shows it. `None`: all of it is shown.
+fn share_of(content: &Rect, view: &Rect, down: f64) -> Option<f64> {
+    let hidden = content.h - view.h;
+    (hidden > 0.0).then(|| ((view.y - content.y + down) / hidden).clamp(0.0, 1.0))
 }
 
 /// Screen position and size in points.
@@ -538,17 +587,25 @@ fn window_around(element: &Cf) -> Option<u32> {
     None
 }
 
+/// The element at a point in a window whose number `is_it`. Only the topmost window of the
+/// application answers for a point, but a panel for files can be looked into without that.
+fn found_at(app: &Cf, (x, y): (f64, f64), is_it: impl Fn(Option<u32>) -> bool) -> Option<Cf> {
+    let mut out = ptr::null();
+    let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut out) };
+    let hit = (err == OK).then(|| Cf::owned(out)).flatten();
+    let hit = hit.filter(|hit| is_it(window_around(hit)));
+    let panel = || {
+        let panel = panel_in_front(app).filter(|p| is_it(p.window()))?;
+        panel.rect()?.contains((x, y)).then_some(panel)
+    };
+    Some(within_panel(hit.or_else(panel)?, x, y))
+}
 /// What one application has at a screen point, even if another window covers it.
 /// `None` when that is in another window than `number`.
 pub fn inside(pid: i32, number: Option<u32>, x: f64, y: f64) -> Option<Control> {
     let app = application(pid)?;
-    let mut out = ptr::null();
-    let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut out) };
-    let element = (err == OK).then(|| Cf::owned(out)).flatten()?;
-    if with_choice(Some(pid), |_| ()).is_some() && window_around(&element) != number {
-        return None;
-    }
-    let element = within_panel(element, x, y);
+    let is_chosen = with_choice(Some(pid), |_| ()).is_some();
+    let element = found_at(&app, (x, y), |n| !is_chosen || n == number)?;
     let role = role_name(&element.string("AXRole")?).unwrap_or("Other");
     Some(Control {
         role,
@@ -684,6 +741,8 @@ pub struct Window {
     pub url: Option<String>,
     /// The texts were recognized in a picture.
     pub seen: bool,
+    /// The rows of long lists that are not in view. Only in a panel for files in Chrome.
+    pub rows_left_out: usize,
     /// Nothing was left out. A large window is read only in part.
     pub complete: bool,
     /// The sites of frames that were left out, as the user has not been asked about
@@ -1767,6 +1826,13 @@ fn sheet_parent<N: Node>(window: &N) -> Option<N> {
     let is_sheet = window.role() == "AXSheet";
     is_sheet.then(|| window.outer()).flatten()
 }
+/// The panel for files, if that is the front window.
+fn panel_in_front(app: &Cf) -> Option<Cf> {
+    front_window(app).filter(|w| part_of_panel(w) == Some(Part::Itself))
+}
+pub fn panel_number(pid: i32) -> Option<u32> {
+    panel_in_front(&application(pid)?)?.window()
+}
 fn part_of_panel(window: &impl Node) -> Option<Part> {
     window::part_of_panel(window, sheet_parent(window).as_ref())
 }
@@ -1779,7 +1845,7 @@ fn within_panel(found: Cf, x: f64, y: f64) -> Cf {
     let mut at = found;
     for _ in 0..30 {
         let inner = match &*at.role() {
-            "AXOutline" | "AXTable" => at.elements("AXVisibleRows"),
+            role if is_list_of_rows(role) => at.elements("AXVisibleRows"),
             _ => at.children(),
         };
         // Measured: the part with the files says that it reaches below the one at the
@@ -1806,6 +1872,41 @@ fn row_around(node: &Cf) -> Option<Cf> {
         }
     }
     None
+}
+/// The row of a file in the lists of the panel for files in front, also of one that is
+/// not in view and so not read. The answer scrolls to it.
+pub fn far_row(pid: i32, name: &str) -> Result<impl FnOnce() -> bool, String> {
+    let panel = application(pid).and_then(|app| panel_in_front(&app));
+    let mut queue: VecDeque<Cf> = panel.into_iter().collect();
+    let (mut rows, mut names) = (Vec::new(), Vec::new());
+    for _ in 0..600 {
+        let Some(node) = queue.pop_front() else { break };
+        if !is_list_of_rows(&node.role()) {
+            queue.extend(node.children());
+            continue;
+        }
+        for row in node.elements("AXRows") {
+            // The name is in the first cell, behind the picture. Every question counts here.
+            let cell = row.children().into_iter().next();
+            let inner = cell.map(|c| c.children()).unwrap_or_default();
+            if let Some(file) = inner.iter().rev().find_map(|n| n.filled("AXFilename")) {
+                names.push(visible(&file));
+                rows.push(row);
+            }
+        }
+    }
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let row = rows.swap_remove(crate::hands::pick_index(&names, name)?);
+    Ok(move || row.reveal())
+}
+/// Scrolls what is at that point of a panel for files. `None`: that is not in front.
+pub fn scroll_in_panel(pid: i32, at: (f64, f64), lines: i32) -> Option<Result<(), String>> {
+    /// As high as a row.
+    const LINE: f64 = 20.0;
+    let node = inside(pid, Some(panel_number(pid)?), at.0, at.1);
+    let moved = node.and_then(|n| n.element.scroll_bar(|_| f64::from(lines) * LINE));
+    let nothing = "There is nothing to scroll at that point of the window for files.";
+    Some(moved.ok_or(nothing.into()))
 }
 /// What tells the address in such a row, and that.
 fn item_within(row: &Cf) -> Option<(Cf, String)> {
@@ -1948,6 +2049,9 @@ fn in_panel(node: &Cf) -> bool {
     }
     false
 }
+fn is_list_of_rows(role: &str) -> bool {
+    matches!(role, "AXOutline" | "AXTable")
+}
 fn is_window(role: &str) -> bool {
     matches!(role, "AXWindow" | "AXSheet" | "AXApplication")
 }
@@ -2023,14 +2127,7 @@ pub fn focused_element(pid: i32) -> Option<Element> {
 /// What `number` has at a point of the screen. `None` when that is in another
 /// window of the application.
 pub fn element_at(pid: i32, number: Option<u32>, x: f64, y: f64) -> Option<Element> {
-    let app = application(pid)?;
-    let mut out = ptr::null();
-    let err = unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut out) };
-    let node = (err == OK).then(|| Cf::owned(out)).flatten()?;
-    if window_around(&node) != number {
-        return None;
-    }
-    let node = within_panel(node, x, y);
+    let node = found_at(&application(pid)?, (x, y), |n| n == number)?;
     let mut element = describe(node.again(), true);
     if element.panel.is_some() {
         element.item = row_around(&node).and_then(|row| Some(item_within(&row)?.1));
@@ -2111,6 +2208,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
     let mut text_elements = Vec::new();
     let mut queue = VecDeque::from([(window, 0, "", (false, false), Within::Chrome)]);
     let mut visited = 0;
+    let mut rows_left_out = 0;
     let mut complete = true;
     while let Some((node, depth, parent, (tool, marks), at)) = queue.pop_front() {
         if parent == "table" && cells.len() < 3000 {
@@ -2176,8 +2274,17 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         if depth < 45 {
             let parent = if role == "AXTable" { "table" } else { "" };
             let tool = tool || role == "AXToolbar";
-            let children = node.children().into_iter();
-            queue.extend(children.map(|c| (c, depth + 1, parent, (tool, marks), at)));
+            let in_panel = filter.as_ref().is_some_and(|f| f.in_panel);
+            let (children, left_out) = match in_panel && is_list_of_rows(&role) {
+                true => node.rows_to_read(),
+                false => (node.children(), 0),
+            };
+            rows_left_out += left_out;
+            queue.extend(
+                children
+                    .into_iter()
+                    .map(|c| (c, depth + 1, parent, (tool, marks), at)),
+            );
         } else {
             complete = false;
         }
@@ -2261,7 +2368,8 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         cells,
         url,
         seen: false,
-        complete,
+        rows_left_out,
+        complete: complete && rows_left_out == 0,
         frames,
         asks,
         new_tab,
@@ -2332,6 +2440,32 @@ mod tests {
         for other in ["", "A", "7", "A0", "Sheet1", "A1B", "RWC-184", "Ğ1"] {
             assert_eq!(cell_address(other), None, "{other}");
         }
+    }
+    #[test]
+    fn a_scroll_bar_goes_where_a_row_is_in_view() {
+        // Measured: a list of 1200 files, scrolled to its beginning.
+        let view = Rect {
+            x: 570.0,
+            y: 302.0,
+            w: 670.0,
+            h: 318.0,
+        };
+        let list = |y| Rect {
+            x: 569.0,
+            y,
+            w: 655.0,
+            h: 24037.0,
+        };
+        let share = |y, down| share_of(&list(y), &view, down).unwrap();
+        assert_eq!(share(302.0, 0.0), 0.0);
+        let far = share(302.0, 20000.0);
+        assert!((far - 20000.0 / 23719.0).abs() < 1e-9);
+        // The same place from further down, as the list has moved up by then.
+        assert!((share(302.0 - 15000.0, 5000.0) - far).abs() < 1e-9);
+        // Rows at both ends cannot be in the middle.
+        assert_eq!((share(302.0, -150.0), share(302.0, 24000.0)), (0.0, 1.0));
+        // All of it is in view.
+        assert_eq!(share_of(&view, &view, 20.0), None);
     }
     #[test]
     fn direction_marks_are_removed() {

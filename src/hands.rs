@@ -429,6 +429,9 @@ fn describe(pid: i32, window: &Window, positions: bool, started: Instant) -> Val
     if texts.len() < window.texts.len() {
         result["texts_left_out"] = json!(window.texts.len() - texts.len());
     }
+    if window.rows_left_out > 0 {
+        result["rows_left_out"] = json!(window.rows_left_out);
+    }
     if let Some(url) = &window.url {
         result["url"] = json!(clean(url, 2000));
     }
@@ -1555,6 +1558,10 @@ impl<'a> Hands<'a> {
     /// Input at a point reaches whatever window of the application is on top, such
     /// as a popover. The answer is that window.
     fn clear(&self, target: &Target, at: (f64, f64)) -> Result<Target, String> {
+        // No input goes to a panel for files, see `ax::act_in_panel`.
+        if self.web.is_some() && ax::panel_number(self.pid).is_some() {
+            return Ok(Target { ..*target });
+        }
         let reached = || ax::reached_at(self.pid, at.0, at.1);
         // It may be raised among them. The window of the user goes back on top at
         // once, and the keyboard never leaves it.
@@ -1757,10 +1764,16 @@ impl<'a> Hands<'a> {
     fn scroll(&mut self, at: (f64, f64), lines: i32) -> Result<(), String> {
         if let Some(target) = self.behind()? {
             let target = self.clear(&target, at)?;
+            let spot = self.page_point(at)?;
+            if self.web.is_some() {
+                if let Some(done) = ax::scroll_in_panel(self.pid, spot.at(), lines) {
+                    show::point(self.pid, at, false);
+                    return done;
+                }
+            }
             if !takes_direct(self.pid) {
                 return Err(NO_POINTER.into());
             }
-            let spot = self.page_point(at)?;
             show::point(self.pid, at, false);
             self.sent = true;
             return target.scroll(spot.at(), lines);
@@ -2541,6 +2554,16 @@ impl<'a> Hands<'a> {
                 break;
             }
             sleep(ms(40));
+            if window.rows_left_out > 0 {
+                match ax::far_row(self.pid, name) {
+                    Ok(show) => {
+                        self.check()?;
+                        show();
+                    }
+                    Err(e) if !is_missing(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
             *window = self.read_window()?;
         }
         Ok(())
@@ -2963,7 +2986,9 @@ pub fn run(
     let pages = web.map(|(pages, ..)| pages);
     let (view, focus) = (|| ax::page_view(pid), || ax::focused_element(pid));
     let at = |(x, y)| {
-        let (number, _) = ax::reached_at(pid, x, y)?;
+        // What lies above a panel for files does not matter behind other windows.
+        let panel = (!real).then(|| ax::panel_number(pid)).flatten();
+        let number = panel.or_else(|| Some(ax::reached_at(pid, x, y)?.0))?;
         ax::element_at(pid, Some(number), x, y)
     };
     let areas = || ax::page_areas(pid, pages.ok_or("Not in Chrome.")?, false);
