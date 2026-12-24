@@ -5,7 +5,7 @@ import { acting } from './past-page.js';
 export const isReal = true;
 
 export default async t => {
-  const { agent, devtools, giveBack, hits, inWorker, ok, otherSite, site, until } = t;
+  const { agent, devtools, giveBack, hits, inWorker, isUserShown, ok, otherSite, site, until } = t;
   const { act, at, call, ids, js, open, press, says, shop } = acting(t);
   const isQuiet = r => !r.seen.inFront && !r.seen.notShown && !r.tabs.length && r.windows <= 0;
   /** Closed again, so it may have been there for a moment. */
@@ -95,7 +95,9 @@ export default async t => {
   // An empty tab can be anybody's, so it stays.
   await act("setTimeout(() => kept(''), 900)");
   const empty = await call(press, 1500);
-  ok('of an empty one after the call only the front is taken', empty.isShown && empty.tabs.length === 1, empty);
+  // It is known only after a while that the tab stays empty.
+  const isBackThen = await until('their tab is shown', isUserShown).catch(() => false);
+  ok('of an empty one after the call only the front is taken', isBackThen && empty.tabs.length === 1, empty);
   await giveBack();
   console.log(`       the tabs came after ${JSON.stringify(await inWorker('self.gaps'))} ms`);
 };

@@ -473,7 +473,7 @@ impl Run<'_> {
         let answer = self.ask_inside("open", json!({"group": self.client}), QUICK)?;
         let chrome_tab = opened(&answer)?;
         let channel = self.tab.channel.clone();
-        let _stay = Stay::begin(&channel, chrome_tab, self.is_last);
+        let stay = Stay::begin(&channel, chrome_tab, self.is_last);
         let number = channel::tab_number(&channel, chrome_tab);
         self.tab.allowed.own.insert(number);
         let _working = channel.work(chrome_tab);
@@ -483,6 +483,7 @@ impl Run<'_> {
             number,
             site: Site::from(url),
             allowed: &mut *self.tab.allowed,
+            stay: &stay,
         };
         let mut run = Run::new(tab, &mut *self.questions, &self.client, true, false);
         run.wants.opener = Some(self.tab.chrome_tab);

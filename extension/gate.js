@@ -31,7 +31,7 @@ export function gate(dom, hold) {
   const OPENED = 'cursorious';
   /** Let go by act.js because the call has ended meanwhile: far outside, or with every modifier. */
   const isLetGo = event => (event.type === 'keyup' ? event.ctrlKey && event.altKey && event.metaKey && event.shiftKey
-    : /^(pointer|mouse)up$/.test(event.type) && event.clientX < -10_000);
+    : /^(pointer|mouse)up$/.test(event.type) && event.clientX < -1000);
   /** The last few, as an event can come long after it was sent. */
   const inputs = [];
   /** What the page was given to hear and Chrome has not written yet, with its input. */

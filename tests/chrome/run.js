@@ -259,7 +259,7 @@ function end(pid, signal) {
 /** What this Chrome shows on the screen, menus and panels too, as `[width, height]`. */
 const WINDOWS = `ObjC.import('CoreGraphics'); run = ([pid]) => JSON.stringify(
   ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)))
-    .filter(w => w.kCGWindowOwnerPID == pid).map(w => [w.kCGWindowBounds.Width, w.kCGWindowBounds.Height]))`;
+    .filter(w => w.kCGWindowOwnerPID == pid).map(w => [w.kCGWindowBounds.Width, w.kCGWindowBounds.Height, w.kCGWindowNumber]))`;
 const windows = async () => JSON.parse((await run('osascript', ['-l', 'JavaScript', '-e', WINDOWS, String(chrome.pid)])).stdout);
 /** The one this Chrome has started. */
 async function bridge() {

@@ -14,7 +14,7 @@ use crate::{
     guard::Guard,
     hands::{clean, is_missing, quoted, shorten, Fields, Names, Place, Step},
     keys::{self, Named},
-    lock, owners,
+    lock,
     policy::{is_break, judge, judge_address, unnamed, Act, Element, Verdict},
     server, stop, turkish,
 };
@@ -386,7 +386,7 @@ fn open(
     let answer = channel.request(allowed.ticket, "open", group, QUICK, &mut |_| Ok(()));
     let answer = answer.map_err(|e| e.to_string())?;
     let chrome_tab = opened(&answer)?;
-    let _stay = Stay::begin(&channel, chrome_tab, args.last);
+    let stay = Stay::begin(&channel, chrome_tab, args.last);
     let number = channel::tab_number(&channel, chrome_tab);
     allowed.own.insert(number);
     let ticket = allowed.ticket;
@@ -396,6 +396,7 @@ fn open(
         number,
         site,
         allowed,
+        stay: &stay,
     };
     let result = work(tab, questions, client, Some(url), args);
     // Or the agent would open another one.
@@ -420,7 +421,7 @@ fn use_tab(
 ) -> Result<Value, String> {
     let gone = || format!("There is no tab {number}. Look again with \"tab\": \"list\".");
     let (channel, chrome_tab) = channel::find_tab(number).ok_or_else(gone)?;
-    let _stay = Stay::begin(&channel, chrome_tab, args.last);
+    let stay = Stay::begin(&channel, chrome_tab, args.last);
     let tabs = tabs_of(&channel, allowed.ticket).map_err(|e| e.to_string())?;
     let tab = tabs.into_iter().find(|t| t.tab == chrome_tab);
     let tab = tab.ok_or_else(gone)?;
@@ -441,6 +442,7 @@ fn use_tab(
         number,
         site,
         allowed,
+        stay: &stay,
     };
     work(tab, questions, client, None, args)
 }
@@ -647,6 +649,7 @@ pub struct Tab<'a> {
     /// Where the agent has gone, not where the page leads by itself.
     pub site: Site,
     pub allowed: &'a mut Allowed,
+    pub stay: &'a Stay,
 }
 
 /// The work in one tab. When it is dropped, the page is left to itself again.
@@ -685,9 +688,6 @@ pub struct Run<'a> {
     refused: HashSet<Site>,
     /// The sign on the screen, and what it says.
     sign: Option<(Site, Option<lock::Hold>)>,
-    /// From the first input on, so that Chrome does not seem to come to the front
-    /// because of something the user did.
-    work: Option<owners::Work>,
 }
 impl Drop for Run<'_> {
     fn drop(&mut self) {
@@ -723,7 +723,6 @@ impl<'a> Run<'a> {
             is_refused: false,
             refused: HashSet::new(),
             sign: None,
-            work: None,
         };
         run.watch(None);
         run
@@ -799,15 +798,10 @@ impl<'a> Run<'a> {
         self.sign = Some((site.clone(), hold));
         Ok(())
     }
-    /// Something is about to be sent that can change the page.
-    fn begin(&mut self) {
-        self.has_acted = true;
-        self.work.get_or_insert_with(owners::Work::start);
-    }
 
     /// The site of the address has to be allowed. Every redirect comes as an event.
     fn go(&mut self, url: &Url) -> Result<(), String> {
-        self.begin();
+        self.has_acted = true;
         self.is_going = true;
         let answer = self.request("go", json!({"url": url.as_str()}), GO);
         self.is_going = false;
@@ -974,7 +968,7 @@ impl<'a> Run<'a> {
             Step::Scroll([x, y, lines]) => {
                 let args = json!({"x": x, "y": y, "lines": lines});
                 self.give_way()?;
-                self.begin();
+                self.has_acted = true;
                 self.request("scroll", args, ACT).map(|_| ())
             }
             Step::WaitText(text) => self.wait_text(text),
@@ -1227,9 +1221,9 @@ impl<'a> Run<'a> {
     fn act(&mut self, cmd: &str, args: Value) -> Result<Value, String> {
         // What was aimed at is checked by the extension, also after a wait.
         self.give_way()?;
-        self.begin();
-        self.is_refused = false;
+        (self.has_acted, self.is_refused) = (true, false);
         let answer = shown_as_changed(self.request(cmd, args, ACT));
+        self.tab.stay.has_input();
         answer.map_err(|e| match self.is_refused {
             true => format!("{e} The input was on its way then and may have taken effect."),
             false => e,
@@ -3409,20 +3403,19 @@ pub mod tests {
     }
 
     #[test]
-    fn the_agent_counts_as_busy_from_its_first_input_on() {
+    fn a_call_in_a_tab_does_not_count_as_busy() {
         let place = Place::new();
         let mut chrome = page_of(&place, vec![control("Button", "Bold")]);
         let mut client = worker(|question| panic!("{question}"), &chrome);
-        let mut works = Vec::new();
-        let what = json!([{"wait_ms": 1}, {"press": "Bold"}]);
-        run_steps(&mut client, &mut chrome, what, |_, command| {
-            works.push((command["cmd"].to_string(), owners::works()));
+        let mut is_busy = false;
+        let what = json!([{"press": "Bold"}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| {
+            is_busy |= crate::owners::is_agent_busy();
             false
         })
         .unwrap();
-        let of = |cmd: &str| works.iter().find(|(c, _)| c.contains(cmd)).unwrap().1;
-        assert_eq!([of("attach"), of("press"), of("idle")], [0, 1, 1]);
-        assert_eq!(owners::works(), 0);
+        // Or a link the user clicks in Mail meanwhile would not lead to Chrome.
+        assert!(!is_busy);
     }
 
     #[test]

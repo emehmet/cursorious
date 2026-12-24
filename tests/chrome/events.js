@@ -151,13 +151,15 @@ export default async t => {
   // The user looks at the tab while the agent rests, and wants to choose a file.
   await inWorker(`chrome.tabs.update(${mine}, { active: true })`);
   await sleep(1000);
-  const count = (await windows()).length;
+  // By their numbers, as another one, for example for the download, may close meanwhile.
+  const there = (await windows()).map(([, , number]) => number);
+  const isNew = async () => (await windows()).some(([, , number]) => !there.includes(number));
   const session = await page(mine);
   const at = await place(mine, '#own');
   for (const type of ['mousePressed', 'mouseReleased']) devtools('Input.dispatchMouseEvent', { type, ...at, button: 'left', clickCount: 1 }, session).catch(() => {});
-  await until('the panel', async () => (await windows()).length > count).then(
+  await until('the panel', isNew).then(
     () => ok('a click of the user opens the panel for files as always', true), e => ok(e.message, false));
   await inWorker(`chrome.tabs.remove(${mine})`).catch(() => {});
-  await until('the panel is closed', async () => (await windows()).length <= count);
+  await until('the panel is closed', async () => !(await isNew()));
   await giveBack();
 };

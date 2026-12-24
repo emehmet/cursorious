@@ -3,6 +3,7 @@
 //! while, also one that was only read.
 use super::channel::Channel;
 use std::{
+    cell::Cell,
     sync::{Arc, Mutex, MutexGuard, Weak},
     thread::{sleep, spawn},
     time::{Duration, Instant},
@@ -10,6 +11,9 @@ use std::{
 
 /// The agent thinks between two calls. The same as for a window, see `lock`.
 const AFTER: Duration = Duration::from_secs(8);
+/// So long after an input the extension catches new tabs that come of it, see
+/// `ACTIVE` in wants.js. A tab that is let go could open one in front of the user.
+const CATCHES: Duration = Duration::from_secs(5);
 
 /// A tab that no call uses now.
 struct Rest {
@@ -30,6 +34,7 @@ pub struct Stay {
     channel: Arc<Channel>,
     tab: i64,
     is_last: bool,
+    input: Cell<Option<Instant>>,
 }
 impl Stay {
     pub fn begin(channel: &Arc<Channel>, tab: i64, is_last: bool) -> Self {
@@ -40,22 +45,33 @@ impl Stay {
             channel: channel.clone(),
             tab,
             is_last,
+            input: Cell::new(None),
         }
+    }
+    /// A key or a click was sent to the page.
+    pub fn has_input(&self) {
+        self.input.set(Some(Instant::now()));
     }
 }
 impl Drop for Stay {
     fn drop(&mut self) {
+        let now = Instant::now();
+        let ends = match (self.is_last, self.input.get()) {
+            (false, _) => now + AFTER,
+            (true, Some(input)) => input + CATCHES,
+            (true, None) => now,
+        };
         let mut rests = rests();
-        if self.is_last {
+        if ends <= now {
             return self.channel.release(self.tab);
         }
         rests.push(Rest {
             channel: Arc::downgrade(&self.channel),
             tab: self.tab,
-            ends: Instant::now() + AFTER,
+            ends,
         });
-        spawn(|| {
-            sleep(AFTER);
+        spawn(move || {
+            sleep(ends.saturating_duration_since(Instant::now()));
             let_go(Instant::now());
         });
     }
@@ -77,7 +93,7 @@ mod tests {
     use super::*;
     use crate::chrome::{
         channel::tests::{wait_for, Place},
-        run::tests::{Browser, Client, SHOP},
+        run::tests::{control, page_of, run_steps, worker, Browser, Client, SHOP},
         run::Target,
     };
     use serde_json::{json, Value};
@@ -162,6 +178,27 @@ mod tests {
         assert_eq!(released(&mut chrome), [8, 8]);
         let place_of = |cmd| chrome.commands().iter().rposition(|c| *c == cmd);
         assert!(place_of("idle") < place_of("release"));
+    }
+
+    #[test]
+    fn after_an_input_the_last_call_still_catches_new_tabs() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![control("Button", "Bold")]);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        client.is_last = true;
+        let what = json!([{"press": "Bold"}, {"wait_ms": 300}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+        let_go(Instant::now() + Duration::from_secs(4));
+        assert_eq!(released(&mut chrome), [0; 0]);
+        // Counted from the input, not from the end of the call.
+        let_go(Instant::now() + Duration::from_millis(4800));
+        assert_eq!(released(&mut chrome), [7]);
+        // Nothing can come of a call without one.
+        run_steps(&mut client, &mut chrome, json!([{"wait_ms": 1}]), |_, _| {
+            false
+        })
+        .unwrap();
+        assert_eq!(released(&mut chrome), [7, 7]);
     }
 
     #[test]

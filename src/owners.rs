@@ -265,11 +265,6 @@ impl Drop for Work {
         input.ended = Some(Instant::now());
     }
 }
-/// How many of these there are.
-#[cfg(test)]
-pub fn works() -> usize {
-    lock(&INPUT).calls
-}
 /// Whether steps run or have just ended, so that an application may react to them.
 pub fn is_agent_busy() -> bool {
     let input = lock(&INPUT);

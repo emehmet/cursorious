@@ -322,7 +322,8 @@ test('what is let go because of a stop completes no press', () => {
   during(state, 'press', own, press({ clientX: 5, clientY: 5 }));
   assert.deepEqual(heard.splice(0), ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']);
   // The page hears that the button is up, but of no click.
-  during(state, 'press', own, press({ clientX: -30000, clientY: -29000 }));
+  // As it comes in a page at 500 %.
+  during(state, 'press', own, press({ clientX: -6000, clientY: -5800 }));
   assert.deepEqual(heard.splice(0), ['pointerdown', 'mousedown', 'pointerup', 'mouseup']);
   during(state, 'key', own, () => {
     chrome.send('keydown', own);
