@@ -73,8 +73,8 @@ export function reveal() {
 /**
  * Everything about `this`, the element reached. Without `known` it gives the
  * elements Chrome has to be asked about: what takes the input, what it is for,
- * the field, a highlighted item, whether it may leave the page, and all controls
- * around. With them it gives the rest, or null if something is not as it was.
+ * the field, a highlighted item, and all controls around. With them it gives the
+ * rest, or null if something is not as it was.
  * `closed` are the closed shadow roots in the page.
  */
 export function inspect(known, isKey, x, y, ...closed) {
@@ -119,9 +119,7 @@ export function inspect(known, isKey, x, y, ...closed) {
 
   const form = factsOf(way, isKey);
   const href = way.map(addressOf).find(address => address !== null) ?? null;
-  const isPart = !!href?.includes('#') && href.split('#')[0] === location.href.split('#')[0];
-  const leaves = (href !== null && !isPart) || form.submits || (isKey && !!form.form);
-  const all = [target, main, own, item, leaves, ...around];
+  const all = [target, main, own, item, ...around];
   if (!known) return all;
 
   // As it was a moment ago, and still what the input would reach.

@@ -4,7 +4,7 @@ import { EXPECT, WORLD } from './gate.js';
 import { askGuard, find, inPage, inspect, isReachedBy, isShown, places, reveal, topOf, widest } from './inspect.js';
 import { Told, check, cut } from './link.js';
 import { LONGEST_NAME, measure, placing, roleOf, siteOf, siteOfFrame } from './read.js';
-import { command, following, frames, scriptsOf, shut, wouldAsk } from './tabs.js';
+import { command, following, frames, scriptsOf, shut } from './tabs.js';
 
 /** Longest wait for a picture, and for an element to stand still. */
 const PICTURE = 500;
@@ -257,10 +257,10 @@ async function describe(tab, at, found, isKey, allowed, input) {
   const closed = await closedAround(at, found);
   const list = await at.call(frame, inspect, hit, [null, isKey, x, y, ...closed], false);
   const { result } = await at.say(frame, 'Runtime.getProperties', { objectId: list.objectId, ownProperties: true });
-  const [target, main, own, item, leaves, ...around] = result.filter(p => /^\d+$/.test(p.name)).map(p => p.value);
+  const [target, main, own, item, ...around] = result.filter(p => /^\d+$/.test(p.name)).map(p => p.value);
   const nodes = await Promise.all([target, main, own, item].map(one => one.objectId && at.describe(frame, one)));
   const [targetId, mainId, ownId, itemId] = nodes.map(one => one?.backendNodeId ?? null);
-  const [covers, asks] = await Promise.all([under(at, found), leaves.value ? wouldAsk(tab) : [false]]);
+  const covers = await under(at, found);
   const page = scriptsOf(tab, frame);
   const field = page && (await at.resolve(frame, ownId, page));
 
@@ -300,7 +300,6 @@ async function describe(tab, at, found, isKey, allowed, input) {
     download: facts.download,
     action: facts.action === null ? null : whole(facts.action),
     disabled: facts.isDisabled,
-    would_ask: asks.includes(undefined) ? undefined : asks.includes(true),
   };
   // Input for a session is measured from the frame it begins with.
   const base = at.all.find(f => f.session === frame.session);

@@ -127,6 +127,19 @@ export default async t => {
   ok('from an older page go opens a new tab instead', instead.isQuiet && instead.tabs.length === 1 &&
     /opened in the new tab \d+ instead/.test(instead.result.error), instead);
   ok('and the text is still there', (await inTheirs('document.getElementById("text").value')) === 'half' && hits.includes('127.0.0.1/other.html?instead'));
+  // A link there that the page handles itself, and then the same one as it is.
+  await inTheirs(`void (window.left = 0, addEventListener('beforeunload', () => left++), document.getElementById('leave').onclick = event => event.preventDefault())`);
+  says(...yes);
+  const handled = await inTab({ press: 'Leave' });
+  ok('a press tells no page that it is left when it is not', !handled.result.error && !handled.asked.length && handled.isQuiet && (await inTheirs('left')) === 0, handled, await inTheirs('left'));
+  await inTheirs('void (document.getElementById("leave").onclick = null)');
+  says(...byPage(false, 300), ...yes);
+  const loaded = hits.length;
+  const link = await inTab({ press: 'Leave' });
+  ok('a link in an older page asks the user, and with a no the text stays', link.asked.length === 1 && /not saved|kaydedilmemiş/.test(link.asked[0]) &&
+    /stays, as it holds text/.test(link.result.page_said?.join()) && (await inTheirs('window.mark')) === 1 && (await inTheirs('left')) === 1 &&
+    (await inTheirs('document.getElementById("text").value')) === 'half' && hits.length === loaded, link, await inTheirs('left'), hits.slice(loaded));
+  await giveBack();
   // Chrome asks itself only after an input.
   says(...byPage(false, 300), ...yes);
   const older = await inTab({ press: 'Text' }, { press: 'Again' });

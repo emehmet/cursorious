@@ -1,6 +1,6 @@
 // The tabs the debugger is attached to.
 import { AHEAD, BINDING, GUARD, LEAVE, ON, WOULD_ASK, leaveBy, off } from './guard.js';
-import { ARRIVED, GATE, HOLD, WORLD } from './gate.js';
+import { ARRIVED, GATE, HOLD, STAY, WORLD } from './gate.js';
 import { EMPTY, Told, check, send } from './link.js';
 import { expect } from './opened.js';
 import { CRASHED, say, tell, web } from './talk.js';
@@ -23,6 +23,7 @@ const busy = site => `A part of the page${site ? ` from ${site}` : ''} does not 
 /** Until a page that was about to be left is gone, or stays. */
 const LEAVES = 1000;
 const LONGEST_PAYLOAD = 64 * 1024;
+const ASLEEP = 'This tab is asleep. Open its address in a new tab.';
 
 /** What is attached or about to be, by the id of the tab. */
 const attached = new Map();
@@ -217,7 +218,7 @@ async function takeBack(state, session) {
     if (!state.sessions.has(session)) return;
     const all = await tree(state, session).catch(() => []);
     // Before the guard here too, see `prepare`.
-    await Promise.allSettled(all.map(frame => inWorld(state, frame, state.shutting ?? GATE)));
+    await Promise.allSettled(all.map(frame => inWorld(state, frame, state.shutting ?? STAY)));
     await (state.isOn ? guardOn(state, session) : everywhere(state, GUARD, session));
   }
 }
@@ -291,7 +292,7 @@ async function prepare(state, session, still) {
   // As early as possible, as whoever listens first hears of an event first. A frame
   // that waits has no document yet, and the script above comes first there.
   if (!state.sessions.get(session).isWaiting) {
-    await briefly(tree(state, session).then(all => Promise.allSettled(all.map(frame => inWorld(state, frame, GATE)))));
+    await briefly(tree(state, session).then(all => Promise.allSettled(all.map(frame => inWorld(state, frame, STAY)))));
   }
   still();
   await everywhere(state, GUARD, session);
@@ -355,6 +356,10 @@ export function attach(tab, stop) {
           if (isPrepared) await (session ? resume(state, session).catch(() => {}) : resume(state, session));
         }));
       } else {
+        // One that saves memory, or was not loaded yet since Chrome has started.
+        const { discarded, status } = await chrome.tabs.get(tab).catch(() => ({}));
+        if (discarded || status === 'unloaded') throw new Told(ASLEEP);
+        still(state);
         await chrome.debugger.attach({ tabId: tab }, DEBUGGER);
         still(state);
         await prepare(state, null, () => still(state));
@@ -551,14 +556,13 @@ async function takeReports(state, frame) {
   return mine.some(([, { asks }]) => asks);
 }
 
-/** Whether Chrome itself would ask before the page is left, for every frame. */
-export const wouldAsk = (tab, ms) => everywhere(working(tab), WOULD_ASK, undefined, ms);
-
 export async function go(tab, address, stop) {
   const state = working(tab);
   const url = web(address);
   if (!url) throw new Error('Only http and https addresses can be opened.');
-  const asks = await wouldAsk(tab, SLOW);
+  // Whether Chrome itself would ask, for every frame. A press is not looked at like
+  // this: a page that then stays would have heard for nothing that it is left.
+  const asks = await everywhere(state, WOULD_ASK, undefined, SLOW);
   check(stop);
   if (asks.includes(true)) throw new Error('unsaved');
   // It may have something to lose as well.

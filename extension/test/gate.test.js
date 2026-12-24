@@ -501,3 +501,29 @@ test('a page is not left before an input that is on its way is here', async () =
   assert.ok(leave() < HOLD / 2);
   state.open(1002);
 });
+
+test('Chrome keeps no page for going back while the tab is attached, also the second time', () => {
+  let kept = 0;
+  globalThis.RTCPeerConnection = class {
+    constructor() {
+      kept++;
+    }
+    addIceCandidate = async () => {};
+    close = () => kept--;
+  };
+  try {
+    const { state } = page();
+    assert.equal(kept, 1);
+    state.free();
+    // What still comes while the tab is let go, and what the page does later.
+    state.open(1);
+    state.listen();
+    assert.equal(kept, 0);
+    for (let i = 0; i < 2; i++) state.stay();
+    assert.equal(kept, 1);
+    state.free();
+    assert.equal(kept, 0);
+  } finally {
+    delete globalThis.RTCPeerConnection;
+  }
+});

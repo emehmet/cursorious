@@ -203,7 +203,8 @@ export function gate(dom, hold) {
 
   /**
    * Chrome keeps no page for going back while it has one of these with an address
-   * to talk to. It never talks to anybody.
+   * to talk to. It never talks to anybody. Asked for again with every attachment, as
+   * `free` closes it.
    */
   let anchor = null;
   const stay = () => {
@@ -272,6 +273,7 @@ export function gate(dom, hold) {
       const input = inputs.find(one => one.number === number);
       if (input) input.to = Math.min(input.to, performance.now());
     },
+    stay,
     /** The tab is let go, and Chrome may keep the page again. */
     free() {
       anchor?.close();
@@ -286,5 +288,7 @@ export function gate(dom, hold) {
 }
 
 export const GATE = `(${gate})(${dom}, ${HOLD})`;
+/** The same when a tab is attached, see `stay`. */
+export const STAY = `${GATE}.stay()`;
 /** For one node of the frame. `this` is the node. */
 export const EXPECT = `function expect(number, inside) { return ${GATE}.expect(number, this, inside); }`;

@@ -649,7 +649,8 @@ const PNG = 'cGljdHVyZQ==';
 /** `field` and `text` are what the page itself has, as `[left, top, width, height]` in pixels of the screen. */
 async function openToSee({ field = [0, 0, 100, 40], input = '', said = 'Total', frames = {}, png = PNG } = {}) {
   await open();
-  const see = { field, input, said, frames: { near: null, far: null, ...frames } };
+  /** `hidden` are the nodes that Chrome does not draw, or null if it does not say. */
+  const see = { field, input, said, hidden: [], frames: { near: null, far: null, ...frames } };
   const snap = nodes => [{ id: 1 }, ...nodes];
   answers['DOMSnapshot.captureSnapshot'] = (_, tab, session) => (session ? snapshot({ far: { nodes: snap([]) } }) : snapshot({
     main: { nodes: snap([
@@ -667,6 +668,12 @@ async function openToSee({ field = [0, 0, 100, 40], input = '', said = 'Total', 
     const [x, y, w, h] = box;
     const quad = [x, y, x + w, y, x + w, y + h, x, y + h];
     return { model: { width: w, height: h, content: quad, border: quad } };
+  };
+  answers['DOM.resolveNode'] = ({ backendNodeId }) => ({ object: { objectId: `${backendNodeId}` } });
+  answers['Runtime.callFunctionOn'] = ({ functionDeclaration, objectId }) => {
+    assert.match(functionDeclaration, /checkVisibility.*opacityProperty: true/s);
+    if (!see.hidden) throw new Error('It broke.');
+    return { result: { value: !see.hidden.includes(Number(objectId)) } };
   };
   answers['Page.captureScreenshot'] = () => ({ data: png });
   return see;
@@ -732,6 +739,44 @@ test('no picture with a frame in view that is not allowed', async () => {
     throw new Error('It broke.');
   };
   assert.deepEqual(await shot(A), { error: 'site' });
+});
+
+test('what nobody can see does not refuse a picture', async () => {
+  // Frames that only count or pay are often like this.
+  for (const size of [[1, 1], [1, 400], [400, 1]]) {
+    await openToSee({ frames: { far: [0, 300, ...size] } });
+    assert.deepEqual(await shot(A), { ok: { png: PNG } }, `${size}`);
+  }
+  const see = await openToSee({ frames: { far: [0, 300, 2, 2] } });
+  assert.deepEqual(await shot(A), { error: 'site' });
+  see.frames.far = [0, 300, 200, 100];
+  see.hidden = [80];
+  assert.deepEqual(await shot(A), { ok: { png: PNG } });
+  see.hidden = [70];
+  assert.deepEqual(await shot(A), { error: 'site' }, 'it is another one');
+  see.hidden = null;
+  assert.deepEqual(await shot(A), { error: 'site' }, 'it is not known');
+
+  // With what is in it.
+  const { 'Page.getFrameTree': tree } = answers;
+  answers['Page.getFrameTree'] = (...args) => {
+    const answer = tree(...args);
+    if (args[2]) answer.frameTree.frame.parentId = 'near';
+    return answer;
+  };
+  Object.assign(see, { hidden: [70], frames: { near: [0, 0, 300, 300], far: [0, 0, 200, 100] } });
+  assert.deepEqual(await shot(A), { ok: { png: PNG } });
+  see.hidden = [];
+  assert.deepEqual(await shot(A, C), { error: 'site' });
+
+  // A closed box for signing in, which Chrome has filled.
+  const filled = await openToSee({ input: 'hunter-one' });
+  filled.hidden = [3];
+  assert.deepEqual(await shot(A), { ok: { png: PNG } });
+  filled.said = 'You typed hunter-one';
+  assert.deepEqual(await shot(A), { error: 'secret' });
+  Object.assign(filled, { said: 'Total', hidden: null });
+  assert.deepEqual(await shot(A), { error: 'secret' }, 'it is not known');
 });
 
 test('no picture of two pages, after a stop, or longer than the application takes', async () => {

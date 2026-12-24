@@ -49,4 +49,15 @@ export default async ({ agent, devtools, downloads, inWorker, ok, page, site, sl
     ok('and without it all works', without.title === 'Wants', without);
   }
   await devtools('Extensions.uninstall', { id });
+
+  // Chrome puts a tab of the user to sleep, for example to save memory.
+  const before = await ids();
+  await devtools('Target.createTarget', { url: `${site}/other.html?sleeps`, background: true });
+  const theirs = await until('their tab', async () => (await ids()).find(id => !before.includes(id)));
+  const of = id => inWorker(`chrome.tabs.get(${id}).then(({ status, discarded }) => ({ status, discarded }))`);
+  await until('it is loaded', async () => (await of(theirs)).status === 'complete');
+  const asleep = await inWorker(`chrome.tabs.discard(${theirs}).then(tab => tab.id)`);
+  const { tabs } = await agent.call('look', { tab: 'list' });
+  const sleeping = await agent.call('look', { tab: String(Math.max(...tabs.map(one => one[0]))) });
+  ok('a tab that is asleep is told and sleeps on', /This tab is asleep\. Open its address in a new tab\./.test(sleeping.error) && (await of(asleep)).discarded, sleeping, await of(asleep));
 };

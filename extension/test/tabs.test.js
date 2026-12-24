@@ -459,6 +459,29 @@ test('a failed attach leaves nothing behind', async () => {
   assert.match((await press()).error, /not attached/);
 });
 
+test('a tab that is asleep is not attached', async () => {
+  await start();
+  for (const asleep of [{ discarded: true }, { status: 'unloaded' }]) {
+    tabs[7] = asleep;
+    assert.deepEqual(await ask('attach', { tab: 7 }), { error: 'This tab is asleep. Open its address in a new tab.' });
+    assert.equal(count(7, 'attach'), 0);
+  }
+  tabs[7] = { discarded: false, status: 'complete' };
+  assert.deepEqual(await ask('attach', { tab: 7 }), { ok: {} });
+  delete tabs[7];
+});
+
+test('a page that is attached again is not kept for going back either', async () => {
+  await start();
+  const stays = () => calls.filter(c => c.method === 'Runtime.evaluate' && /\.stay\(\)$/.test(c.params.expression)).length;
+  answers['Page.createIsolatedWorld'] = () => ({ executionContextId: 5 });
+  for (const times of [1, 2]) {
+    await ask('attach', { tab: 7 });
+    assert.equal(stays(), times);
+    await ask('release', { tab: 7 });
+  }
+});
+
 test('release cancels an open dialog first', async () => {
   await start();
   await ask('attach', { tab: 7 });

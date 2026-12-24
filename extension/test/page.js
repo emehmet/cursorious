@@ -15,7 +15,7 @@ const NODE = 5;
 export const page = {};
 export function begin(tab = 7) {
   Object.assign(page, {
-    hit: NODE, loader: 'L1', role: 'button', name: 'Save', item: null, leaves: false, around: [], marks: [false, false],
+    hit: NODE, loader: 'L1', role: 'button', name: 'Save', item: null, around: [], marks: [false, false],
     arrives: true, from: 9, left: 1e6, stays: true, isWritten: true, rect: [10, 20, 100, 40], isReached: true, url: `${SITE}/`, frame: null, keyboard: true, value: '', secrets: [], isSecretNow: false,
     facts: {
       tag: 'button', isEditor: false, isLabel: false, isInput: false, isLost: false, opens: null, takes: 'text', isDisabled: false,
@@ -26,7 +26,7 @@ export function begin(tab = 7) {
   let [shut, expected] = [null, null];
   const object = node => (node === null ? { type: 'object', subtype: 'null', value: null } : { objectId: `node ${node}` });
   const nodeOf = id => Number(/\d+/.exec(id)?.[0]);
-  const parts = () => [page.hit, page.hit, page.hit, page.item, null, ...page.around.map((_, i) => 100 + i)];
+  const parts = () => [page.hit, page.hit, page.hit, page.item, ...page.around.map((_, i) => 100 + i)];
   const functions = {
     find: () => ({ result: object(page.hit) }),
     places: () => ({ result: { value: page.rect ? [page.rect] : [] } }),
@@ -67,7 +67,7 @@ export function begin(tab = 7) {
       return functions[name]?.(args) ?? { result: {} };
     },
     'Runtime.getProperties': ({ objectId }) => ({
-      result: objectId === 'marks' ? [] : parts().map((node, i) => ({ name: String(i), value: i === 4 ? { value: page.leaves } : object(node) })),
+      result: objectId === 'marks' ? [] : parts().map((node, i) => ({ name: String(i), value: object(node) })),
     }),
     'DOM.describeNode': ({ objectId }) => ({ node: { backendNodeId: nodeOf(objectId) } }),
     'DOM.resolveNode': ({ backendNodeId }) => ({ object: object(backendNodeId) }),

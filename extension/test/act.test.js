@@ -25,14 +25,14 @@ test('aim tells what a press would reach', async () => {
     page: SITE, site: SITE, under: null, role: 'Button', name: 'Save', text: 'Save',
     around: [['Link', 'More'], ['Link', 'Read more'], ['Label', ''], ['Label', 'City']],
     submits: true, search: false, secret: false, secret_form: false, editable: false, canvas: false,
-    href: 'https://b.example/', download: false, action: null, disabled: false, would_ask: false, opens: null, takes: 'text',
+    href: 'https://b.example/', download: false, action: null, disabled: false, opens: null, takes: 'text',
   });
   assert.deepEqual(inputs(), [], 'the pointer goes there, and nothing is pressed');
 });
 
 test('what cannot be found out is left out', async () => {
   await open();
-  Object.assign(page, { marks: null, around: [['button', 'x']], leaves: true });
+  Object.assign(page, { marks: null, around: [['button', 'x']] });
   Object.assign(page.facts, { text: null, around: [null], labels: [false], isInput: true, hasInputs: true, isLost: true, href: 'x'.repeat(200_000) });
   const { ok } = await aim();
   for (const key of ['text', 'around', 'name', 'href']) assert.equal(ok[key], undefined, key);
@@ -46,6 +46,18 @@ test('without a yes for its site nothing of a page is told', async () => {
   assert.deepEqual(ok, { page: SITE, site: SITE, under: null });
   assert.ok(!methods(7).includes('Input.dispatchMouseEvent'), 'not even the pointer goes there');
   assert.ok(!methods(7).includes('Accessibility.getPartialAXTree'));
+});
+
+test('no page is asked before a press whether it holds unsaved text', async () => {
+  await open();
+  // A frame that would not answer.
+  const evaluate = answers['Runtime.evaluate'];
+  let asked = 0;
+  answers['Runtime.evaluate'] = params => (/wouldAsk/.test(params.expression) ? new Promise(() => asked++) : evaluate(params));
+  Object.assign(page.facts, { submits: true, href: 'https://b.example/' });
+  const { ok } = await aim(REF);
+  assert.deepEqual(await ask('press', { tab: 7, aim: ok.token, count: 1 }), { ok: { sure: true } });
+  assert.equal(asked, 0);
 });
 
 test('press compares every part of the token', async () => {

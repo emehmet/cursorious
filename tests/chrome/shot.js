@@ -44,6 +44,9 @@ export default async t => {
   // An attribute still tells what was in the field.
   await page(tab, `document.querySelectorAll('input').forEach(field => field.removeAttribute('value')); document.querySelector('textarea').textContent = ''`);
   const empty = await shot(site);
+  await page(tab, `void Object.assign(document.getElementById('password'), { value: 'hunter-two', style: 'opacity:0' })`);
+  const filled = await shot(site);
+  ok('and with a filled one that nobody can see', isPicture(filled), filled.error);
   ok('but there is with empty ones', isPicture(empty), empty.error);
 
   await load(tab, `${site}/read.html?localhost`);
@@ -53,6 +56,16 @@ export default async t => {
   await until('the frame is there', async () => (await app.ask('read', { tab, sites: [site, otherSite] })).frames[0]?.read);
   const some = await shot(site);
   ok('there is none with it in view', some.error === 'site', some.error);
+  // Nobody can see it like this, although it has a place.
+  for (const style of ['visibility:hidden', 'opacity:0', 'width:1px;height:1px;border:0;padding:0;transform:none']) {
+    await page(tab, `void (at('frame').style.cssText = '${style}')`);
+    await sleep(100);
+    const unseen = await shot(site);
+    ok(`a frame with ${style.split(';')[0]} does not matter`, isPicture(unseen), unseen.error);
+  }
+  await page(tab, `void (at('frame').style.cssText = '')`);
+  await sleep(100);
+  ok('and shown again it does', (await shot(site)).error === 'site');
   const all = await shot(site, otherSite);
   ok('unless it is allowed', isPicture(all), all.error);
   await sleep(100);
