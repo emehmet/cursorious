@@ -129,14 +129,14 @@ fn allow_all_question(turkish: bool) -> Texts {
     if turkish {
         (
             "Bundan sonra hiç sorulmasın mı?",
-            "Yapay zekâ izinli olan bütün uygulamaları, Chrome’daki bütün siteleri ve Chrome’da gösterilen bütün dosyaları okuyabilir; silme, gönderme ve ödeme düğmelerine de sormadan basabilir. Terminal, parola yöneticileri ve Sistem Ayarları yine kapalı kalır. Esc’e iki kez basınca sorular geri gelir.",
+            "Yapay zekâ izinli olan bütün uygulamaları, Chrome’daki bütün siteleri ve Chrome’da gösterilen bütün dosyaları okuyabilir; silme, gönderme ve ödeme düğmelerine de sormadan basabilir. Bütün ekranı kullanmadan önce yine sorulur. Terminal, parola yöneticileri ve Sistem Ayarları yine kapalı kalır. Esc’e iki kez basınca sorular geri gelir.",
             "Sorma",
             "Vazgeç",
         )
     } else {
         (
             "Stop asking from now on?",
-            "The AI agent can read every available application, every site in Chrome and every file shown in Chrome, and press delete, send and pay buttons without asking. Terminals, password managers and System Settings stay off limits. Pressing Esc twice brings the questions back.",
+            "The AI agent can read every available application, every site in Chrome and every file shown in Chrome, and press delete, send and pay buttons without asking. You are still asked before it uses the whole screen. Terminals, password managers and System Settings stay off limits. Pressing Esc twice brings the questions back.",
             "Stop Asking",
             "Cancel",
         )
@@ -363,6 +363,11 @@ mod tests {
         // Switching it on again says that it is about sites too.
         for turkish in [true, false] {
             assert!(allow_all_question(turkish).1.contains("Chrome"));
+            let screen = [
+                "still asked before it uses the whole screen",
+                "Bütün ekranı kullanmadan önce yine sorulur",
+            ][usize::from(turkish)];
+            assert!(allow_all_question(turkish).1.contains(screen));
             let question = sites_question(turkish).1;
             assert!(question.contains("Chrome"));
             let until = ["until you answer", "Yanıt verene kadar"][usize::from(turkish)];

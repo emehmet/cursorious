@@ -681,6 +681,19 @@ impl Control {
     pub fn exists(&self) -> bool {
         self.element.string("AXRole").is_some()
     }
+    /// What stands in it, such as the caption of a button that has no name itself, and
+    /// its explanation.
+    pub fn texts_inside(&self) -> Vec<String> {
+        let mut texts = Vec::new();
+        let mut next = vec![self.element.again()];
+        for _ in 0..60 {
+            let Some(node) = next.pop() else { break };
+            let told = ["AXTitle", "AXDescription", "AXValue", "AXHelp"];
+            texts.extend(told.iter().filter_map(|a| node.filled(a)));
+            next.extend(node.children());
+        }
+        texts
+    }
     /// Asks the application to scroll until it can be seen.
     pub fn reveal(&self) -> bool {
         self.element.reveal()
@@ -823,6 +836,8 @@ struct Choice {
     unnamed: bool,
     /// The user may be working in another window of the same application.
     shared: bool,
+    /// The one before `claim_chosen`. It counts again once a dialog has closed.
+    before: Option<Cf>,
 }
 thread_local! {
     static CHOICE: RefCell<Option<Choice>> = const { RefCell::new(None) };
@@ -896,6 +911,7 @@ pub fn choose(pid: i32, index: usize) -> Option<Chosen> {
         known,
         unnamed: false,
         shared: false,
+        before: None,
     }));
     Some(Chosen(()))
 }
@@ -923,6 +939,38 @@ pub fn share_chosen(pid: i32) {
     CHOICE.with_borrow_mut(|c| c.iter_mut().for_each(|c| c.shared = true));
     // Already here, as they may leave before the first step.
     remember_windows(pid);
+}
+
+/// The whole screen belongs to the agent from now on, so there is no window of the
+/// user to stay away from. The one it works in now becomes the chosen one, which may
+/// be a dialog that its steps have opened.
+pub fn claim_chosen(pid: i32) {
+    let Some(app) = application(pid) else {
+        return;
+    };
+    let now = front_window(&app);
+    let list = open_windows(&app);
+    let mut known: Vec<u32> = list.iter().map(|(number, _)| *number).collect();
+    known.extend(focused_window(&app).and_then(|w| w.window()));
+    let number = now.as_ref().and_then(|w| w.window());
+    // A sheet is not listed itself.
+    let is_it = |(n, w): &(u32, Cf)| {
+        Some(*n) == number || sheets(w).any(|s| number.is_some() && s.window() == number)
+    };
+    let found = list.into_iter().find(is_it);
+    let found = found.or_else(|| Some((number?, now?)));
+    CHOICE.with_borrow_mut(|choice| {
+        let Some(choice) = choice.as_mut().filter(|c| c.pid == pid) else {
+            return;
+        };
+        choice.shared = false;
+        if let Some((number, window)) = found {
+            if choice.number != number {
+                choice.before = Some(std::mem::replace(&mut choice.window, window));
+            }
+            (choice.number, choice.known) = (number, known);
+        }
+    });
 }
 
 /// The title of a dialog that has to be finished before any other window of the
@@ -1140,7 +1188,7 @@ pub fn screen_locked() -> bool {
 pub fn no_window(pid: i32) -> String {
     match with_choice(Some(pid), |_| ()) {
         Some(()) => "The chosen window is not open any more.".into(),
-        None => "The application has no open window here. One on another desktop is not listed. To reach it, ask the user, then send do with \"front\": true.".into(),
+        None => "The application has no open window here. One on another desktop is not listed. To reach it, send do with \"front\": true, for which the user is asked.".into(),
     }
 }
 
@@ -1176,7 +1224,10 @@ fn front_window(app: &Cf) -> Option<Cf> {
         if let Some(new) = focused.as_ref().filter(|w| is_new(w)) {
             return Some(new.again());
         }
-        (choice.window.rect().is_some()).then(|| with_sheet(&choice.window))
+        let mut own = [Some(&choice.window), choice.before.as_ref()]
+            .into_iter()
+            .flatten();
+        own.find(|w| w.rect().is_some()).map(with_sheet)
     });
     match chosen {
         Some(window) => window,

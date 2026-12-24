@@ -1908,7 +1908,10 @@ pub mod tests {
     /// the sites it was sent, for each time.
     fn pictured(client: &mut Client, is_on: bool, shot: Value) -> (Value, Vec<Value>) {
         let place = Place::new();
+        // Another test may have stopped since, which would switch the questions on.
+        let all = client.allowed.all;
         client.allowed.renew(stop::count());
+        client.allowed.all = all;
         client.allowed.sites.insert(Site::of(SHOP).unwrap());
         client.image = Some(is_on);
         let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);

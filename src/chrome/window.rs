@@ -1426,7 +1426,7 @@ pub struct Web<'a> {
     pub at: &'a dyn Fn((f64, f64)) -> Option<Element>,
     pub areas: &'a dyn Fn() -> Result<Areas, String>,
     /// The window is not the one in front, so keys are sent right to it.
-    pub behind: bool,
+    pub behind: Cell<bool>,
     /// Something was typed, or a text had the focus from the beginning.
     pub typed: Cell<bool>,
     /// The question before the steps has left out the one that is running.
@@ -1645,7 +1645,7 @@ impl Web<'_> {
         let chosen = match (item, chosen) {
             (None, chosen) => chosen,
             // There only that row is chosen and opened, see `ax::act_in_panel`.
-            (Some(item), _) if self.behind => Picked::of(std::slice::from_ref(&item.item)),
+            (Some(item), _) if self.behind.get() => Picked::of(std::slice::from_ref(&item.item)),
             // Two clicks on one of several open all of them.
             (Some(item), chosen) => match (Picked::of(std::slice::from_ref(&item.item)), chosen) {
                 (Picked::Files(one), Picked::Files(all)) if all.contains(&one[0]) => {
@@ -1835,7 +1835,7 @@ impl Web<'_> {
             if self.filled.opens.borrow().as_deref() != Some(text.trim()) {
                 return Err(FILL_FIRST.into());
             }
-            let behind = self.behind;
+            let behind = self.behind.get();
             Some(Wish::Open { text, behind })
         } else if self.unasked.get() && key.does == Does::Return {
             // It was taken for one in the address bar, so nobody was asked about it.
@@ -2019,7 +2019,7 @@ mod tests {
                 chosen: &|| CHOSEN.with_borrow(Clone::clone),
                 choice: RefCell::default(),
                 clicked: Cell::default(),
-                behind: false,
+                behind: Cell::new(false),
                 typed: Cell::new(false),
                 unasked: Cell::new(false),
                 filled: Filled::default(),
@@ -2687,7 +2687,7 @@ mod tests {
             chosen: &|| Picked::Unknown,
             choice: RefCell::default(),
             clicked: Cell::default(),
-            behind: false,
+            behind: Cell::new(false),
             typed: Cell::new(false),
             unasked: Cell::new(false),
             filled: Filled::default(),
@@ -3590,7 +3590,7 @@ mod tests {
                 chosen: &|| CHOSEN.with_borrow(Clone::clone),
                 choice: RefCell::default(),
                 clicked: Cell::default(),
-                behind: false,
+                behind: Cell::new(false),
                 typed: Cell::new(false),
                 unasked: Cell::new(false),
                 filled: Filled::default(),
@@ -3657,6 +3657,7 @@ mod tests {
                 unasked: Cell::new(false),
                 moves: Cell::new(true),
                 begun: RefCell::default(),
+                behind: web.behind.clone(),
                 ..*web
             };
             web.point((5.0, 5.0)).unwrap();
@@ -3854,7 +3855,7 @@ mod tests {
                 chosen: &|| Picked::Unknown,
                 choice: RefCell::default(),
                 clicked: Cell::default(),
-                behind,
+                behind: Cell::new(behind),
                 typed: Cell::new(false),
                 unasked: Cell::new(false),
                 filled: Filled::default(),
@@ -4976,6 +4977,7 @@ mod tests {
                     unasked: Cell::new(false),
                     moves: Cell::new(true),
                     begun: RefCell::default(),
+                    behind: web.behind.clone(),
                     ..*web
                 };
                 let error = match by_key {
@@ -5187,7 +5189,7 @@ mod tests {
         let user = User::that_may(SHOP);
         user.with(&over(SHOP), &row(LETTER), |web| {
             let web = Web {
-                behind: true,
+                behind: Cell::new(true),
                 view: web.view,
                 filled: Filled::default(),
                 choice: RefCell::default(),

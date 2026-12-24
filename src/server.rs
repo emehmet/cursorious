@@ -10,7 +10,7 @@ use crate::{
     },
     consent, direct,
     guard::{self, Guard},
-    hands::{self, Step},
+    hands::{self, Need, Step},
     image, launch, lock, notes, policy, show, stop, turkish,
 };
 use objc2::rc::autoreleasepool;
@@ -18,7 +18,7 @@ use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use serde::{de::Error, Deserialize, Deserializer};
 use serde_json::{json, Value};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -59,12 +59,29 @@ pub struct Told {
     /// The notes it has been given, by bundle identifier.
     notes: Mutex<HashMap<String, String>>,
     name: OnceLock<String>,
+    /// The user's last yes to the whole screen.
+    screen: Arc<std::sync::Mutex<Option<Yes>>>,
     /// What it may do in Chrome.
     pub allowed: Arc<std::sync::Mutex<Allowed>>,
 }
 impl Told {
     pub fn client(&self) -> String {
         self.name.get().cloned().unwrap_or_else(|| "AI".into())
+    }
+}
+
+/// The user has given the whole screen for work in one application. It counts for as long
+/// as the screen stays reserved, which the sign shows.
+struct Yes {
+    /// The stop counter then.
+    ticket: u64,
+    bundle: String,
+    /// See `lock::screen`.
+    screen: u64,
+}
+impl Yes {
+    fn lasts(&self, bundle: &str, ticket: u64, screen: Option<u64>) -> bool {
+        self.bundle == bundle && self.ticket == ticket && screen == Some(self.screen)
     }
 }
 
@@ -144,15 +161,15 @@ fn tools() -> Value {
     let image = json!({"type":"boolean","description":"Also return a picture of the window. Only for applications that list no useful controls, or for something drawn such as an icon or a tooltip. The user has to switch this on. In a window of Google Chrome everything but the page is painted over. With tab it shows the part of the page that is in view, but there is none while a filled secret field or a frame of a site that is not allowed can be seen. Picture pixels divided by image_scale are points of the window or page."});
     let look_tab = "Only for Google Chrome: work with one tab instead of a window. The user goes on in their own tab meanwhile, and the tab does not come to the front. \"list\" returns the tabs that show a web page as [number, site], with the title where the user has allowed the site. A number from the list returns what that tab shows. The user allows each site once; frames of other sites are only named under frames_not_read. Without window, and the list without image.";
     let look_tab = json!({"type":"string","description":format!("{look_tab} {PDF_WITHOUT_TAB}")});
-    let do_tab = "Only for Google Chrome: \"new\" opens the address in \"url\" in a new tab behind the user's, and returns its number and what it shows; with steps they run there. A number from look runs steps in that tab, also behind the user's, who goes on meanwhile. There press, fill, click, double_click, type, key, scroll, hover, wait_text and wait_ms work as in a window, with points measured from the top left corner of the page, and {\"go\":\"https://…\"} opens another page in it. type takes no \\t there; send {\"key\":\"tab\"} instead. The other steps do not work in a tab, as they need \"front\". A press on something risky is asked for right before it. Without window and open, and \"front\" is refused.";
+    let do_tab = "Only for Google Chrome: \"new\" opens the address in \"url\" in a new tab behind the user's, and returns its number and what it shows; with steps they run there. A number from look runs steps in that tab, also behind the user's, who goes on meanwhile. There press, fill, click, double_click, type, key, scroll, hover, wait_text and wait_ms work as in a window, with points measured from the top left corner of the page, and {\"go\":\"https://…\"} opens another page in it. type takes no \\t there; send {\"key\":\"tab\"} instead. The other steps do not work in a tab. A press on something risky is asked for right before it. Without window and open, and \"front\" is refused.";
     let do_tab = json!({"type":"string","description":format!("{do_tab} {PDF_WITHOUT_TAB}")});
     let url = json!({"type":"string","description":"The complete http or https address for \"tab\": \"new\". The user is shown it and allows each site once."});
     json!({"tools":[
         {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, named areas, the filled cells of a LibreOffice sheet, the address of a web page, and the menus of the menu bar. Fast, takes no screenshot and does not bring the window forward. An application that describes nothing, such as GnuCash, is read with text recognition instead; every text then comes with its position. The application has to be running.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":look_tab,"positions":positions,"image":image}},
          "annotations":{"readOnlyHint":true}},
-        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. In Chrome's window for files rows_left_out counts the rows that are not in view: press or double_click such a file by its exact name, which scrolls to it, or use scroll. Add #2 to a name for the second control with that name.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button (unless the user has switched the questions off, that needs \"front\": true), and checks the result. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move and drag_to need \"front\": true.",
-         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":do_tab,"url":url,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the window to the front and use the real pointer and keyboard. This reserves the whole screen, and the user can do nothing else meanwhile, so ask them first. Only for hover, drag, move and drag_to, or when an answer says that a step needs it."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The user then has the window, the tab or the screen back at once. Without it that takes 8 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
+        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. In Chrome's window for files rows_left_out counts the rows that are not in view: press or double_click such a file by its exact name, which scrolls to it, or use scroll. Add #2 to a name for the second control with that name. One without a name is given as look shows it, here and in fill: \"[TextField]\" or \"[PopUpButton]#2\"; such a number can change when controls come or go.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button and checks the result. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move, drag_to, pressing a pop-up button and some other steps need the window in front. Just send them: Cursorious asks the user itself when it comes to such a step, and then goes on there. If the user says no, the steps before it have run; do not send it again unless they tell you to.",
+         "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":do_tab,"url":url,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the window to the front from the first step on and use the real pointer and keyboard. This reserves the whole screen, so Cursorious asks the user itself, also when they have switched its other questions off. Usually leave it out, as a step that needs the front asks for it. Only to reach a window on another desktop, or when an answer names it."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The user then has the window, the tab or the screen back at once. Without it that takes 8 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
     ]})
 }
 
@@ -354,6 +371,53 @@ async fn allow_app(
     }
     allowed.1.insert(bundle.into());
     Ok(())
+}
+
+/// `need`: what does not work behind other windows.
+fn front_question(app: &str, need: Need, turkish: bool) -> (String, String) {
+    let what = match (need, turkish) {
+        (Need::Hover, true) => "fareyi bir yerin üzerinde bekletme",
+        (Need::Hover, false) => "resting the pointer somewhere",
+        (Need::Drag, true) => "sürükleme",
+        (Need::Drag, false) => "dragging",
+        (Need::Menu, true) => "menü açma",
+        (Need::Menu, false) => "opening a menu",
+        (Need::Point, true) => "bir noktaya tıklama ya da kaydırma",
+        (Need::Point, false) => "clicking or scrolling at a point",
+        (Need::Keys, true) => "dosya penceresinde tuşlara basma",
+        (Need::Keys, false) => "pressing keys in the window for files",
+        (Need::Sent, _) => "",
+    };
+    let why = match (need, turkish) {
+        (Need::Sent, true) => "Yapay zekâ bu işi pencere öndeyken yapmak istiyor.".into(),
+        (Need::Sent, false) => "The AI agent wants to do this with the window in front.".into(),
+        (_, true) => format!("Sıradaki adım ({what}) arkada yapılamıyor."),
+        (_, false) => format!("The next step ({what}) does not work behind other windows."),
+    };
+    match turkish {
+        true => (
+            format!("Yapay zekâ “{app}” için bütün ekranı kullansın mı?"),
+            format!("{why} Pencere öne gelir. İş bitene kadar faren ve klavyen hiçbir uygulamada çalışmaz. Durdurmak için Esc’e iki kez bas."),
+        ),
+        false => (
+            format!("Let the AI agent use the whole screen for “{app}”?"),
+            format!("{why} The window comes to the front. Until the work is done your mouse and keyboard do nothing in any application. Press Esc twice to stop."),
+        ),
+    }
+}
+/// Comes before the window goes to the front, every time, also when the user has switched
+/// the other questions off.
+fn allow_front(ask: &Ask, app: &str, need: Need, ticket: u64) -> Result<(), String> {
+    let (header, message) = front_question(app, need, turkish());
+    let is_yes = ask(&header, &message, ticket, &|| false);
+    if stop::count() != ticket {
+        return Err("Stopped by the user.".into());
+    }
+    match (is_yes, need) {
+        (true, _) => Ok(()),
+        (false, Need::Sent) => Err("The user did not allow the whole screen, so nothing was done. Do not ask for it again unless they tell you to. Steps without \"front\" run behind their windows.".into()),
+        (false, _) => Err("This needs the window in front, with the real pointer and keyboard, and the user did not allow that. It was not sent. Do not send it again unless they tell you to. Look for another way, for example a menu step.".into()),
+    }
 }
 
 /// Comes before every other question about Chrome, see `consent::ask_about_sites`.
@@ -645,6 +709,21 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             }
         }
     }
+    // The screen is still kept for this client, so it goes on there. Any question until now
+    // has given it back.
+    let goes_on = {
+        let yes = told.screen.lock().unwrap_or_else(|e| e.into_inner());
+        let lasts = |yes: &Yes| yes.lasts(&app.bundle, ticket, lock::screen());
+        steps.is_some() && yes.as_ref().is_some_and(lasts)
+    };
+    if front && !goes_on {
+        let (ask, name) = (state.ask.clone(), app.name.clone());
+        let work = move || allow_front(&ask, &name, Need::Sent, ticket);
+        tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|_| "The call failed unexpectedly.".to_string())??;
+    }
+    let front = front || goes_on;
     if stop::count() != ticket {
         return Err("Stopped by the user.".into());
     }
@@ -659,6 +738,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     let always = steps.is_none();
     let client = told.client();
     let (allowed_sites, ask) = (told.allowed.clone(), state.ask.clone());
+    let (screen, bundle) = (told.screen.clone(), app.bundle.clone());
     // The objects macOS hands out for a moment are freed when the call ends,
     // as these threads live on and would keep them all.
     let result: Result<Value, String> = tokio::task::spawn_blocking(move || {
@@ -668,14 +748,30 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             if !acts {
                 lock::touch();
             }
-            if acts && front {
+            // Whatever is reserved. A question gives the user everything back, see
+            // `consent::ask`, so it is reserved again after each.
+            let held = RefCell::new(None);
+            let hold_screen = || {
                 guard::end_all();
-            }
-            let _screen = match acts && front {
-                true => Some(lock::Hold::screen(&client, last)?),
-                false => None,
+                let hold = lock::Hold::screen(&client, last)?;
+                drop(held.replace(Some(hold)));
+                let yes = lock::screen().map(|screen| Yes {
+                    ticket,
+                    bundle: bundle.clone(),
+                    screen,
+                });
+                *screen.lock().unwrap_or_else(|e| e.into_inner()) = yes;
+                Ok::<(), String>(())
             };
+            let hold_window = || {
+                let app = name.clone();
+                let hold = lock::Hold::window(lock::Claim { pid, app }, &client, last)?;
+                drop(held.replace(Some(hold)));
+                Ok::<(), String>(())
+            };
+            let is_front = Cell::new(front);
             if acts && front {
+                hold_screen()?;
                 // Before the window is read, as Electron applications say that they
                 // have the focus only after that. The steps check it.
                 ax::come_forward(pid);
@@ -698,8 +794,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             if acts && front && !ax::raise_chosen(pid) {
                 return Err(ax::what_blocks(pid, !is_chrome));
             }
-            let _window = match acts && !front {
-                true => {
+            if acts && !front {
                     ax::restore_chosen(pid);
                     ax::share_chosen(pid);
                     let blocking = match is_chrome {
@@ -712,14 +807,8 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                     if let Some(title) = blocking {
                         return Err(format!("The dialog \"{title}\" of the same application has to be finished first, as no other window of it reacts until then. Send its title as \"window\"."));
                     }
-                    let claim = lock::Claim {
-                        pid,
-                        app: name.clone(),
-                    };
-                    Some(lock::Hold::window(claim, &client, last)?)
-                }
-                false => None,
-            };
+                    hold_window()?;
+            }
             let _show = show::Session::start(pid, &client);
             let sites = || allowed_sites.lock().unwrap_or_else(|e| e.into_inner());
             let may = |address: Option<&str>| window::may(&sites(), address);
@@ -727,24 +816,23 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                 true => Some(&may),
                 false => None,
             };
-            // The question gives the user everything back, see `consent::answer`.
-            let again = RefCell::new(None);
             let asks = |wish: &Wish| {
                 window::grant(&mut sites(), &ask, &name, wish)?;
-                *again.borrow_mut() = Some(match front {
-                    true => lock::Hold::screen(&client, last)?,
-                    false => {
-                        let app = name.clone();
-                        lock::Hold::window(lock::Claim { pid, app }, &client, last)?
-                    }
-                });
-                Ok(())
+                match is_front.get() {
+                    true => hold_screen(),
+                    false => hold_window(),
+                }
+            };
+            let go_front = |need: Need| {
+                allow_front(&ask, &name, need, ticket)?;
+                is_front.set(true);
+                hold_screen()
             };
             let mut result = match steps {
                 None => hands::look(pid, positions, Instant::now(), pages),
                 Some(steps) => {
                     let web = pages.map(|pages| (pages, &asks as window::Asks, text_focused));
-                    hands::run(pid, &steps, positions, front, receivers, ticket, web)
+                    hands::run(pid, &steps, positions, (front, &go_front), receivers, ticket, web)
                 }
             }?;
             if with_image {
@@ -1045,6 +1133,88 @@ mod tests {
                 json!({"app": "Google Chrome", "tab": "list"}),
             )
         }
+    }
+
+    #[test]
+    fn a_yes_to_the_screen_is_for_one_piece_of_work() {
+        const PINTA: (&str, &str) = ("Pinta", "com.ximian.pinta");
+        let ticket = stop::count();
+        let yes = Yes {
+            ticket,
+            bundle: PINTA.1.into(),
+            screen: 4,
+        };
+        assert!(yes.lasts(PINTA.1, ticket, Some(4)));
+        for (why, bundle, ticket, screen) in [
+            ("another application", "com.apple.mail", ticket, Some(4)),
+            ("a stop", PINTA.1, ticket + 1, Some(4)),
+            ("the screen was given back", PINTA.1, ticket, None),
+            ("and taken again", PINTA.1, ticket, Some(5)),
+        ] {
+            assert!(!yes.lasts(bundle, ticket, screen), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_screen_is_asked_for_every_time() {
+        let _alone = stop::ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let ticket = stop::count();
+        // No setting reaches it, so it cannot be switched off.
+        let ask = |says: bool, need| {
+            let client = Client::new(says);
+            let result = allow_front(&client.state.ask, "Pinta", need, ticket);
+            (result, client.asked())
+        };
+        let (result, asked) = ask(true, Need::Drag);
+        assert!(result.is_ok() && asked.len() == 1);
+        assert!(asked[0].contains("“Pinta”"), "{asked:?}");
+        for need in [Need::Drag, Need::Sent] {
+            let (result, asked) = ask(false, need);
+            assert_eq!(asked.len(), 1);
+            assert!(result.unwrap_err().contains("did not allow"));
+        }
+        // Escape twice while it is open.
+        let stops: Ask = Arc::new(|_, _, _, _| {
+            stop::stop();
+            false
+        });
+        let error = allow_front(&stops, "Pinta", Need::Drag, ticket).unwrap_err();
+        assert_eq!(error, "Stopped by the user.");
+    }
+
+    #[test]
+    fn the_question_for_the_screen_says_what_is_taken() {
+        let (header, message) = front_question("Pinta", Need::Drag, true);
+        assert_eq!(header, "Yapay zekâ “Pinta” için bütün ekranı kullansın mı?");
+        for part in [
+            "(sürükleme)",
+            "öne gelir",
+            "faren ve klavyen",
+            "Esc’e iki kez",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        let (header, message) = front_question("Pinta", Need::Drag, false);
+        assert!(header.contains("the whole screen for “Pinta”"));
+        for part in [
+            "(dragging)",
+            "to the front",
+            "mouse and keyboard",
+            "Esc twice",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        // The agent wants it from the start, and no step is named.
+        for turkish in [true, false] {
+            assert!(!front_question("Pinta", Need::Sent, turkish).1.contains('('));
+        }
+    }
+
+    #[test]
+    fn agents_need_not_ask_for_the_front_themselves() {
+        let tools = tools().to_string();
+        assert!(!tools.contains("so ask them first") && !tools.contains("ask the user, then send"));
+        assert!(tools.contains("asks the user itself"));
     }
 
     #[test]
