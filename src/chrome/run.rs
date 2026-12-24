@@ -72,7 +72,7 @@ const SITE_SHOWN: &str =
     "There is no picture, as the page shows a frame of another site that is not allowed.";
 const SECRET_SHOWN: &str =
     "There is no picture while a filled secret field, such as a password, a code or a card, or its content can be seen.";
-const NO_PAGE: &str = "This tab shows no page of the web, and only those can be used.";
+const NO_PAGE: &str = "This tab shows no page of the web, and only those can be used in a tab. For a PDF or a file from the disk, call without tab.";
 
 pub enum Target {
     List,
@@ -2091,10 +2091,7 @@ pub mod tests {
         assert_eq!(decisions(&chrome), [(json!(5), json!(false))]);
         for tab in [8, 9] {
             let error = client.look(&mut chrome, tab).unwrap_err();
-            assert_eq!(
-                error,
-                "This tab shows no page of the web, and only those can be used."
-            );
+            assert_eq!(error, NO_PAGE);
         }
     }
 
@@ -2417,6 +2414,13 @@ pub mod tests {
             tab_question(&shop, "Cart", false).0,
             "Let the AI agent work in your tab “Cart”?"
         );
+    }
+
+    #[test]
+    fn a_tab_without_a_page_of_the_web_names_the_way_for_a_pdf() {
+        for told in [NO_PAGE, LET_GO] {
+            assert!(told.contains("For a PDF or a file from the disk, call without tab."));
+        }
     }
 
     #[test]

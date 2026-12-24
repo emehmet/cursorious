@@ -12,7 +12,7 @@ const LONGEST: usize = 400;
 /// Until the extension has found out what is secret in the page.
 const HIDE: Duration = or_in_tests(5000, 1000);
 pub(super) const LET_GO: &str =
-    "Chrome let the tab go. It does so when the tab was closed, also by the page itself, when the page wanted to open another application, and when another extension has put a frame into it.";
+    "Chrome let the tab go. It does so when the tab was closed, also by the page itself, when it shows a PDF, when the page wanted to open another application, and when another extension has put a frame into it. For a PDF or a file from the disk, call without tab.";
 const STAYS: &str =
     "The page holds text that is not saved, and the user did not allow leaving it. So it stays.";
 

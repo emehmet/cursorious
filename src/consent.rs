@@ -100,12 +100,12 @@ fn sites_question(turkish: bool) -> (&'static str, &'static str) {
     if turkish {
         (
             "“Hepsine izin ver” Chrome’daki siteler için de geçerli olsun mu?",
-            "Bu ayar açık. İzin verirsen yapay zekâ Chrome’da bütün siteleri, açık dosyaları ve senin sekmelerini de sormadan okuyup kullanabilir. İzin vermezsen ayar kapanır ve sorular geri gelir. Yanıt verene kadar sorulur.",
+            "Bu ayar açık. İzin verirsen yapay zekâ Chrome’daki bütün siteleri, Chrome’da gösterilen bütün dosyaları ve senin sekmelerini de sormadan okuyup kullanabilir. İzin vermezsen ayar kapanır ve sorular geri gelir. Yanıt verene kadar sorulur.",
         )
     } else {
         (
             "Should “Allow everything” include the sites in Chrome?",
-            "This setting is on. If you allow it, the AI agent can also read and use every site, open files and your own tabs in Chrome without asking. If you don’t, the setting is switched off and the questions come back. You are asked until you answer.",
+            "This setting is on. If you allow it, the AI agent can also read and use every site, every file shown in Chrome and your own tabs without asking. If you don’t, the setting is switched off and the questions come back. You are asked until you answer.",
         )
     }
 }
@@ -129,14 +129,14 @@ fn allow_all_question(turkish: bool) -> Texts {
     if turkish {
         (
             "Bundan sonra hiç sorulmasın mı?",
-            "Yapay zekâ izinli olan bütün uygulamaları ve Chrome’daki bütün siteleri ve açık dosyaları okuyabilir; silme, gönderme ve ödeme düğmelerine de sormadan basabilir. Terminal, parola yöneticileri ve Sistem Ayarları yine kapalı kalır. Esc’e iki kez basınca sorular geri gelir.",
+            "Yapay zekâ izinli olan bütün uygulamaları, Chrome’daki bütün siteleri ve Chrome’da gösterilen bütün dosyaları okuyabilir; silme, gönderme ve ödeme düğmelerine de sormadan basabilir. Terminal, parola yöneticileri ve Sistem Ayarları yine kapalı kalır. Esc’e iki kez basınca sorular geri gelir.",
             "Sorma",
             "Vazgeç",
         )
     } else {
         (
             "Stop asking from now on?",
-            "The AI agent can read every available application and every site and open file in Chrome, and press delete, send and pay buttons without asking. Terminals, password managers and System Settings stay off limits. Pressing Esc twice brings the questions back.",
+            "The AI agent can read every available application, every site in Chrome and every file shown in Chrome, and press delete, send and pay buttons without asking. Terminals, password managers and System Settings stay off limits. Pressing Esc twice brings the questions back.",
             "Stop Asking",
             "Cancel",
         )

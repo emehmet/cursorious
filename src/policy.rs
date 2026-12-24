@@ -113,6 +113,8 @@ const RISKY_PHRASES: &[&str] = &[
     "çıkış yap",
     "don't save",
     "kaydetme",
+    // Chrome's viewer for a PDF uploads it with "Save to Google Drive".
+    "google drive",
 ];
 
 pub fn is_risky_name(name: &str) -> bool {
@@ -2107,6 +2109,10 @@ mod tests {
                 Ask,
             ),
         ]);
+        // The viewer for a PDF uploads it with this, and is only used in a window.
+        for name in ["Save to Google Drive", "Google Drive’a Kaydet"] {
+            assert!(is_risky_name(name), "{name}");
+        }
         // Windows do not know them.
         for name in ["Silin", "Discard", "Cancel subscription", "Hesabı kapat"] {
             assert!(!is_risky_name(name), "{name}");

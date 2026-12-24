@@ -102,6 +102,11 @@ export default async t => {
       const picture = await look({ image: true });
       ok('there is a picture of it', !!picture.result.picture, picture.result.image_error);
     }
+    await show(`${site}/user.html`);
+    await page(user, `void fetch('/paper.pdf').then(r => r.blob()).then(made => (location.href = URL.createObjectURL(made)))`);
+    await until('the page has gone on', () => page(user, 'location.protocol === "blob:"').catch(() => false));
+    const made = await reads();
+    ok('a PDF that a site has made counts as that site', !made.asked.length && made.result.url?.startsWith(`blob:${site}/`) && made.all.includes('Invoice 4711'), made);
 
     for (const url of [VIEWER, `${VIEWER}?${file('paper.pdf')}`, `view-source:${file('one.html')}`, 'chrome://version/']) {
       await devtools('Page.navigate', { url }, session);

@@ -125,7 +125,9 @@ fn shown(address: &str) -> Shown {
     if url.as_ref().is_some_and(is_new_tab_of_google) {
         return Shown::Empty;
     }
-    if let Ok(site) = Site::of(address) {
+    // What a site has made itself, such as an invoice, has the address of the site in it.
+    let made = url.as_ref().filter(|url| url.scheme() == "blob");
+    if let Ok(site) = Site::of(made.map_or(address, Url::path)) {
         return Shown::Page(Source::Site(site));
     }
     if let Some(file) = File::of(address) {
@@ -2098,6 +2100,35 @@ mod tests {
         allow_sites(&mut allowed, &user.ask, CHROME, &some(&[PAPER])).unwrap();
         assert!(may(&allowed, Some(PAPER)) && !may(&allowed, Some(PDF_VIEWER)));
         assert_eq!(user.asked().len(), 1);
+    }
+
+    #[test]
+    fn what_a_site_makes_itself_counts_as_the_site() {
+        let invoice = "blob:https://shop.example/0a1b-2c3d";
+        let user = User::that_may(SHOP);
+        assert!(user.may(Some(invoice)));
+        let asks = |address| needed(CHROME, &some(&[address]));
+        assert_eq!(asks(invoice), asks(SHOP));
+        let bank = "blob:https://bank.example/0a1b-2c3d";
+        assert!(!user.may(Some(bank)));
+        assert_eq!(asks(bank), asks(BANK));
+        assert!(!user.may(Some("blob:http://shop.example/1")));
+        // Those of nobody, also when nothing is asked.
+        user.allowed.borrow_mut().all = true;
+        for refused in [
+            "blob:null/0a1b-2c3d",
+            "blob:file:///0a1b-2c3d",
+            "blob:chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/1",
+            "blob:chrome://settings/1",
+            "blob:blob:https://shop.example/1",
+            "blob:https://shop.example@evil.example/1",
+            "blob:",
+        ] {
+            assert_eq!(asks(refused).unwrap_err(), NO_PAGE, "{refused}");
+            assert!(!user.may(Some(refused)), "{refused}");
+        }
+        // A tab has none of them.
+        assert!(Site::of(invoice).is_err());
     }
 
     #[test]
