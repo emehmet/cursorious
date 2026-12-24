@@ -85,9 +85,9 @@ whole screen, so Cursorious asks first, right before the step that needs it:
 - **Don't Allow,** Esc or no answer within 45 seconds: the call stops there, and the agent
   is told which step it was. The steps before it have run.
 - **A yes lasts as long as the screen stays reserved,** for this agent and this application
-  only. That ends as soon as the agent says that a call is its last, and otherwise eight
-  seconds after the last call. Calls that come meanwhile run in front as well. Then it asks
-  again.
+  only. That ends as soon as the agent says that a call is its last, when Cursorious asks
+  you something else before a call, and otherwise eight seconds after the last call. Then
+  it asks again. Calls that come meanwhile run in front as well.
 - An agent can also send `"front": true` to work in front from the first step on. You are
   asked just the same.
 - With "Allow everything, don't ask" the window comes to the front without a question. The

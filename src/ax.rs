@@ -681,6 +681,19 @@ impl Control {
     pub fn exists(&self) -> bool {
         self.element.string("AXRole").is_some()
     }
+    /// What stands in it, such as the caption of a button that has no name itself, and
+    /// its explanation.
+    pub fn texts_inside(&self) -> Vec<String> {
+        let mut texts = Vec::new();
+        let mut next = vec![self.element.again()];
+        for _ in 0..60 {
+            let Some(node) = next.pop() else { break };
+            let told = ["AXTitle", "AXDescription", "AXValue", "AXHelp"];
+            texts.extend(told.iter().filter_map(|a| node.filled(a)));
+            next.extend(node.children());
+        }
+        texts
+    }
     /// Asks the application to scroll until it can be seen.
     pub fn reveal(&self) -> bool {
         self.element.reveal()
@@ -823,6 +836,8 @@ struct Choice {
     unnamed: bool,
     /// The user may be working in another window of the same application.
     shared: bool,
+    /// The one before `claim_chosen`. It counts again once a dialog has closed.
+    before: Option<Cf>,
 }
 thread_local! {
     static CHOICE: RefCell<Option<Choice>> = const { RefCell::new(None) };
@@ -896,6 +911,7 @@ pub fn choose(pid: i32, index: usize) -> Option<Chosen> {
         known,
         unnamed: false,
         shared: false,
+        before: None,
     }));
     Some(Chosen(()))
 }
@@ -949,7 +965,10 @@ pub fn claim_chosen(pid: i32) {
         };
         choice.shared = false;
         if let Some((number, window)) = found {
-            (choice.number, choice.window, choice.known) = (number, window, known);
+            if choice.number != number {
+                choice.before = Some(std::mem::replace(&mut choice.window, window));
+            }
+            (choice.number, choice.known) = (number, known);
         }
     });
 }
@@ -1205,7 +1224,10 @@ fn front_window(app: &Cf) -> Option<Cf> {
         if let Some(new) = focused.as_ref().filter(|w| is_new(w)) {
             return Some(new.again());
         }
-        (choice.window.rect().is_some()).then(|| with_sheet(&choice.window))
+        let mut own = [Some(&choice.window), choice.before.as_ref()]
+            .into_iter()
+            .flatten();
+        own.find(|w| w.rect().is_some()).map(with_sheet)
     });
     match chosen {
         Some(window) => window,

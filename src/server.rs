@@ -659,13 +659,6 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     if window::is_chrome(&app.bundle) {
         ask_about_sites(ticket).await?;
     }
-    // The screen is still kept for this client, so it goes on there. Looked at before any
-    // question, as that gives the screen back.
-    let goes_on = {
-        let yes = told.screen.lock().unwrap_or_else(|e| e.into_inner());
-        let lasts = |yes: &Yes| yes.lasts(&app.bundle, ticket, lock::screen());
-        steps.is_some() && yes.as_ref().is_some_and(lasts)
-    };
     let allow_all = consent::allow_all();
     for app in std::iter::once(&app).chain(receivers.iter().map(|(_, app)| app)) {
         if !allow_all {
@@ -715,6 +708,13 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             }
         }
     }
+    // The screen is still kept for this client, so it goes on there. Any question until now
+    // has given it back.
+    let goes_on = {
+        let yes = told.screen.lock().unwrap_or_else(|e| e.into_inner());
+        let lasts = |yes: &Yes| yes.lasts(&app.bundle, ticket, lock::screen());
+        steps.is_some() && yes.as_ref().is_some_and(lasts)
+    };
     if front && !goes_on {
         let (ask, name) = (state.ask.clone(), app.name.clone());
         let work = move || allow_front(&ask, &name, Need::Sent, ticket, consent::allow_all());

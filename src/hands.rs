@@ -938,9 +938,9 @@ fn kinds(controls: &[Control]) -> Vec<(&str, &str)> {
     kinds.collect()
 }
 
-/// Whether pressing a control by its role would get around the question that its text
+/// Whether pressing a control by its role would get around the question that a text in it
 /// calls for. A pop-up button only opens, and what a field holds is no command.
-fn hides_risk(role: &str, name: &str, value: Option<&str>) -> bool {
+fn hides_risk(role: &str, name: &str, texts: impl FnOnce() -> Vec<String>) -> bool {
     const HARMLESS: [&str; 5] = [
         "PopUpButton",
         "MenuButton",
@@ -948,7 +948,18 @@ fn hides_risk(role: &str, name: &str, value: Option<&str>) -> bool {
         "TextField",
         "TextArea",
     ];
-    name.is_empty() && !HARMLESS.contains(&role) && value.is_some_and(policy::is_risky_name)
+    let has_none = name.is_empty() && !HARMLESS.contains(&role);
+    has_none && texts().iter().any(|t| policy::is_risky_name(t))
+}
+/// Before a control is pressed or clicked. The text is not told, as it may be private.
+fn no_hidden_risk(window: &Window, name: &str) -> Result<(), String> {
+    let Ok(control) = pick(&window.controls, name) else {
+        return Ok(());
+    };
+    if hides_risk(control.role, &control.name, || control.texts_inside()) && !consent::allow_all() {
+        return Err(format!("\"{name}\" has no name, but a text in it that needs the approval of the user, so it was not pressed. Press it by that text, which asks them."));
+    }
+    Ok(())
 }
 
 /// Exact name, ignoring case. `Name#2` picks the second of several.
@@ -1037,6 +1048,12 @@ fn locate(window: &Window, name: &str) -> Result<Rect, String> {
         return Err(format!("\"{name}\" is scrolled out of view."));
     }
     Ok(rect)
+}
+
+fn center_of(control: &Control, name: &str) -> Result<(f64, f64), String> {
+    let rect = control.rect();
+    let rect = rect.ok_or_else(|| format!("\"{name}\" has no position."))?;
+    Ok(rect.center())
 }
 
 /// Whether it is there, but scrolled out of view.
@@ -1203,11 +1220,16 @@ fn allowed(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+type Texts = Vec<(String, Option<Rect>)>;
 struct Hands<'a> {
     pid: i32,
     /// Only for Chrome: what the user has allowed there.
     web: Option<Rc<Web<'a>>>,
+    /// Where the window of `number` is, from which points are measured.
     rect: Rect,
+    number: Option<u32>,
+    /// The texts of the picture that the client has seen, and where the window was then.
+    pictured: Option<(Rect, Texts)>,
     /// The stop counter this call started with.
     ticket: u64,
     /// The window is in front and the screen reserved, so the real pointer and
@@ -1543,9 +1565,9 @@ impl<'a> Hands<'a> {
     }
 
     /// The user is asked, and this step and all that follow use the real pointer and
-    /// keyboard. Nothing may be held meanwhile, as they have to reach the question.
-    /// The answer is how far the window has moved.
-    fn take_front(&mut self, need: Need) -> Result<(f64, f64), String> {
+    /// keyboard. Nothing may be held meanwhile, as they have to reach the question. It
+    /// can stand open for long, so what the step is about has to be found again.
+    fn take_front(&mut self, need: Need) -> Result<(), String> {
         (self.front)(need)?;
         self.check()?;
         // It goes back to its place.
@@ -1562,18 +1584,32 @@ impl<'a> Hands<'a> {
             // Electron applications tell it only after their window was read.
             let _ = self.read_window();
         }
-        self.front()?;
-        let before = std::mem::replace(
-            &mut self.rect,
-            ax::window_rect(self.pid).ok_or("The window has no position.")?,
-        );
-        Ok((self.rect.x - before.x, self.rect.y - before.y))
+        // The user may have moved it, or it was moved for a glimpse.
+        let place = self.number.and_then(|number| ax::place_of(number, 0));
+        if let Some(place) = place {
+            self.rect = place.rect;
+        }
+        self.front().map(drop)
+    }
+    /// The window as it is now, read in the same way.
+    fn reread(&self, window: &Window) -> Result<Window, String> {
+        match window.seen {
+            true => self.settled(),
+            false => self.read_window(),
+        }
+    }
+    /// Whether a point is still on what the picture has shown there.
+    fn is_still_there(&self, point: [f64; 2]) -> bool {
+        self.pictured.as_ref().is_none_or(|(rect, texts)| {
+            let at = (rect.x + point[0], rect.y + point[1]);
+            !has_moved(self.pid, texts, at)
+        })
     }
     /// The same for a step that works only there. What it is about has been found.
     fn needs_front(&mut self, window: &mut Window, need: Need) -> Result<(), String> {
         if !self.real.get() {
             self.take_front(need)?;
-            *window = self.read_window()?;
+            *window = self.reread(window)?;
         }
         Ok(())
     }
@@ -1731,13 +1767,21 @@ impl<'a> Hands<'a> {
         mouse::borrow(spot.at(), false)
     }
 
-    fn click(&mut self, mut at: (f64, f64), count: i64, checked: bool) -> Result<(), String> {
+    /// `find` tells where. It is asked again, with `true`, once the window has come to the
+    /// front for the click.
+    fn click(
+        &mut self,
+        count: i64,
+        checked: bool,
+        mut find: impl FnMut(&Self, bool) -> Result<(f64, f64), String>,
+    ) -> Result<(), String> {
+        let mut at = find(self, false)?;
         if let Some(target) = self.behind()? {
             let Some(need) = self.click_behind(&target, at, count, checked)? else {
                 return Ok(());
             };
-            let (dx, dy) = self.take_front(need)?;
-            at = (at.0 + dx, at.1 + dy);
+            self.take_front(need)?;
+            at = find(self, true)?;
         }
         self.front()?;
         let aim = self.page_click(at, count)?;
@@ -1880,13 +1924,14 @@ impl<'a> Hands<'a> {
         }
     }
 
-    fn scroll(&mut self, mut at: (f64, f64), lines: i32) -> Result<(), String> {
+    fn scroll(&mut self, point: [f64; 2], lines: i32) -> Result<(), String> {
+        let mut at = self.point(point)?;
         if let Some(target) = self.behind()? {
             if self.scroll_behind(&target, at, lines)? {
                 return Ok(());
             }
-            let (dx, dy) = self.take_front(Need::Point)?;
-            at = (at.0 + dx, at.1 + dy);
+            self.take_front(Need::Point)?;
+            at = self.point(point)?;
         }
         self.front()?;
         let spot = self.page_point(at)?;
@@ -2306,12 +2351,17 @@ impl<'a> Hands<'a> {
         self.expect(window, name)?;
         let caption = locate_seen(window, name)?;
         let value = beside(window, caption);
-        let (x, y) = caption.center();
-        let at = match &value {
-            Some((_, rect)) => rect.center(),
-            None => (x + caption.w / 2.0 + 40.0, y),
-        };
-        self.click(at, 1, false)?;
+        self.click(1, false, |hands, again| {
+            if again {
+                *window = hands.reread(window)?;
+            }
+            let caption = locate_seen(window, name)?;
+            let (x, y) = caption.center();
+            Ok(match beside(window, caption) {
+                Some((_, rect)) => rect.center(),
+                None => (x + caption.w / 2.0 + 40.0, y),
+            })
+        })?;
         self.key("cmd+a")?;
         if text.is_empty() {
             self.key("backspace")?;
@@ -2367,8 +2417,7 @@ impl<'a> Hands<'a> {
         }
         field.request_focus();
         if !self.wait_for(|| field.is_focused(self.pid))? {
-            let at = field.rect().ok_or(format!("\"{name}\" has no position."))?;
-            self.click(at.center(), 1, true)?;
+            self.click(1, true, |_, _| center_of(field, name))?;
             if !self.wait_for(|| field.is_focused(self.pid))? {
                 return Err(format!(
                     "\"{name}\" did not take the focus. Nothing was typed."
@@ -2401,9 +2450,8 @@ impl<'a> Hands<'a> {
         let mut held = hold(self)?;
         field.request_focus();
         if !self.wait_for(|| field.is_focused(self.pid))? {
-            let at = field.rect().ok_or(format!("\"{name}\" has no position."))?;
             drop(held.take());
-            self.click(at.center(), 1, true)?;
+            self.click(1, true, |_, _| center_of(field, name))?;
             held = hold(self)?;
             if !self.wait_for(|| field.is_focused(self.pid))? {
                 return Err(format!(
@@ -2488,9 +2536,8 @@ impl<'a> Hands<'a> {
         field.request_focus();
         if !self.wait_for(|| field.is_focused(self.pid))? {
             if takes_direct(self.pid) {
-                let at = field.rect().ok_or(format!("\"{name}\" has no position."))?;
                 drop(_active.take());
-                self.click(at.center(), 1, true)?;
+                self.click(1, true, |_, _| center_of(field, name))?;
                 _active = self.hold_keys(target)?;
             }
             if !self.wait_for(|| field.is_focused(self.pid))? {
@@ -2719,6 +2766,33 @@ impl<'a> Hands<'a> {
             }
         }
         found
+    }
+
+    /// The same after a question to the user, which may have stood open for long.
+    fn found_again(&self, window: &mut Window, name: &str) -> Result<(f64, f64), String> {
+        *window = self.reread(window)?;
+        self.expect(window, name)?;
+        Ok(self.visible(window, name)?.center())
+    }
+
+    /// A click at a point or on something with a name.
+    fn click_place(
+        &mut self,
+        window: &mut Window,
+        place: &Place,
+        count: i64,
+    ) -> Result<(), String> {
+        self.click(count, false, |hands, again| match place {
+            Place::Point(p) if again && !hands.is_still_there(*p) => Err("What was at that point in the picture has moved or changed while the user was asked, so nothing was sent. Look again and give the point anew.".into()),
+            Place::Name(name) if again => hands.found_again(window, name),
+            _ => {
+                let at = hands.place(window, place)?;
+                if let Place::Name(name) = place {
+                    no_hidden_risk(window, name)?;
+                }
+                Ok(at)
+            }
+        })
     }
 
     fn place(&self, window: &mut Window, place: &Place) -> Result<(f64, f64), String> {
@@ -2957,8 +3031,11 @@ impl<'a> Hands<'a> {
                             continue;
                         }
                     }
-                    self.click(at, 1, false)
-                        .map_err(|e| format!("{e} {done}"))?;
+                    self.click(1, false, |hands, again| match again {
+                        true => hands.found_again(window, name),
+                        false => Ok(at),
+                    })
+                    .map_err(|e| format!("{e} {done}"))?;
                     continue;
                 }
                 Err(e) => return Err(format!("{e} {done}")),
@@ -2974,10 +3051,7 @@ impl<'a> Hands<'a> {
                 *window = self.settled()?;
                 continue;
             }
-            let text = control.value.as_deref();
-            if hides_risk(control.role, &control.name, text) {
-                allowed(text.unwrap_or_default()).map_err(|e| format!("{e} {done}"))?;
-            }
+            no_hidden_risk(window, name).map_err(|e| format!("{e} {done}"))?;
             self.show(control, true);
             let item = control.role == "MenuItem";
             self.page_free().map_err(|e| format!("{e} {done}"))?;
@@ -2994,7 +3068,11 @@ impl<'a> Hands<'a> {
                         .visible(window, name)
                         .map_err(|e| format!("{e} {done}"))?
                         .center();
-                    self.click(at, 1, true).map_err(|e| format!("{e} {done}"))?;
+                    self.click(1, true, |hands, again| match again {
+                        true => hands.found_again(window, name),
+                        false => Ok(at),
+                    })
+                    .map_err(|e| format!("{e} {done}"))?;
                 }
                 Err(code) => {
                     return Err(format!("\"{name}\" was pressed but the application did not confirm it ({code}). Look before repeating. {done}"))
@@ -3068,12 +3146,8 @@ impl<'a> Hands<'a> {
                 }
                 self.hover(at)
             }
-            Step::Click(place) => self
-                .place(window, place)
-                .and_then(|at| self.click(at, 1, false)),
-            Step::DoubleClick(place) => self
-                .place(window, place)
-                .and_then(|at| self.click(at, 2, false)),
+            Step::Click(place) => self.click_place(window, place, 1),
+            Step::DoubleClick(place) => self.click_place(window, place, 2),
             Step::Menu(path) => self.menu(path),
             Step::Drag(points) => {
                 let path = |hands: &Self, window: &mut Window| {
@@ -3091,19 +3165,17 @@ impl<'a> Hands<'a> {
             Step::DragTo(step) => self.drag_to(window, step),
             Step::TypeRing(ring) => ring.items.iter().enumerate().try_for_each(|(n, item)| {
                 let angle = std::f64::consts::TAU * n as f64 / ring.items.len() as f64;
-                let at = self.point([
+                let point = [
                     ring.center[0] + ring.radius * angle.sin(),
                     ring.center[1] - ring.radius * angle.cos(),
-                ])?;
-                self.click(at, 1, false)?;
+                ];
+                self.click(1, false, |hands, _| hands.point(point))?;
                 self.write(item)
             }),
             Step::Type(text) => self.write(text),
             Step::Key(combo) => self.key(combo),
             Step::Open => self.key("return"),
-            Step::Scroll([x, y, lines]) => self
-                .point([*x, *y])
-                .and_then(|at| self.scroll(at, lines.round() as i32)),
+            Step::Scroll([x, y, lines]) => self.scroll([*x, *y], lines.round() as i32),
             Step::WaitText(text) => self.wait_text(window, text),
             Step::Go(_) => Err(GO_NEEDS_TAB.into()),
             Step::WaitMs(n) => {
@@ -3180,6 +3252,9 @@ pub fn run(
         pid,
         web,
         rect: window.rect,
+        number: ax::window_number(pid),
+        // Points are taken from the picture the client has seen.
+        pictured: window.seen.then(|| (window.rect, window.texts.clone())),
         ticket,
         real,
         front,
@@ -3213,8 +3288,6 @@ pub fn run(
     let at_start: Vec<u32> = numbers().into_iter().map(|(n, _)| n).collect();
     let mut flashes = Flashes::default();
     let mut work = None;
-    // Points are taken from the picture the client has seen.
-    let pictured = window.seen.then(|| (window.rect, window.texts.clone()));
     let mut acted = false;
     let mut was_real = in_front;
     for (i, step) in steps.iter().enumerate() {
@@ -3225,9 +3298,8 @@ pub fn run(
         let begun = hands.begin(step);
         let may_go = begun.is_ok();
         let begun = begun.and_then(|b| hands.place_window(&mut window).map(|()| b));
-        if let (true, Some((rect, texts)), Some(p)) = (acted, &pictured, point_of(step)) {
-            let at = (rect.x + p[0], rect.y + p[1]);
-            if has_moved(pid, texts, at) {
+        if let (true, Some(p)) = (acted, point_of(step)) {
+            if !hands.is_still_there(p) {
                 let e = format!(
                     "Step {} of {} was not sent: what was at {p:?} in the picture has moved or changed since an earlier step, so the point may now be on something else. Look again and give the point anew.",
                     i + 1,
@@ -3241,7 +3313,9 @@ pub fn run(
         let passive = |s: &Step| matches!(s, Step::WaitMs(_) | Step::WaitText(_));
         let has_come = real.get() && !was_real;
         was_real = real.get();
-        let fresh = if i > 0 && !passive(step) && (quick || has_come) && may_go {
+        let fresh = if has_come && may_go {
+            hands.reread(&window).map(|w| window = w)
+        } else if i > 0 && !passive(step) && quick && may_go {
             ax::read_window(pid, READ_LIMIT, pages).map(|w| window = w)
         } else {
             Ok(())
@@ -3547,7 +3621,8 @@ mod tests {
 
     #[test]
     fn a_control_without_a_name_does_not_get_around_the_question() {
-        let risky = |role, name, value| hides_risk(role, name, Some(value));
+        let risky =
+            |role, name, text: &str| hides_risk(role, name, || vec!["1".into(), text.into()]);
         assert!(risky("Button", "", "Delete all"));
         assert!(!risky("Button", "", "Bold"));
         // Its name has been asked about, and these only open or take a text.
@@ -3633,6 +3708,8 @@ mod tests {
                 w: 100.0,
                 h: 100.0,
             },
+            number: None,
+            pictured: None,
             ticket: stop::count(),
             real: &Cell::new(false),
             front,
