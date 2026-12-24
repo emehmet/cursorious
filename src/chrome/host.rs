@@ -111,12 +111,12 @@ fn steps(turkish: bool) -> (&'static str, &'static str) {
     if turkish {
         (
             "Chrome’u üç adımda bağla",
-            "1. Chrome’un adres çubuğuna chrome://extensions yaz ve Return’e bas.\n2. Sağ üstteki “Geliştirici modu” anahtarını aç.\n3. Finder’da seçili duran “extension” klasörünü o sayfanın üstüne sürükleyip bırak.\n\nChrome bağlanınca bu pencere kendiliğinden kapanır ve Cursorious menüsünde “Chrome bağlantısını kaldır” yazar.",
+            "1. Chrome’un adres çubuğuna chrome://extensions yaz ve Return’e bas.\n2. Sağ üstteki “Geliştirici modu” anahtarını aç ve açık bırak. Kapatırsan Chrome eklentiyi de kapatır.\n3. İki pencereyi yan yana getir ve Finder’da seçili duran “extension” klasörünü o sayfanın üstüne sürükleyip bırak.\n\nChrome bağlanınca bu pencere kendiliğinden kapanır ve Cursorious menüsünde “Chrome bağlantısını kaldır” yazar.",
         )
     } else {
         (
             "Connect Chrome in three steps",
-            "1. Type chrome://extensions into the address bar of Chrome and press Return.\n2. Switch on “Developer mode” at the top right.\n3. Drag the folder “extension”, which is selected in the Finder, onto that page.\n\nOnce Chrome is connected, this window closes by itself and the Cursorious menu says “Disconnect Chrome”.",
+            "1. Type chrome://extensions into the address bar of Chrome and press Return.\n2. Switch on “Developer mode” at the top right and leave it on. Without it Chrome switches the extension off.\n3. Put both windows side by side and drag the folder “extension”, which is selected in the Finder, onto that page.\n\nOnce Chrome is connected, this window closes by itself and the Cursorious menu says “Disconnect Chrome”.",
         )
     }
 }
@@ -243,6 +243,12 @@ mod tests {
             let numbered = message.lines().filter(|l| l.starts_with(char::is_numeric));
             assert_eq!(numbered.count(), 3);
             assert!(message.contains("chrome://extensions") && message.contains("“extension”"));
+            // Chrome switches the extension off with that switch, and covers the Finder.
+            let (stays, beside) = match turkish {
+                true => ("açık bırak", "yan yana"),
+                false => ("leave it on", "side by side"),
+            };
+            assert!(message.contains(stays) && message.contains(beside));
             // It says what the menu shows afterwards.
             assert!(message.contains(title(true, turkish)));
             assert_ne!(title(true, turkish), title(false, turkish));

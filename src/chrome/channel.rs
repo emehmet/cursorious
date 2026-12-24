@@ -557,12 +557,14 @@ fn handle(
 /// Why this extension cannot be used, if so.
 fn refusal(hello: &Value) -> Option<String> {
     let theirs = hello["protocol"].as_u64().unwrap_or(0);
-    let side = match theirs.cmp(&PROTOCOL) {
+    let way = match theirs.cmp(&PROTOCOL) {
         std::cmp::Ordering::Equal => return None,
-        std::cmp::Ordering::Less => "the extension",
-        std::cmp::Ordering::Greater => "Cursorious",
+        std::cmp::Ordering::Less => "restart Chrome, which then loads the new one",
+        std::cmp::Ordering::Greater => "update Cursorious",
     };
-    Some(format!("Cursorious and its extension in Chrome do not fit together. Ask the user to update {side}."))
+    Some(format!(
+        "Cursorious and its extension in Chrome do not fit together. Ask the user to {way}."
+    ))
 }
 
 /// Ends the channel also when its reader fails.
@@ -1158,8 +1160,14 @@ pub mod tests {
         let place = Place::new();
         for (protocol, side) in [
             (json!(2), "Ask the user to update Cursorious."),
-            (json!(0), "Ask the user to update the extension."),
-            (json!(null), "Ask the user to update the extension."),
+            (
+                json!(0),
+                "Ask the user to restart Chrome, which then loads the new one.",
+            ),
+            (
+                json!(null),
+                "Ask the user to restart Chrome, which then loads the new one.",
+            ),
         ] {
             let mut chrome = place.chrome_with(json!({"event": "hello", "protocol": protocol}));
             let answer =

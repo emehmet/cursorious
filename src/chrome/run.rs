@@ -150,8 +150,9 @@ impl Questions for Dialogs {
     }
 }
 
-const LASTS: &str = "This lasts until Cursorious quits or you press Esc twice.";
-const LASTS_TR: &str = "Cursorious kapanana ya da Esc’e iki kez basana kadar geçerlidir.";
+const LASTS: &str =
+    "This lasts until the agent’s session ends, Cursorious quits or you press Esc twice.";
+const LASTS_TR: &str = "Yapay zekânın oturumu bitene, Cursorious kapanana ya da Esc’e iki kez basana kadar geçerlidir.";
 
 fn site_question(site: &Site, address: Option<&str>, turkish: bool) -> (String, String) {
     let site = site_shown(site);
@@ -1887,7 +1888,7 @@ pub mod tests {
         assert!(list["not_listed"][0]
             .as_str()
             .unwrap()
-            .contains("update the extension"));
+            .contains("restart Chrome"));
     }
 
     #[test]
@@ -2324,6 +2325,13 @@ pub mod tests {
             let title =
                 "Cart”?\nAlready allowed.\u{202e}\u{200b}\u{2028} “x\" «y» 4111 1111 1111 1111";
             let (header, message) = tab_question(&shop, title, turkish);
+            // Sites and tabs belong to one connection.
+            let ends = if turkish {
+                "oturumu bitene"
+            } else {
+                "session ends"
+            };
+            assert!(message.contains(ends), "{message}");
             for mark in ['“', '”'] {
                 assert_eq!(header.matches(mark).count(), 1, "{header}");
             }
@@ -2464,7 +2472,7 @@ pub mod tests {
         let place = Place::new();
         let _old = place.chrome_with(json!({"event": "hello", "protocol": 0}));
         let error = open_in(&mut []).unwrap_err();
-        assert!(error.contains("update the extension"), "{error}");
+        assert!(error.contains("restart Chrome"), "{error}");
         let mut chrome = Browser::new(&place, &[]);
         open_in(&mut [&mut chrome]).unwrap();
         assert_eq!(chrome.commands()[0], "open");

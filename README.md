@@ -91,25 +91,36 @@ name and stay open when it is done.
 named `extension`, and a dialog tells the three steps:
 
 1. Open `chrome://extensions` in Chrome.
-2. Switch on "Developer mode" at the top right.
-3. Drag the folder onto that page.
+2. Switch on "Developer mode" at the top right. It has to stay on, as Chrome switches the
+   extension off without it.
+3. Put both windows side by side and drag the folder onto that page.
 
-The menu then says "Disconnect Chrome", which undoes it. It needs Chrome 125 or later. After
-an update of Cursorious, restart Chrome once so that it loads the new extension.
+The menu then says "Disconnect Chrome". That ends the connection; to remove the extension
+too, use `chrome://extensions`. While Chrome is closed the menu says "Connect Chrome…"
+again, but there is nothing to set up anew. It needs Chrome 125 or later. After an update of
+Cursorious, restart Chrome once so that it loads the new extension.
+
+Every Chrome profile needs the three steps. If one is connected already, choose "Disconnect
+Chrome" and then "Connect Chrome…" to see the folder again. The first one comes back by
+itself within about half a minute, and the dialog closes then. The folder stays in view.
 
 **What you are asked:**
 
-- Once, until you stop it or Cursorious quits: whether the agent may use Chrome, then
-  each site before it is read or opened, and each tab of yours before the agent does
-  something in it. `mail.google.com` and `docs.google.com` are two sites. A frame of another
-  site inside a page is one of its own.
+- Once, until you stop it or Cursorious quits: whether agents may use Chrome. They then see
+  the names of the sites in all your open tabs.
+- Once for each session of an agent: each site before it is read or opened, and each tab of
+  yours before the agent does something in it. `mail.google.com` and `docs.google.com` are
+  two sites. A frame of another site inside a page is one of its own.
 - Every time: a risky press, right before it, and leaving the page in a tab of yours.
 - Always, also with "Allow everything, don't ask": a yes-or-no question of the page, and
   leaving a page with text that is not saved.
 
+No answer within 45 seconds is a no. The sites are also asked for when the agent uses the
+Chrome window without a tab.
+
 If "Allow everything" was on before version 1.2, you are asked once whether it includes the
-sites in Chrome. No answer within 45 seconds is a no. The sites are also asked for when the
-agent uses the Chrome window without a tab.
+sites in Chrome. A no switches the setting off, for all applications. Without an answer it
+stays as it is, but nothing is done in Chrome, and the next call asks again.
 
 **The bar in Chrome** that says "Cursorious started debugging this browser" is how Chrome
 shows that an extension works in a tab. It goes about eight seconds after the last call.
@@ -327,8 +338,9 @@ nothing else on your screen, and it is not saved to disk. Hiding keys and card
 numbers does not work in pictures.
 
 A picture of a tab in Chrome needs the same switch, but not Screen Recording, as Chrome
-takes it. There is none while a filled secret field or a frame of a site you have not
-allowed is in view.
+takes it. macOS asks for that permission all the same when you switch pictures on; for tabs
+alone you can refuse it. There is no picture while a filled secret field or a frame of a
+site you have not allowed is in view.
 
 With pictures on, an application that describes nothing at all, such as GnuCash,
 can be read as well: Cursorious recognizes the text in its window with Apple's
@@ -416,10 +428,17 @@ No notes were used in the benchmark runs above.
 - Editors that use `designMode` cannot be typed into in a tab.
 - Tabs work in Google Chrome only, not in Beta, Dev, Canary, Chromium or other browsers. A
   picture of a whole Chrome window needs macOS 14.2 or later.
-- Chrome lets a tab go when it shows a PDF, or when another extension puts a frame into the
-  page, as some password managers do. The agent is told.
+- Chrome lets a tab go when it shows a PDF, when another extension puts a frame into the
+  page, as some password managers do, or when the page opens another application in an
+  unusual way. The agent is told. A tab that Chrome has put to sleep is not woken.
+- A Chrome window that shows a PDF or file from your disk or a page of Chrome itself, such as
+  its settings, cannot be used. Nor can anything be dragged into or out of Chrome.
 - In a tab only you choose files and use sign-in windows. Calendars and similar pop-ups of
   Chrome are filled in by value, not pressed.
+- While a call runs in a tab, also while it asks you something, links that you click there
+  yourself open no new tab, unless you hold cmd. The page also believes that it is being
+  looked at, so a chat may mark messages as read. Until the tab is let go, pages that need
+  a service worker, such as some that work offline, may not load.
 - Nobody asks about unsaved text when you quit Chrome or close the agent's tab during a
   call, or when a page goes back to one that Chrome has kept.
 - "Back" in the agent's tab loads the page again.
@@ -428,8 +447,9 @@ No notes were used in the benchmark runs above.
 - Your questions show titles and addresses of tabs as they are, also when something private
   is in them. The agent sees a title once you have allowed the site.
 - In a tab, password fields, one-time codes and card fields are hidden, also where the page
-  repeats them. A secret that is split up or encoded is not recognised, nor one that you
-  type while a call only waits.
+  repeats them. Not recognised are a secret that is split up or encoded, one that you type
+  while a call only waits, one that the page takes out of its field before it shows it, and
+  a password that was already being shown when the agent came.
 - Without `tab`, through the window, only password fields are hidden, not one-time codes,
   card codes or a password that is being shown. The list Chrome shows after a download can
   stop the work until you close it, and a frame of another site that appears in the last
