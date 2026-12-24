@@ -20,6 +20,7 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
 };
 use objc2_vision::{VNImageRequestHandler, VNRecognizeTextRequest, VNRequestTextRecognitionLevel};
+use serde_json::{json, Value};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
@@ -54,6 +55,19 @@ pub struct Picture {
     pub data: String,
     /// Picture pixels per point of the window or page.
     pub scale: f64,
+}
+
+/// Puts it into the answer, or why there is none. `effect` shows the user that the
+/// agent has got one.
+pub fn put(result: &mut Value, picture: Result<Picture, String>, effect: impl FnOnce()) {
+    match picture {
+        Ok(picture) => {
+            effect();
+            result["image"] = json!(picture.data);
+            result["image_scale"] = json!(picture.scale);
+        }
+        Err(e) => result["image_error"] = json!(e),
+    }
 }
 
 /// `pages`: only these parts of the screen may be seen, and no other window.
@@ -391,6 +405,23 @@ mod tests {
     fn pictures_are_off_until_the_user_switches_them_on() {
         assert!(!enabled());
         assert!(take(1, stop::count(), None).is_err_and(|e| e == SWITCHED_OFF));
+    }
+
+    #[test]
+    fn only_a_picture_that_the_agent_gets_has_an_effect() {
+        let told = |picture| {
+            let (mut result, mut effects) = (json!({}), 0);
+            put(&mut result, picture, || effects += 1);
+            (result, effects)
+        };
+        let picture = Picture {
+            data: "iVBOR".into(),
+            scale: 0.5,
+        };
+        let answer = json!({"image": "iVBOR", "image_scale": 0.5});
+        assert_eq!(told(Ok(picture)), (answer, 1));
+        let refused = json!({"image_error": SWITCHED_OFF});
+        assert_eq!(told(Err(SWITCHED_OFF.into())), (refused, 0));
     }
 
     /// A picture whose every pixel tells where it is.

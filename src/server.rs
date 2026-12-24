@@ -749,13 +749,8 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             }?;
             if with_image {
                 // The steps have already run, so a missing picture is no failure.
-                match hands::picture(pid, ticket, pages) {
-                    Ok(picture) => {
-                        result["image"] = json!(picture.data);
-                        result["image_scale"] = json!(picture.scale);
-                    }
-                    Err(e) => result["image_error"] = json!(e),
-                }
+                let picture = hands::picture(pid, ticket, pages);
+                image::put(&mut result, picture, || show::taken(pid));
             }
             Ok(result)
         })

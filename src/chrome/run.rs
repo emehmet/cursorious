@@ -992,13 +992,8 @@ impl<'a> Run<'a> {
         });
         self.sure()?;
         let mut result = self.report(page);
-        match picture {
-            None => {}
-            Some(Ok(picture)) => {
-                result["image"] = json!(picture.data);
-                result["image_scale"] = json!(picture.scale);
-            }
-            Some(Err(e)) => result["image_error"] = json!(e),
+        if let Some(picture) = picture {
+            image::put(&mut result, picture, || lock::taken(self.ticket));
         }
         Ok(result)
     }
@@ -1695,6 +1690,8 @@ pub mod tests {
         pub user: User<'a>,
         pub is_last: bool,
         pub image: Option<bool>,
+        /// How often the user was shown that a picture was taken.
+        pub shown: u32,
     }
     impl<'a> Client<'a> {
         pub fn new(says: impl FnMut(&str) -> bool + Send + 'a) -> Self {
@@ -1705,6 +1702,7 @@ pub mod tests {
                 user: User::new(says),
                 is_last: false,
                 image: None,
+                shown: 0,
             }
         }
         pub fn that_may(address: &str) -> Self {
@@ -1726,12 +1724,18 @@ pub mod tests {
                 image: self.image,
                 last: self.is_last,
             };
-            let Client { allowed, user, .. } = self;
-            during(
-                &mut [browser],
-                || call(allowed, user, "Claude", &args),
-                extra,
-            )
+            let Client {
+                allowed,
+                user,
+                shown,
+                ..
+            } = self;
+            let work = || {
+                let result = call(allowed, user, "Claude", &args);
+                *shown += lock::tests::TOLD.take();
+                result
+            };
+            during(&mut [browser], work, extra)
         }
         pub fn look(&mut self, browser: &mut Browser, tab: i64) -> Result<Value, String> {
             let target = Target::Number(browser.number(tab));
@@ -1893,6 +1897,17 @@ pub mod tests {
             json!("https://frame.example"),
         ];
         assert_eq!(sites, wanted.iter().collect());
+    }
+    #[test]
+    fn only_a_picture_of_the_tab_that_was_got_is_shown_to_the_user() {
+        let mut client = Client::new(|question| panic!("{question}"));
+        let mut shown = |is_on, shot| {
+            pictured(&mut client, is_on, shot);
+            std::mem::take(&mut client.shown)
+        };
+        assert_eq!(shown(true, json!({"ok": {"png": PNG}})), 1);
+        assert_eq!(shown(true, json!({"error": "secret"})), 0);
+        assert_eq!(shown(false, json!({"ok": {"png": PNG}})), 0);
     }
     #[test]
     fn a_picture_needs_the_switch() {

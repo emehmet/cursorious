@@ -15,7 +15,7 @@ use crate::{
     cover::{self, Found},
     direct, mouse,
     owners::{self, Owner},
-    show, stop,
+    server, show, stop,
     tap::{self, Ref, ESCAPE, KEY_DOWN},
     turkish,
 };
@@ -26,7 +26,7 @@ use objc2_core_graphics::CGColor;
 use objc2_foundation::{ns_string, NSArray, NSNumber};
 use objc2_quartz_core::{kCAFillModeForwards, CAKeyframeAnimation, CALayer, CAMediaTiming};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst},
@@ -41,6 +41,9 @@ const COMMAND: u64 = 0x10_0000;
 /// The agent thinks between two calls. The screen stays its own meanwhile.
 const LINGER: Duration = Duration::from_secs(8);
 const WARNING: Duration = Duration::from_millis(3500);
+/// How long the sign shows the camera, and how long a sign only for that stands.
+const CAMERA: Duration = Duration::from_millis(1000);
+const SMALL: Duration = Duration::from_millis(1500);
 
 // ------------------------------------------------------------------ the lock
 
@@ -282,6 +285,8 @@ pub fn release() {
     let _state = guard(&STATE);
     free(FRONT);
     free(TAB);
+    // The small sign goes too, which keeps nothing.
+    show::on_main(renew);
 }
 /// Nobody could click the answer to a question otherwise. The sign for a tab holds
 /// nothing back, and the call goes on after the answer.
@@ -508,7 +513,7 @@ fn listen(ready: &Sender<bool>) {
 /// One for each screen.
 struct Sign {
     panel: Retained<show::Panel>,
-    pill: Retained<CALayer>,
+    pill: Pill,
     /// Only where something can be held back.
     bubble: Option<Retained<CALayer>>,
 }
@@ -517,6 +522,8 @@ thread_local! {
     static SIGNS: RefCell<Vec<Sign>> = const { RefCell::new(Vec::new()) };
     /// What they say.
     static TITLE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// When the last picture of a tab was taken, and the call that it was for.
+    static TAKEN: Cell<Option<(Instant, u64)>> = const { Cell::new(None) };
 }
 /// The newest warning. An older one must not hide it.
 static WARNINGS: AtomicU64 = AtomicU64::new(0);
@@ -591,25 +598,142 @@ fn texts(kept: &Kept, who: &str, turkish: bool) -> (String, Option<String>) {
     (title, Some(warning))
 }
 
-/// Makes the sign say what is kept now. There is one for all: what is held back
-/// from the user comes first, as they may want to know why.
-fn renew(mtm: MainThreadMarker) {
-    let now = guard(&KEPT).iter().flatten().next().cloned();
-    let Some((kept, who)) = now else {
-        return vanish();
-    };
-    // Another window of the same application needs no new sign.
-    let title = texts(&kept, &who, turkish()).0;
-    if TITLE.with(|t| t.borrow().as_ref() != Some(&title)) {
-        appear(mtm, &kept, &who);
-        TITLE.with(|t| *t.borrow_mut() = Some(title));
+fn small_title(turkish: bool) -> &'static str {
+    match turkish {
+        true => "Sekmenin resmi alındı",
+        false => "Picture of the tab taken",
     }
 }
 
-fn appear(mtm: MainThreadMarker, kept: &Kept, who: &str) {
-    const HEIGHT: f64 = 56.0;
-    let is_screen = *kept == Kept::Screen;
-    let (title, warning) = texts(kept, who, turkish());
+/// The agent has got a picture of its tab. That tab is behind the one of the user, so
+/// nothing is drawn over the page, and the sign says it.
+pub fn taken(ticket: u64) {
+    #[cfg(test)]
+    tests::TOLD.set(tests::TOLD.get() + 1);
+    // Tests show nothing on the screen of whoever runs them.
+    if cfg!(test) || server::answers().is_some() || !show::may_flash(stop::count() != ticket) {
+        return;
+    }
+    let at = Instant::now();
+    show::on_main(move |mtm| {
+        TAKEN.set(Some((at, ticket)));
+        renew(mtm);
+        SIGNS.with(|signs| signs.borrow().iter().for_each(|sign| sign.pill.snap()));
+    });
+    spawn(move || {
+        std::thread::sleep(SMALL);
+        show::on_main(renew);
+    });
+}
+/// Whether the small sign for this picture still stands. A stop ends it.
+fn is_fresh((at, ticket): (Instant, u64), now: Instant, count: u64) -> bool {
+    count == ticket && now.duration_since(at) < SMALL
+}
+
+/// Makes the sign say what is kept now. There is one for all: what is held back
+/// from the user comes first, as they may want to know why. A picture of a tab has a
+/// small one where no other stands.
+fn renew(mtm: MainThreadMarker) {
+    let now = guard(&KEPT).iter().flatten().next().cloned();
+    let taken = TAKEN.get();
+    let taken = taken.filter(|taken| is_fresh(*taken, Instant::now(), stop::count()));
+    let title = match (&now, taken) {
+        (Some((kept, who)), _) => texts(kept, who, turkish()).0,
+        (None, Some(_)) => small_title(turkish()).into(),
+        (None, None) => return vanish(),
+    };
+    // Another window of the same application needs no new sign.
+    if TITLE.with(|t| t.borrow().as_ref() == Some(&title)) {
+        return;
+    }
+    appear(mtm, &title, now.as_ref());
+    TITLE.with(|t| *t.borrow_mut() = Some(title));
+    // The other sign may have gone in the middle of the light, with a last call.
+    if now.is_none() && taken.is_some_and(|(at, _)| at.elapsed() < show::FLASH) {
+        SIGNS.with(|signs| signs.borrow().iter().for_each(|sign| sign.pill.snap()));
+    }
+}
+
+const HEIGHT: f64 = 56.0;
+
+/// The body of a sign.
+struct Pill {
+    body: Retained<CALayer>,
+    /// Gives its place to the camera for a moment. The small sign has only that.
+    logo: Option<Retained<CALayer>>,
+    camera: Retained<CALayer>,
+    white: Retained<CALayer>,
+    width: f64,
+    /// Where the button begins, if it has one. It ends 10 points before the edge.
+    button: Option<f64>,
+}
+impl Pill {
+    fn new(title: &str, button: Option<&str>) -> Self {
+        let dark = show::color(0.09, 0.1, 0.13, 0.95);
+        let body = surface(&dark, HEIGHT / 2.0);
+        let middle = CGPoint::new(16.0 + 20.0, HEIGHT / 2.0);
+        let logo = button.map(|_| logo());
+        if let Some(logo) = &logo {
+            logo.setPosition(middle);
+            body.addSublayer(logo);
+        }
+        let camera = show::camera(&show::color(1.0, 0.42, 0.1, 1.0), &dark);
+        camera.setPosition(middle);
+        camera.setOpacity(if logo.is_some() { 0.0 } else { 1.0 });
+        body.addSublayer(&camera);
+        let (text, size) = show::label(title, 14.0, true);
+        let upper = (HEIGHT - size.height) / 2.0;
+        text.setFrame(show::rect(68.0, upper, size.width, size.height));
+        body.addSublayer(&text);
+        let mut width = 68.0 + size.width + 24.0;
+        let button = button.map(|title| {
+            let (stop, size) = show::label(title, 13.0, true);
+            let left = width - 6.0;
+            let wide = size.width + 46.0;
+            width = left + wide + 10.0;
+            let button = CALayer::layer();
+            button.setBackgroundColor(Some(&show::color(0.86, 0.16, 0.14, 1.0)));
+            button.setCornerRadius(18.0);
+            button.setFrame(show::rect(left, 10.0, wide, 36.0));
+            let square = CALayer::layer();
+            square.setBackgroundColor(Some(&show::color(1.0, 1.0, 1.0, 1.0)));
+            square.setCornerRadius(2.0);
+            square.setFrame(show::rect(14.0, 13.0, 10.0, 10.0));
+            button.addSublayer(&square);
+            let upper = (36.0 - size.height) / 2.0;
+            stop.setFrame(show::rect(32.0, upper, size.width, size.height));
+            button.addSublayer(&stop);
+            body.addSublayer(&button);
+            left
+        });
+        let white = show::white(HEIGHT / 2.0);
+        white.setFrame(show::rect(0.0, 0.0, width, HEIGHT));
+        body.addSublayer(&white);
+        Self {
+            body,
+            logo,
+            camera,
+            white,
+            width,
+            button,
+        }
+    }
+    /// A picture was taken.
+    fn snap(&self) {
+        show::light(&self.white);
+        if let Some(logo) = &self.logo {
+            let moments = |from, to| [(0.0, from), (0.85, from), (1.0, to)];
+            show::play(logo, "opacity", CAMERA, &moments(0.0, 1.0));
+            show::play(&self.camera, "opacity", CAMERA, &moments(1.0, 0.0));
+        }
+    }
+}
+
+/// `of`: what is kept and who has it. The small sign keeps nothing.
+fn appear(mtm: MainThreadMarker, title: &str, of: Option<&(Kept, String)>) {
+    let kept = of.map(|(kept, _)| kept);
+    let is_screen = kept == Some(&Kept::Screen);
+    let warning = of.and_then(|(kept, who)| texts(kept, who, turkish()).1);
     let (button_title, way_out) = if turkish() {
         (
             "Durdur",
@@ -639,10 +763,8 @@ fn appear(mtm: MainThreadMarker, kept: &Kept, who: &str) {
             root.setBackgroundColor(Some(&show::color(0.0, 0.0, 0.0, 0.14)));
         }
 
-        let (text, text_size) = show::label(&title, 14.0, true);
-        let (stop, stop_size) = show::label(button_title, 13.0, true);
-        let button_width = stop_size.width + 46.0;
-        let width = 16.0 + 40.0 + 12.0 + text_size.width + 18.0 + button_width + 10.0;
+        let pill = Pill::new(title, of.map(|_| button_title));
+        let width = pill.width;
         // Above the Dock.
         let bottom = usable.origin.y - full.origin.y + 22.0;
         let left = match is_screen {
@@ -650,37 +772,8 @@ fn appear(mtm: MainThreadMarker, kept: &Kept, who: &str) {
             false => full.size.width - width - 22.0,
         };
         let upper = full.size.height - bottom - HEIGHT;
-        let pill = surface(&show::color(0.09, 0.1, 0.13, 0.95), HEIGHT / 2.0);
-        pill.setFrame(show::rect(left, upper, width, HEIGHT));
-        let logo = logo();
-        logo.setPosition(CGPoint::new(16.0 + 20.0, HEIGHT / 2.0));
-        pill.addSublayer(&logo);
-        text.setFrame(show::rect(
-            68.0,
-            (HEIGHT - text_size.height) / 2.0,
-            text_size.width,
-            text_size.height,
-        ));
-        pill.addSublayer(&text);
-        let button = CALayer::layer();
-        button.setBackgroundColor(Some(&show::color(0.86, 0.16, 0.14, 1.0)));
-        button.setCornerRadius(18.0);
-        let button_left = width - 10.0 - button_width;
-        button.setFrame(show::rect(button_left, 10.0, button_width, 36.0));
-        let square = CALayer::layer();
-        square.setBackgroundColor(Some(&show::color(1.0, 1.0, 1.0, 1.0)));
-        square.setCornerRadius(2.0);
-        square.setFrame(show::rect(14.0, 13.0, 10.0, 10.0));
-        button.addSublayer(&square);
-        stop.setFrame(show::rect(
-            32.0,
-            (36.0 - stop_size.height) / 2.0,
-            stop_size.width,
-            stop_size.height,
-        ));
-        button.addSublayer(&stop);
-        pill.addSublayer(&button);
-        root.addSublayer(&pill);
+        pill.body.setFrame(show::rect(left, upper, width, HEIGHT));
+        root.addSublayer(&pill.body);
 
         let bubble = warning.as_ref().map(|warning| {
             let (first, first_size) = show::label(warning, 14.0, true);
@@ -705,13 +798,12 @@ fn appear(mtm: MainThreadMarker, kept: &Kept, who: &str) {
         });
 
         // Events count from the top of the first screen.
-        let (x, y) = (
-            full.origin.x + left + button_left,
-            top - full.origin.y - full.size.height + upper + 10.0,
-        );
-        buttons.push([x, y, x + button_width, y + 36.0]);
-        if matches!(kept, Kept::Window(_)) {
-            let (x, y) = (x - button_left, y - 10.0);
+        let x = full.origin.x + left;
+        let y = top - full.origin.y - full.size.height + upper;
+        if let Some(button) = pill.button {
+            buttons.push([x + button, y + 10.0, x + width - 10.0, y + 46.0]);
+        }
+        if matches!(kept, Some(Kept::Window(_))) {
             places.push([x, y, x + width, y + HEIGHT]);
         }
         panel.orderFrontRegardless();
@@ -759,7 +851,7 @@ fn warn() {
             unsafe { shake.setValues(Some(&NSArray::from_slice(&values))) };
             shake.setDuration(0.38);
             shake.setFillMode(unsafe { kCAFillModeForwards });
-            sign.pill.addAnimation_forKey(&shake, Some(key));
+            sign.pill.body.addAnimation_forKey(&shake, Some(key));
         }
     });
     spawn(move || {
@@ -777,8 +869,12 @@ fn warn() {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    thread_local! {
+        /// How often this thread has told of a picture.
+        pub static TOLD: Cell<u32> = const { Cell::new(0) };
+    }
     use objc2_core_foundation::CFRetained;
     use objc2_core_graphics::{
         CGEvent, CGEventField, CGEventType, CGMouseButton, CGScrollEventUnit,
@@ -899,6 +995,14 @@ mod tests {
             title("Claude is working: https://shop.example")
         );
         assert!(texts(document(), false).1.is_some());
+    }
+    #[test]
+    fn the_small_sign_goes_by_itself_and_with_a_stop() {
+        let at = Instant::now();
+        let after = |ms| at + Duration::from_millis(ms);
+        assert!(is_fresh((at, 4), at, 4) && is_fresh((at, 4), after(1499), 4));
+        assert!(!is_fresh((at, 4), after(1500), 4));
+        assert!(!is_fresh((at, 4), after(10), 5), "stopped");
     }
     #[test]
     fn a_place_ends_before_its_edge() {

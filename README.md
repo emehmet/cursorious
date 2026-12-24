@@ -74,7 +74,9 @@ behind yours. Yours stays on top.
 
 A frame marks the window the agent is using, and a second pointer with the name
 of the agent glides to what it presses. Both are only a drawing: they take no
-clicks and no keyboard. The drawing disappears about four seconds after the last call, or at once
+clicks and no keyboard. When the agent gets a picture, its window lights up once, as from
+a camera, and for a tab in Chrome only the sign in the corner does and shows a small camera.
+The drawing disappears about four seconds after the last call, or at once
 when you press Esc twice. "Show its window and pointer" in the menu turns it off.
 
 No step waits for the drawing. Filling a form took 663 ms without it and 666 ms
