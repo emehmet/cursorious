@@ -1,0 +1,26 @@
+<!doctype html><title>Past</title><p id="out">-</p>
+<form><label>Key <input type="password" value="hunter22secret"></label></form>
+<button id="go">Weiter</button> <textarea id="text" aria-label="Text"></textarea>
+<div id="open"></div><div id="closed"></div>
+<script>
+  const say = text => (document.getElementById('out').textContent = text);
+  const other = `http://localhost:${location.port}/other.html`;
+  // Kept before the guard comes, in a page that is older.
+  const kept = window.open;
+  const link = (query, more) => Object.assign(document.createElement('a'), { href: `${other}?${query}`, ...more });
+  /** What a click of a script does, wherever its link is. */
+  const click = (on, init) => on.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init }));
+  /** This keeps the guard from hearing how the click ends. */
+  const past = query => {
+    const one = link(query, { target: '_blank', onclick: e => Event.prototype.stopImmediatePropagation.call(e) });
+    document.body.append(one);
+    one.click();
+    one.remove();
+  };
+  document.getElementById('open').attachShadow({ mode: 'open' }).innerHTML =
+    `<form target="_blank" action="${other}"><input name="q" value="1" aria-label="Query"><button>Send</button></form>`;
+  document.getElementById('closed').attachShadow({ mode: 'closed' }).innerHTML = `<a target="_blank" href="${other}?closed">Manual</a>`;
+  document.getElementById('go').onclick = () => window.act();
+  addEventListener('beforeunload', e => document.getElementById('text').value && e.preventDefault());
+  if (location.search === '?ready') localStorage.ready = Date.now();
+</script>

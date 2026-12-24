@@ -1,0 +1,15 @@
+<!doctype html><title>Named</title>
+<button id="around">Around <iframe width="200" height="60"></iframe></button>
+<a href="#x">Link <iframe width="200" height="60"></iframe></a>
+<div id="label"><iframe width="200" height="60"></iframe> beside</div>
+<button aria-labelledby="label">1</button>
+<input aria-labelledby="own" value="v"><iframe id="own" width="200" height="60"></iframe>
+<button aria-label="Plain" aria-describedby="label">2</button>
+<label>Field <input><iframe width="200" height="60"></iframe></label>
+<table><caption><iframe width="200" height="60"></iframe></caption><tr><td>x</td></tr></table>
+<fieldset><legend><iframe width="200" height="60"></iframe></legend></fieldset>
+<h2>Heading <iframe width="200" height="60"></iframe></h2>
+<div role="option" tabindex="0"><iframe width="200" height="60"></iframe></div>
+<script>
+  for (const frame of document.querySelectorAll('iframe')) frame.src = `http://${location.search.slice(1)}:${location.port}/pay.html`;
+</script>

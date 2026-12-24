@@ -1,0 +1,9 @@
+<!doctype html><title>Drawn</title>
+<div id="f" tabindex="0" style="width:200px;height:30px"></div>
+<script>
+  // An editor that draws its text itself, and tells the page around it what it gets.
+  const f = document.getElementById('f');
+  f.editContext = new EditContext();
+  f.editContext.addEventListener('textupdate', () => parent.postMessage('textupdate', '*'));
+  f.focus();
+</script>

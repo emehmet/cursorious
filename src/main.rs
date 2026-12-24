@@ -3,6 +3,7 @@
 compile_error!("Cursorious runs on macOS only.");
 
 mod ax;
+mod chrome;
 mod consent;
 mod cover;
 mod cursor;
@@ -17,6 +18,7 @@ mod mouse;
 mod notes;
 mod owners;
 mod policy;
+mod presence;
 mod server;
 mod show;
 mod stop;
@@ -26,9 +28,10 @@ use objc2::{
     define_class, msg_send, rc::Retained, runtime::AnyObject, sel, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSImage, NSMenu,
-    NSMenuItem, NSStatusBar,
+    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSEventType, NSImage, NSMenu, NSMenuItem, NSStatusBar,
 };
+use objc2_core_graphics::{CGEvent, CGEventField};
 use objc2_foundation::{ns_string, NSActivityOptions, NSLocale, NSObject, NSProcessInfo, NSString};
 use std::{ptr::NonNull, sync::OnceLock};
 
@@ -67,6 +70,10 @@ define_class!(
         fn toggle_show(&self, _sender: Option<&AnyObject>) {
             show::toggle();
         }
+        #[unsafe(method(toggleChrome:))]
+        fn toggle_chrome(&self, _sender: Option<&AnyObject>) {
+            chrome::host::toggle();
+        }
         #[unsafe(method(editNotes:))]
         fn edit_notes(&self, _sender: Option<&AnyObject>) {
             std::thread::spawn(notes::edit);
@@ -83,6 +90,10 @@ define_class!(
             if item.action() == Some(sel!(toggleShow:)) {
                 item.setState(show::enabled() as isize);
             }
+            if item.action() == Some(sel!(toggleChrome:)) {
+                let title = chrome::host::title(chrome::host::is_connected(), turkish());
+                item.setTitle(&NSString::from_str(title));
+            }
             true
         }
     }
@@ -94,31 +105,65 @@ impl Menu {
     }
 }
 
-/// Listens for Escape without taking it from the application in front.
+/// Whether the agent has clicked or typed this, not the user.
+fn is_own(event: &NSEvent) -> bool {
+    let sender = CGEventField::EventSourceUnixProcessID;
+    event.CGEvent().is_some_and(|e| {
+        CGEvent::integer_value_field(Some(&e), sender) == i64::from(std::process::id())
+    })
+}
+
+/// Listens for Escape, and for when the user types or clicks, without taking
+/// anything from the application in front.
 fn watch_escape() {
     const ESCAPE: u16 = 53;
     let handler = block2::RcBlock::new(|event: NonNull<NSEvent>| {
         let event = unsafe { event.as_ref() };
-        if event.keyCode() == ESCAPE && !event.isARepeat() && stop::escape_pressed() {
+        let is_key = event.r#type() == NSEventType::KeyDown;
+        let leads_away = NSEventModifierFlags::Command | NSEventModifierFlags::Control;
+        if !is_own(event) {
+            presence::seen(!is_key || event.modifierFlags().intersects(leads_away));
+        }
+        // AppKit raises an exception when a click is asked for its key.
+        if is_key && event.keyCode() == ESCAPE && !event.isARepeat() && stop::escape_pressed() {
             eprintln!("Stopped with a double Escape.");
         }
     });
-    let monitor =
-        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &handler);
+    let kinds = NSEventMask::KeyDown
+        | NSEventMask::LeftMouseDown
+        | NSEventMask::RightMouseDown
+        | NSEventMask::OtherMouseDown;
+    let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(kinds, &handler);
     // It lives as long as the application.
     std::mem::forget(monitor);
 }
 
+fn serve() {
+    let result = tokio::runtime::Runtime::new().and_then(|rt| rt.block_on(server::serve()));
+    eprintln!("The server stopped: {result:?}");
+    std::process::exit(1);
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
+        Some(arg) if chrome::bridge::is_ours(arg) => std::process::exit(chrome::bridge::run()),
         Some("--mcp") => std::process::exit(server::bridge()),
         Some("--version") => return println!("cursorious {}", env!("CARGO_PKG_VERSION")),
         _ => {}
+    }
+    // Steps in a window need the main thread, and show the sign for the user.
+    let is_test = server::answers().is_some();
+    if is_test && !std::env::args().any(|arg| arg == "--windows") {
+        return serve();
     }
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     keys::learn_layout();
+    if is_test {
+        std::thread::spawn(serve);
+        return app.run();
+    }
     let trusted = ax::ask_for_permission();
     eprintln!(
         "Cursorious {} started, accessibility: {trusted}",
@@ -174,6 +219,10 @@ fn main() {
     let show_item = item(show_title, sel!(toggleShow:));
     unsafe { show_item.setTarget(Some(&target)) };
     menu.addItem(&show_item);
+    // It says what it does right before the menu opens.
+    let chrome_item = item(chrome::host::title(false, turkish()), sel!(toggleChrome:));
+    unsafe { chrome_item.setTarget(Some(&target)) };
+    menu.addItem(&chrome_item);
     let notes_item = item(notes_title, sel!(editNotes:));
     unsafe { notes_item.setTarget(Some(&target)) };
     menu.addItem(&notes_item);
@@ -192,11 +241,7 @@ fn main() {
     }
     status.setMenu(Some(&menu));
 
-    std::thread::spawn(|| {
-        let result = tokio::runtime::Runtime::new().and_then(|rt| rt.block_on(server::serve()));
-        eprintln!("The server stopped: {result:?}");
-        std::process::exit(1);
-    });
+    std::thread::spawn(serve);
     app.run();
     drop((status, target, awake));
 }

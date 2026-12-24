@@ -1,0 +1,13 @@
+<!doctype html><title>Drafts</title>
+<iframe id="near" src="/unsaved.html?half"></iframe>
+<iframe id="far"></iframe>
+<script>
+  const at = id => document.getElementById(id);
+  at('far').src = `http://localhost:${location.port}/unsaved.html?half`;
+  // What the text in a frame is, or null when another page is there.
+  const text = id => new Promise(done => {
+    onmessage = e => done(e.data);
+    setTimeout(done, 300, null);
+    at(id).contentWindow.postMessage('text', '*');
+  });
+</script>

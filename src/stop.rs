@@ -12,6 +12,11 @@ const DOUBLE_MS: u64 = 850;
 /// Calls are short, so the user often reacts just after one has ended.
 const WINDOW_MS: u64 = 30_000;
 
+/// The counter is one for all. Tests that stop, or that a stop would disturb,
+/// hold this.
+#[cfg(test)]
+pub static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 static STOPS: AtomicU64 = AtomicU64::new(0);
 static LAST_USE: AtomicU64 = AtomicU64::new(0);
 static LAST_ESCAPE: AtomicU64 = AtomicU64::new(0);
@@ -21,7 +26,8 @@ static LAST_STOP: AtomicU64 = AtomicU64::new(0);
 /// An agent that was thinking when the user stopped it learns it this long.
 const NEWS_MS: u64 = 60_000;
 
-fn now() -> u64 {
+/// Milliseconds since the start, never 0.
+pub fn now() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
@@ -38,6 +44,7 @@ pub fn stop() {
     crate::show::stop();
     crate::lock::release();
     LAST_USE.store(0, SeqCst);
+    crate::chrome::stop();
 }
 pub fn keep_awake() {
     LAST_USE.store(now(), SeqCst);

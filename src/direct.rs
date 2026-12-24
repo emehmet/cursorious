@@ -362,7 +362,14 @@ impl Target {
 
     /// `gtk` drops clicks into a window that the pointer has not come to, so it
     /// is told that the pointer is there.
-    pub fn click(&self, at: (f64, f64), count: i64, gtk: bool) -> Result<(), String> {
+    /// `go_on` comes right before every press, as getting there takes 150 ms.
+    pub fn click(
+        &self,
+        at: (f64, f64),
+        count: i64,
+        gtk: bool,
+        go_on: impl Fn(i64) -> Result<(), String>,
+    ) -> Result<(), String> {
         let _active = self.activate(false)?;
         let gesture = self.prime(at)?;
         if gtk {
@@ -370,13 +377,11 @@ impl Target {
             self.mouse(MOVED, at, 0, 2, gesture)?;
             pause(15);
         }
-        for n in 1..=count {
-            self.mouse(DOWN, at, n, 3, gesture)?;
-            pause(12);
-            self.mouse(UP, at, n, 3, gesture)?;
-            pause(if n < count { 80 } else { 40 });
-        }
-        Ok(())
+        let send = |is_down, n| {
+            let kind = if is_down { DOWN } else { UP };
+            self.mouse(kind, at, n, 3, gesture)
+        };
+        presses(count, go_on, send, |n| if n < count { 80 } else { 40 })
     }
 
     pub fn scroll(&self, at: (f64, f64), lines: i32) -> Result<(), String> {
@@ -453,9 +458,47 @@ impl Target {
     }
 }
 
+/// Presses and releases a button. `go_on` comes right before every press and gets its
+/// number, `rest` is how long to wait after that one.
+pub fn presses(
+    count: i64,
+    mut go_on: impl FnMut(i64) -> Result<(), String>,
+    send: impl Fn(bool, i64) -> Result<(), String>,
+    rest: impl Fn(i64) -> u64,
+) -> Result<(), String> {
+    for n in 1..=count {
+        go_on(n)?;
+        send(true, n)?;
+        pause(12);
+        send(false, n)?;
+        pause(rest(n));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn right_before_every_press_it_is_decided_once_more() {
+        let sent = std::cell::RefCell::new(vec![]);
+        let send = |is_down, n| {
+            sent.borrow_mut().push((is_down, n));
+            Ok(())
+        };
+        // The first press opens a frame of another site there.
+        let go_on = |n| match sent.borrow().is_empty() {
+            true => Ok(()),
+            false => Err(format!("a frame before press {n}")),
+        };
+        let error = presses(2, go_on, send, |_| 0).unwrap_err();
+        assert_eq!(error, "a frame before press 2");
+        assert_eq!(sent.take(), [(true, 1), (false, 1)]);
+        assert!(presses(2, |_| Err("a frame".into()), send, |_| 0).is_err());
+        assert_eq!(sent.take(), []);
+        presses(2, |_| Ok(()), send, |_| 0).unwrap();
+        assert_eq!(sent.take(), [(true, 1), (false, 1), (true, 2), (false, 2)]);
+    }
     #[test]
     fn a_window_that_does_not_exist_is_on_no_desktop() {
         assert!(!is_on_a_desktop(u32::MAX));

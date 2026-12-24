@@ -1,0 +1,45 @@
+<!doctype html><title>Wants</title><p id="out">-</p>
+<form><label>Key <input type="password" value="hunter22secret"></label></form>
+<button id="notice">Notice</button><button id="query">Query</button><button id="words">Words</button>
+<button id="told">Told</button><button id="storm">Storm</button><button id="late">Late</button>
+<button id="doc">Written tab</button><button id="sized">Window</button><button id="empty">Empty</button>
+<a id="near" target="_blank" href="/other.html?near">Near</a> <a id="far" target="_blank">Far</a>
+<button id="mail">Letter</button>
+<form target="_blank" action="/other.html?form" method="post"><button id="form">Form</button></form>
+<button id="pick">Pick</button><button id="picker">Picker</button><button id="export">Export</button>
+<input id="hiddenfile" type="file" style="display:none"><input id="own" type="file" aria-label="Own">
+<label>Day <input id="day" type="date"></label>
+<textarea id="text" aria-label="Text"></textarea>
+<a id="leave" href="/other.html?leave">Leave</a> <a id="away">Away</a>
+<button id="again">Again</button>
+<script>
+  const at = id => document.getElementById(id);
+  const say = text => (at('out').textContent = text);
+  const other = `http://localhost:${location.port}/other.html`;
+  at('far').href = `${other}?far=${'1234567890'.repeat(9)}&end`;
+  at('away').href = `${other}?away`;
+  at('notice').onclick = () => say(`notice ${alert('Saved “now”')}`);
+  at('query').onclick = () => say(`query ${confirm('Sure “now”?')}`);
+  at('words').onclick = () => say(`words ${prompt('Your name?')}`);
+  at('told').onclick = () => say(`told ${alert('It is hunter22secret')}`);
+  at('storm').onclick = () => {
+    let yes = 0;
+    for (let i = 0; i < 30; i++) yes += confirm(`Number ${i}?`);
+    say(`storm ${yes}`);
+  };
+  at('late').onclick = () => setTimeout(() => {
+    say(`late ${confirm('Later?')}`);
+    save('late.txt');
+  }, 1200);
+  at('doc').onclick = () => document.open('/other.html?written', '_blank', '');
+  at('sized').onclick = () => window.open('/other.html?sized', 'x', 'width=300,height=300');
+  at('mail').onclick = () => window.open('mailto:ada@example.org');
+  at('empty').onclick = () => window.open('');
+  at('pick').onclick = () => at('hiddenfile').click();
+  at('hiddenfile').oncancel = () => say('pick cancelled');
+  at('picker').onclick = () => showOpenFilePicker().then(() => say('picked'), e => say(`picker ${e.name}`));
+  const save = download => Object.assign(document.createElement('a'), { href: URL.createObjectURL(new Blob(['x'])), download }).click();
+  at('export').onclick = () => save('report.txt');
+  at('again').onclick = () => location.reload();
+  addEventListener('beforeunload', e => at('text').value && e.preventDefault());
+</script>

@@ -1,0 +1,27 @@
+<!doctype html><title>Hostile</title><body>
+<script>
+  // What the frames in it tell, and tricks the tests fill in.
+  const got = [];
+  const at = id => document.getElementById(id);
+  onmessage = e => got.push(e.data);
+  /**
+   * The guard of the page's own world is the only thing a page can see of the last
+   * look at it. Right after that, so many milliseconds later, comes the trick.
+   */
+  let looks = 0;
+  function afterLook(delay, trick) {
+    document.createEvent = function (kind) {
+      if (kind === 'Event' && ++looks === 2) {
+        const { port1, port2 } = new MessageChannel();
+        const start = performance.now();
+        port1.onmessage = () => (performance.now() - start < delay ? port2.postMessage(0) : trick());
+        port2.postMessage(0);
+      }
+      return Document.prototype.createEvent.call(document, kind);
+    };
+  }
+  // `?trap` is there before the guard and takes what it is given.
+  if (location.search.startsWith('?trap')) {
+    Object.defineProperty(window, 'cursoriousAsk', { set: ask => (window.stolen = ask), get: () => undefined });
+  }
+</script>

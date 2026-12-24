@@ -1,0 +1,8 @@
+<!doctype html><title>Busy</title>
+<script>
+  // Stands still for the milliseconds of its address, again and again.
+  const [time, pause = 10] = location.search.slice(1).split('-').map(Number);
+  setInterval(() => {
+    for (const end = Date.now() + time; Date.now() < end;);
+  }, pause);
+</script>

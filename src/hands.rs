@@ -1,6 +1,10 @@
 //! The steps of one call: press, draw, type and wait in one application.
 use crate::{
     ax::{self, Control, Focus, Press, Rect, Window},
+    chrome::{
+        sites,
+        window::{self, is_chrome, Asks, Filled, Input, Pressed, Spot, View, Web},
+    },
     consent,
     cover::Cover,
     direct::{self, Active, Target},
@@ -13,7 +17,9 @@ use objc2_app_kit::NSRunningApplication;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
+    rc::Rc,
     sync::Mutex,
     thread::sleep,
     time::{Duration, Instant},
@@ -21,6 +27,10 @@ use std::{
 
 pub const MAX_STEPS: usize = 60;
 const READ_LIMIT: Duration = Duration::from_millis(1500);
+
+/// Whether a page may be used, by its address. `None` is one that does not tell it.
+/// Only Chrome has such pages, see `chrome::window`.
+pub type Pages<'a> = &'a dyn Fn(Option<&str>) -> bool;
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -70,7 +80,7 @@ pub struct Ring {
 /// Names and texts in the order they were sent. Choosing one field may change
 /// which others are there.
 #[derive(Clone, Debug)]
-pub struct Fields(Vec<(String, String)>);
+pub struct Fields(pub(crate) Vec<(String, String)>);
 
 impl<'de> Deserialize<'de> for Fields {
     fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
@@ -111,10 +121,18 @@ pub enum Step {
     TypeRing(Ring),
     Type(String),
     Key(String),
+    /// A Return that opens what the address bar holds. No client can send it: the question
+    /// before the steps has left it out, so it is asked for when it comes, see
+    /// `window::allow`.
+    #[serde(skip)]
+    Open,
     Scroll([f64; 3]),
     WaitText(String),
     WaitMs(u64),
+    /// Another page. Only in a tab of Chrome.
+    Go(String),
 }
+pub const GO_NEEDS_TAB: &str = "\"go\" works only together with \"tab\".";
 
 /// `opening`: the application may be started without any further step.
 pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
@@ -127,7 +145,11 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
     let text = |t: &str, max: usize, allowed: &[char]| {
         let refused = |c: char| c.is_control() && !allowed.contains(&c);
         if t.is_empty() || t.chars().count() > max || t.chars().any(refused) {
-            Err(format!("Text must be 1 to {max} characters without line breaks. Use a key step for Return."))
+            let breaks = match allowed.contains(&'\n') {
+                true => "with \\n and \\t as the only control characters. \\n presses Return.",
+                false => "without line breaks. Use a key step for Return.",
+            };
+            Err(format!("Text must be 1 to {max} characters {breaks}"))
         } else {
             Ok(())
         }
@@ -191,8 +213,10 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
             }
             Step::Type(t) => text(t, 4000, &['\n', '\t'])?,
             Step::Key(k) => keys::parse(k).map(|_| ())?,
+            Step::Open => {}
             Step::WaitMs(n) if *n > 5000 => return Err("Wait at most 5000 ms.".into()),
             Step::WaitMs(_) => {}
+            Step::Go(url) => sites::web(url).map(|_| ())?,
         }
     }
     Ok(())
@@ -211,8 +235,14 @@ pub fn receivers(steps: &[Step]) -> Vec<String> {
     names
 }
 
-pub fn look(pid: i32, positions: bool, started: Instant) -> Result<Value, String> {
-    let mut result = report(pid, &read(pid)?, positions, started);
+pub fn look(
+    pid: i32,
+    positions: bool,
+    started: Instant,
+    pages: Option<Pages>,
+) -> Result<Value, String> {
+    let window = read(pid, pages)?;
+    let mut result = report(pid, &window, positions, started, pages.is_some());
     result["menus"] = json!(ax::menus(pid));
     Ok(result)
 }
@@ -236,7 +266,20 @@ pub fn choose_window(pid: i32, name: &str, restore: bool) -> Result<ax::Chosen, 
     let windows = ax::windows(pid);
     let titles = titles(&windows);
     let names: Vec<&str> = titles.iter().map(String::as_str).collect();
-    let index = pick_index(&names, name).map_err(|e| {
+    let found = match is_chrome(&bundle(pid)) {
+        // Each is the title of a page.
+        true => {
+            return choose_at(
+                pid,
+                &windows,
+                window::window_index(&titles, name)?,
+                name,
+                restore,
+            )
+        }
+        false => pick_index(&names, name),
+    };
+    let index = found.map_err(|e| {
         if is_missing(&e) {
             format!(
                 "No window is named \"{name}\". Open windows: {}. One on another desktop is not listed. To reach it, ask the user, then send do with \"front\": true.",
@@ -246,6 +289,15 @@ pub fn choose_window(pid: i32, name: &str, restore: bool) -> Result<ax::Chosen, 
             e.replace("controls", "windows")
         }
     })?;
+    choose_at(pid, &windows, index, name, restore)
+}
+fn choose_at(
+    pid: i32,
+    windows: &[(String, bool)],
+    index: usize,
+    name: &str,
+    restore: bool,
+) -> Result<ax::Chosen, String> {
     if windows[index].1 && !restore {
         return Err(format!(
             "The window \"{name}\" is minimized. Any call of do brings it back."
@@ -254,12 +306,17 @@ pub fn choose_window(pid: i32, name: &str, restore: bool) -> Result<ax::Chosen, 
     ax::choose(pid, index).ok_or_else(|| format!("The window \"{name}\" has just closed."))
 }
 
-/// The window as clients see it, and which others there are.
-fn report(pid: i32, window: &Window, positions: bool, started: Instant) -> Value {
+/// The window as clients see it, and which others there are. `web`: it is one of
+/// Chrome, and the titles of the others are those of pages.
+fn report(pid: i32, window: &Window, positions: bool, started: Instant, web: bool) -> Value {
     let mut result = describe(pid, window, positions || window.seen, started);
     let windows = ax::windows(pid);
     if windows.len() > 1 {
-        let list = titles(&windows).into_iter().zip(&windows);
+        let mut titles = titles(&windows);
+        if web {
+            titles = window::titles(&titles, own_index(pid));
+        }
+        let list = titles.into_iter().zip(&windows);
         result["windows"] = list
             .map(|(title, (_, minimized))| match minimized {
                 true => format!("{title} (minimized)"),
@@ -274,6 +331,26 @@ fn report(pid: i32, window: &Window, positions: bool, started: Instant) -> Value
         result["note"] = json!("Other windows have covered this one completely since its page was loaded, and such a page describes nothing. Send do with the step {\"wait_ms\":300}, which moves it so that a bit of it shows meanwhile. If that does not help, ask the user to let a part of it show.");
     }
     result
+}
+
+/// The place of the current window among those of its application.
+fn own_index(pid: i32) -> Option<usize> {
+    let own = ax::window_number(pid)?;
+    ax::window_numbers(pid).iter().position(|(n, _)| *n == own)
+}
+
+/// The title of a window that has opened meanwhile and may be the user's.
+pub fn unclear(pid: i32) -> Option<String> {
+    let title = ax::unclear(pid)?;
+    if !is_chrome(&bundle(pid)) {
+        return Some(title);
+    }
+    let mut list = ax::window_numbers(pid).into_iter();
+    let index = list.position(|(n, _)| owners::unclear(pid) == Some(n));
+    // It can be sent as it stands.
+    Some(index.map_or(window::HIDDEN.into(), |i| {
+        format!("{}#{}", window::HIDDEN, i + 1)
+    }))
 }
 
 /// How look shows a control, without its state.
@@ -364,6 +441,21 @@ fn describe(pid: i32, window: &Window, positions: bool, started: Instant) -> Val
             }
         }
         result["cells"] = json!(rows(window));
+    }
+    if !window.frames.is_empty() {
+        let mut sites = window.frames.clone();
+        sites.sort();
+        sites.dedup();
+        result["frames_not_read"] = json!(sites);
+    }
+    if window.asks {
+        result["question"] = json!(format!(
+            "{} It is not read. Steps other than wait_ms and wait_text are refused until then.",
+            window::QUESTION
+        ));
+    }
+    if window.new_tab {
+        result["new_tab"] = json!(window::NEW_TAB);
     }
     if window.seen {
         result["note"] = json!("This application describes nothing, so the texts were recognized in a picture: [text, x, y]. Press, click and double_click take these texts as names, and fill takes the caption in front of a field.");
@@ -497,7 +589,7 @@ fn is_card(digits: &str) -> bool {
 }
 
 /// Window text goes to the client, so keys and card numbers are left out.
-fn hide_secrets(text: &str) -> String {
+pub(crate) fn hide_secrets(text: &str) -> String {
     const PREFIXES: &[&str] = &[
         "sk-",
         "ghp_",
@@ -530,7 +622,7 @@ fn hide_secrets(text: &str) -> String {
 }
 
 /// A name or a value.
-fn shorten(text: &str) -> String {
+pub(crate) fn shorten(text: &str) -> String {
     clean(&text.replace(['\n', '\r'], " "), 160)
 }
 
@@ -541,6 +633,49 @@ pub fn clean(text: &str, max: usize) -> String {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text,
     }
+}
+
+/// A text of a page as part of a question. It cannot end the quotation marks
+/// around it, begin a line, turn the direction of the writing or cover others.
+pub(crate) fn quoted(text: &str, max: usize) -> String {
+    let mut marks = 0;
+    let plain = text.chars().filter_map(|c| {
+        marks = if is_mark(c) { marks + 1 } else { 0 };
+        match c {
+            c if is_invisible(c) || marks > 2 => None,
+            '"' | '«' | '»' | '\u{201c}'..='\u{201f}' | '\u{2033}' | '\u{ff02}' => Some('\''),
+            '\u{275d}' | '\u{275e}' | '\u{301d}'..='\u{301f}' => Some('\''),
+            'ʺ' | '˝' | '״' | '〃' | '❠' | 'ˮ' => Some('\''),
+            c if c.is_control() || c.is_whitespace() => Some(' '),
+            c => Some(c),
+        }
+    });
+    let plain: String = plain.collect();
+    clean(plain.trim(), max)
+}
+/// Letters and signs of which nothing is to be seen. Control characters are
+/// not among them.
+pub(crate) fn is_invisible(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+/// Accents and the like, which are written over or under the letter before.
+pub(crate) fn is_accent(c: char) -> bool {
+    matches!(c,
+        '\u{300}'..='\u{36f}' | '\u{483}'..='\u{489}' | '\u{1ab0}'..='\u{1aff}'
+        | '\u{1dc0}'..='\u{1dff}' | '\u{20d0}'..='\u{20ff}' | '\u{fe20}'..='\u{fe2f}')
+}
+/// The same in Hebrew, Arabic and Thai, where they pile up as well.
+fn is_mark(c: char) -> bool {
+    is_accent(c)
+        || matches!(c,
+            '\u{591}'..='\u{5bd}' | '\u{5bf}'..='\u{5c7}' | '\u{610}'..='\u{61a}'
+            | '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{e31}' | '\u{e34}'..='\u{e3a}'
+            | '\u{e47}'..='\u{e4e}')
 }
 
 /// The bundle identifier in lower case.
@@ -583,39 +718,92 @@ fn has_framework(pid: i32, name: &str) -> bool {
 /// The page in the window has not described itself.
 fn is_silent(window: &Window, browser: bool) -> bool {
     match browser {
-        true => window.url.is_none(),
+        true => window.url.is_none() && !window.new_tab,
         false => window.controls.iter().all(|c| c.name.is_empty()),
     }
 }
 
+/// The pages of a window of Chrome, before the user is asked about them. So a window
+/// that is not to be seen stays like that.
+pub fn view(pid: i32) -> Result<View, String> {
+    let is_silent =
+        |v: &View| !v.asks && (v.pages.is_empty() || v.pages.iter().any(Option::is_none));
+    let mut view = ax::page_view(pid);
+    if !is_silent(&view) {
+        return Ok(view);
+    }
+    ax::ask_for_page(pid, true);
+    let is_away = ax::is_out_of_sight(pid);
+    let glimpse = (!is_away && ax::is_covered(pid)).then(|| ax::glimpse(pid, false));
+    let until = Instant::now() + ms(2500);
+    while is_silent(&view) && Instant::now() < until {
+        sleep(ms(60));
+        view = ax::page_view(pid);
+    }
+    drop(glimpse);
+    match is_away && is_silent(&view) {
+        true => Err(window::OUT_OF_SIGHT.into()),
+        false => Ok(view),
+    }
+}
+
+/// A picture of the window. In Chrome it shows nothing but the pages, see
+/// `window::picture`.
+pub fn picture(pid: i32, ticket: u64, pages: Option<Pages>) -> Result<image::Picture, String> {
+    let Some(pages) = pages else {
+        return image::take(pid, ticket, None);
+    };
+    let sight = || {
+        let window = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
+        let areas = ax::page_areas(pid, pages, true)?;
+        let view = ax::page_view(pid);
+        let is_fine = |a: Option<&str>| pages(a) || window::is_new_tab(a);
+        if view.pages.iter().any(|a| !is_fine(a.as_deref())) {
+            return Err(window::CHANGED.to_string());
+        }
+        window::Sight::of(&areas, view.asks, window)
+    };
+    let number = ax::window_number(pid);
+    let at = |(x, y)| ax::element_at(pid, number, x, y);
+    let take = |shown: &[Rect]| image::take(pid, ticket, Some(shown));
+    window::picture(pages, &at, sight, take)
+}
+
 /// Reads the window. Web content describes itself only some time after the
 /// first question, so the first reading of an application may take longer.
-fn read(pid: i32) -> Result<Window, String> {
-    let mut window = ax::read_window(pid, READ_LIMIT)?;
+fn read(pid: i32, pages: Option<Pages>) -> Result<Window, String> {
+    let mut window = ax::read_window(pid, READ_LIMIT, pages)?;
+    if pages.is_some() {
+        // `view` has already made it describe itself.
+        if refresh(pid, &window) {
+            window = ax::read_window(pid, READ_LIMIT, pages)?;
+        }
+        return Ok(window);
+    }
     let first = first_visit(pid);
     let browser = is_browser(&bundle(pid));
     let silent = |w: &Window| is_silent(w, browser);
     if silent(&window) && is_chromium(pid) && ax::is_covered(pid) {
         ax::ask_for_page(pid, browser);
         let until = Instant::now() + ms(2500);
-        let glimpse = ax::glimpse(pid);
+        let glimpse = ax::glimpse(pid, false);
         while glimpse.is_some() && silent(&window) && Instant::now() < until {
             sleep(ms(60));
-            window = ax::read_window(pid, READ_LIMIT)?;
+            window = ax::read_window(pid, READ_LIMIT, None)?;
         }
         drop(glimpse);
     } else if first && silent(&window) {
         ax::ask_for_page(pid, browser);
         for _ in 0..8 {
             sleep(ms(250));
-            window = ax::read_window(pid, READ_LIMIT)?;
+            window = ax::read_window(pid, READ_LIMIT, None)?;
             if !silent(&window) {
                 break;
             }
         }
     }
     if refresh(pid, &window) {
-        window = ax::read_window(pid, READ_LIMIT)?;
+        window = ax::read_window(pid, READ_LIMIT, None)?;
     }
     recognize(pid, &mut window, false);
     Ok(window)
@@ -661,7 +849,7 @@ fn refresh(pid: i32, window: &Window) -> bool {
 
 /// Reads the window once it has stopped changing, so that clients do not have
 /// to guess how long to wait.
-fn settled(pid: i32) -> Result<Window, String> {
+fn settled(pid: i32, pages: Option<Pages>) -> Result<Window, String> {
     let same = |a: &Window, b: &Window| {
         a.title == b.title
             && a.texts == b.texts
@@ -672,10 +860,11 @@ fn settled(pid: i32) -> Result<Window, String> {
                 .all(|(a, b)| a.name == b.name && a.value == b.value && a.enabled == b.enabled)
     };
     let started = Instant::now();
-    let mut last = ax::read_window(pid, READ_LIMIT)?;
-    if is_blank(&last) {
+    let mut last = ax::read_window(pid, READ_LIMIT, pages)?;
+    // Nothing is recognized in Chrome, as a picture does not tell whose text it is.
+    if is_blank(&last) && pages.is_none() {
         sleep(ms(100));
-        last = ax::read_window(pid, READ_LIMIT)?;
+        last = ax::read_window(pid, READ_LIMIT, pages)?;
         recognize(pid, &mut last, true);
         return Ok(last);
     }
@@ -685,7 +874,7 @@ fn settled(pid: i32) -> Result<Window, String> {
     sleep(ms(120));
     refresh(pid, &last);
     while started.elapsed() < ms(800) {
-        let next = ax::read_window(pid, READ_LIMIT)?;
+        let next = ax::read_window(pid, READ_LIMIT, pages)?;
         let done = same(&last, &next);
         last = next;
         if done {
@@ -734,7 +923,7 @@ fn pick<'a>(controls: &'a [Control], query: &str) -> Result<&'a Control, String>
 }
 
 /// Whether the name was not there at all, rather than there several times.
-fn is_missing(error: &str) -> bool {
+pub(crate) fn is_missing(error: &str) -> bool {
     error.starts_with("No control")
 }
 
@@ -853,7 +1042,7 @@ fn locate_seen(window: &Window, name: &str) -> Result<Rect, String> {
     }
 }
 
-fn pick_index(names: &[&str], query: &str) -> Result<usize, String> {
+pub(crate) fn pick_index(names: &[&str], query: &str) -> Result<usize, String> {
     let find = |name: &str| -> Vec<usize> {
         let wanted = name.trim().to_lowercase();
         (0..names.len())
@@ -952,8 +1141,10 @@ fn allowed(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-struct Hands {
+struct Hands<'a> {
     pid: i32,
+    /// Only for Chrome: what the user has allowed there.
+    web: Option<Rc<Web<'a>>>,
     rect: Rect,
     /// The stop counter this call started with.
     ticket: u64,
@@ -975,6 +1166,14 @@ struct Hands {
     /// It has ended early, as the user came to look.
     was_home: bool,
 }
+
+/// The keyboard of a window behind others, for as long as this lives.
+struct Held {
+    _active: Option<Active>,
+    _cover: Option<Cover>,
+}
+/// That a step may be done now. None can be done without it.
+struct Begun(());
 
 /// Whether a click that is sent to the window arrives where it should. Some
 /// applications, LibreOffice among them, ignore the place it names and take the
@@ -1041,13 +1240,154 @@ const BACKSPACE: u16 = 51;
 const LEFT: &str =
     "Another application has taken the keyboard meanwhile. The rest of this step was not sent.";
 
-impl Hands {
-    fn check(&self) -> Result<(), String> {
-        stop::keep_awake();
-        if stop::count() != self.ticket {
-            return Err("Stopped by the user.".into());
+/// Whether the call with this number may go on.
+/// Comes before the reason why the second press of a double click was not sent.
+const HALF: &str = "The first click was sent, the second one was not. ";
+
+/// What an error becomes when another page has come, of which nothing is told.
+fn instead(error: &str, why: &str) -> String {
+    let half = if error.starts_with(HALF) { HALF } else { "" };
+    format!("{half}{why}")
+}
+
+fn check(ticket: u64) -> Result<(), String> {
+    stop::keep_awake();
+    if stop::count() != ticket {
+        return Err("Stopped by the user.".into());
+    }
+    Ok(())
+}
+
+impl<'a> Hands<'a> {
+    fn pages(&self) -> Option<Pages<'a>> {
+        self.web.as_ref().map(|web| web.pages)
+    }
+    fn read_window(&self) -> Result<Window, String> {
+        ax::read_window(self.pid, READ_LIMIT, self.pages())
+    }
+    fn settled(&self) -> Result<Window, String> {
+        settled(self.pid, self.pages())
+    }
+
+    // The next ones do nothing in other applications. They may wait for a page that loads,
+    // and nothing goes out if the user has stopped meanwhile.
+
+    /// The page is still one the user has allowed, and asks nothing itself.
+    fn page_free(&self) -> Result<(), String> {
+        let Some(web) = &self.web else {
+            return Ok(());
+        };
+        web.free()?;
+        self.check()
+    }
+    /// A reading may have failed only as another page is still loading.
+    fn page_loads(&self) -> bool {
+        let web = self.web.as_ref();
+        web.is_some_and(|web| web.loads()) && ax::window_number(self.pid).is_some()
+    }
+    /// Whether a point may be used.
+    fn page_point(&self, at: (f64, f64)) -> Result<Spot, String> {
+        let Some(web) = &self.web else {
+            return Ok(Spot::elsewhere(at));
+        };
+        let spot = web.point(at)?;
+        self.check()?;
+        Ok(spot)
+    }
+    /// The same for all points of a stroke.
+    fn page_path(&self, path: &[(f64, f64)], receiver: i32) -> Result<Vec<Spot>, String> {
+        let Some(web) = &self.web else {
+            return Ok(path.iter().copied().map(Spot::elsewhere).collect());
+        };
+        let spots = web.path(path, receiver == self.pid)?;
+        self.check()?;
+        Ok(spots)
+    }
+    /// Whether this text may go on into the field that has the keyboard.
+    fn page_writes(&self, text: &str) -> Result<(), String> {
+        let Some(web) = &self.web else {
+            return Ok(());
+        };
+        web.writes(text)?;
+        self.check()
+    }
+    /// Whether the next letter may go on. It was decided about the text before.
+    fn page_letters(&self) -> impl Fn() -> Result<(), String> + 'a {
+        let (web, ticket) = (self.web.clone(), self.ticket);
+        move || match &web {
+            Some(web) => {
+                sleep(window::LETTER);
+                web.goes_on()?;
+                check(ticket)
+            }
+            None => Ok(()),
+        }
+    }
+    /// How much of a text is sent at once.
+    fn cut(&self, text: &str) -> usize {
+        match self.web {
+            Some(_) => window::cut(text),
+            None => text.char_indices().nth(20).map_or(text.len(), |(i, _)| i),
+        }
+    }
+    /// Decides about a key for what has the keyboard. If the user has to be asked, they
+    /// get everything back for that: `free` lets go of it. Then the answer is what the
+    /// key was for, and the keyboard has to be taken once more.
+    fn page_key(
+        &self,
+        key: Pressed,
+        free: impl FnOnce(),
+    ) -> Result<Option<window::Element>, String> {
+        let Some(web) = &self.web else {
+            return Ok(None);
+        };
+        let (element, wish) = web.judge(key)?;
+        self.check()?;
+        let Some(wish) = wish else {
+            return Ok(None);
+        };
+        free();
+        (web.asks)(&wish)?;
+        Ok(Some(element))
+    }
+    fn page_still(&self, element: &window::Element) -> Result<(), String> {
+        let Some(web) = &self.web else {
+            return Ok(());
+        };
+        web.still(element)?;
+        self.check()
+    }
+    /// After `keyboard`: whether this key may be sent there.
+    fn take_for(&mut self, key: Pressed) -> Result<(), String> {
+        if let Some(element) = self.page_key(key, || {})? {
+            // The question has taken the front.
+            self.enigo = None;
+            self.keyboard()?;
+            self.page_still(&element)?;
         }
         Ok(())
+    }
+    /// The same for a window behind others, after `hold`.
+    fn hold_for(
+        &self,
+        target: &Target,
+        held: &mut Option<Held>,
+        key: Pressed,
+    ) -> Result<(), String> {
+        if let Some(element) = self.page_key(key, || drop(held.take()))? {
+            *held = Some(self.hold(target)?);
+            self.page_still(&element)?;
+        }
+        Ok(())
+    }
+    fn hold(&self, target: &Target) -> Result<Held, String> {
+        let _cover = Cover::over(self.pid);
+        let _active = self.hold_keys(target)?;
+        Ok(Held { _active, _cover })
+    }
+
+    fn check(&self) -> Result<(), String> {
+        check(self.ticket)
     }
 
     fn pause(&self, time: Duration) -> Result<(), String> {
@@ -1071,7 +1411,7 @@ impl Hands {
                 return Err("The application could not be brought to the front.".into());
             }
             if !ax::raise_chosen(self.pid) {
-                return Err(ax::what_blocks(self.pid));
+                return Err(ax::what_blocks(self.pid, self.web.is_none()));
             }
             self.enigo = Some(Enigo::new(&Settings::default()).map_err(|e| e.to_string())?);
         }
@@ -1110,7 +1450,7 @@ impl Hands {
         if self.real {
             return Ok(());
         }
-        ax::unclear(self.pid).map_or(Ok(()), |title| Err(is_unclear(&title)))
+        unclear(self.pid).map_or(Ok(()), |title| Err(is_unclear(&title)))
     }
 
     /// The keyboard of the application is still in a window of the agent. This
@@ -1143,7 +1483,7 @@ impl Hands {
         if self.wait_for(|| ax::has_keys(self.pid))? {
             return Ok(active);
         }
-        Err(match ax::focused_title(self.pid) {
+        Err(match ax::focused_title(self.pid).filter(|_| self.web.is_none()) {
             Some(title) => format!("The window {title:?} of this application has the keyboard and does not give it away. Nothing was typed. Finish or close that one first, then send these steps again."),
             None => "The chosen window did not take the keyboard. Nothing was typed. Use fill or press.".into(),
         })
@@ -1225,9 +1565,9 @@ impl Hands {
             .ok_or_else(|| "Another window covers that point. No input was sent.".into())
     }
 
-    fn go(&mut self, at: (f64, f64)) -> Result<(), String> {
+    fn go(&mut self, spot: &Spot) -> Result<(), String> {
         self.front()?;
-        mouse::borrow(at, false)
+        mouse::borrow(spot.at(), false)
     }
 
     fn click(&mut self, at: (f64, f64), count: i64, checked: bool) -> Result<(), String> {
@@ -1235,19 +1575,32 @@ impl Hands {
             return self.click_behind(&target, at, count, checked);
         }
         self.front()?;
-        self.uncovered(at, !checked)?;
+        let spot = self.page_point(at)?;
+        self.uncovered(at, !checked && !spot.is_private())?;
         show::point(self.pid, at, true);
-        self.go(at)?;
+        self.go(&spot)?;
         sleep(ms(12));
-        for n in 1..=count {
-            self.front()?;
-            self.sent = true;
-            mouse::press(at, n)?;
-            sleep(ms(12));
-            mouse::release(at, n)?;
-            sleep(ms(30));
-        }
+        let send = |is_down, n| match is_down {
+            true => mouse::press(spot.at(), n),
+            false => mouse::release(spot.at(), n),
+        };
+        direct::presses(count, |n| self.may_press(at, n), send, |_| 30)
+    }
+    /// Right before the button of the real pointer goes down. A page may have opened a
+    /// frame there since it was looked at.
+    fn may_press(&mut self, at: (f64, f64), n: i64) -> Result<(), String> {
+        let looked = self.page_point(at).and_then(|_| self.front().map(drop));
+        looked.map_err(|e| self.refused(n, e))?;
+        self.sent = true;
         Ok(())
+    }
+    /// The errors of a page say that nothing was sent. Before the second press of a
+    /// double click that is no longer true.
+    fn refused(&self, n: i64, error: String) -> String {
+        match n > 1 && self.web.is_some() {
+            true => HALF.to_string() + &error.replace("othing was sent", "othing more was sent"),
+            false => error,
+        }
     }
 
     /// A click that goes right to the window, whatever lies above it.
@@ -1260,6 +1613,8 @@ impl Hands {
     ) -> Result<(), String> {
         let target = self.clear(target, at)?;
         self.not_shared()?;
+        let spot = self.page_point(at)?;
+        let checked = checked || spot.is_private();
         let mut found = ax::inside(self.pid, Some(target.window), at.0, at.1);
         let mut known = found.is_some() || self.blind;
         // A popover or the like has a window of its own, and the controls of the
@@ -1268,7 +1623,7 @@ impl Hands {
         if !known && is_chosen {
             // Part of the window may stand outside the screen, where no application
             // answers for a point. The list of its controls knows them too.
-            let window = ax::read_window(self.pid, READ_LIMIT)?;
+            let window = self.read_window()?;
             known = window.complete && !is_blank(&window);
             // A text or an area can be what takes the click too.
             let named = window.texts.iter().chain(&window.areas);
@@ -1289,7 +1644,7 @@ impl Hands {
         let is_named = found.as_ref().is_some_and(|c| !c.name.is_empty());
         if !checked && !is_named && is_chromium(self.pid) && ax::is_covered(self.pid) {
             // A page that describes nothing yet would hide what is there.
-            let window = ax::read_window(self.pid, READ_LIMIT)?;
+            let window = self.read_window()?;
             known = known && !is_silent(&window, is_browser(&bundle(self.pid)));
         }
         if !checked {
@@ -1310,7 +1665,14 @@ impl Hands {
         if takes_direct(self.pid) {
             show::point(self.pid, at, true);
             self.sent = true;
-            return target.click(at, count, self.blind);
+            // A frame may have opened there meanwhile, or the user has stopped. No test
+            // notices when this look is missing, as it takes a window of another
+            // application. Then a click reaches a frame that opens within 150 ms.
+            let go_on = |n| {
+                let looked = self.page_point(at).map(drop);
+                looked.map_err(|e| self.refused(n, e))
+            };
+            return target.click(spot.at(), count, self.blind, go_on);
         }
         // LibreOffice confirms a press and ignores it.
         let button = found.filter(|c| {
@@ -1333,14 +1695,16 @@ impl Hands {
             if !takes_direct(self.pid) {
                 return Err(NO_POINTER.into());
             }
+            let spot = self.page_point(at)?;
             show::point(self.pid, at, false);
             self.sent = true;
-            return target.scroll(at, lines);
+            return target.scroll(spot.at(), lines);
         }
         self.front()?;
+        let spot = self.page_point(at)?;
         self.uncovered(at, false)?;
         show::point(self.pid, at, false);
-        self.go(at)?;
+        self.go(&spot)?;
         self.sent = true;
         self.front()?
             .scroll(lines, Axis::Vertical)
@@ -1361,7 +1725,9 @@ impl Hands {
         if self.real || !is_chromium(self.pid) || !ax::is_covered(self.pid) {
             return Ok(None);
         }
-        let glimpse = ax::glimpse(self.pid);
+        // No test notices when this is `false`, as it takes a covered window of Chrome. Then
+        // points and keys are refused where the only free place is low on the screen.
+        let glimpse = ax::glimpse(self.pid, self.web.is_some());
         if glimpse.is_some() {
             self.pause(ms(250))?;
         }
@@ -1388,7 +1754,7 @@ impl Hands {
         } else {
             return Ok(());
         }
-        *window = ax::read_window(self.pid, READ_LIMIT)?;
+        *window = self.read_window()?;
         self.rect = window.rect;
         Ok(())
     }
@@ -1397,6 +1763,7 @@ impl Hands {
     fn hover(&mut self, at: (f64, f64)) -> Result<(), String> {
         self.needs_front()?;
         self.front()?;
+        let at = self.page_point(at)?.at();
         self.uncovered(at, false)?;
         show::point(self.pid, at, false);
         let (w, h) = (self.rect.x + self.rect.w, self.rect.y + self.rect.h);
@@ -1436,16 +1803,16 @@ impl Hands {
             let owner = if i == last { receiver } else { self.pid };
             self.owned(*at, owner)?;
         }
+        let spots = self.page_path(path, receiver)?;
         show::path(path);
-        self.go(path[0])?;
+        self.go(&spots[0])?;
         sleep(ms(15));
-        self.front()?;
-        self.sent = true;
-        mouse::press(path[0], 1)?;
+        self.may_press(spots[0].at(), 1)?;
+        mouse::press(spots[0].at(), 1)?;
         sleep(ms(15));
-        let mut last = path[0];
-        let moved = path.windows(2).try_for_each(|pair| {
-            let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
+        let mut last = spots[0].at();
+        let moved = spots.windows(2).try_for_each(|pair| {
+            let ((ax, ay), (bx, by)) = (pair[0].at(), pair[1].at());
             let parts = ((bx - ax).abs().max((by - ay).abs()) / 14.0)
                 .ceil()
                 .max(1.0);
@@ -1480,25 +1847,26 @@ impl Hands {
             Some(_) => self.not_shared()?,
         }
         let _cover = behind.as_ref().map(|_| Cover::over(self.pid));
-        let mut item = ax::menu_item(self.pid, path)?;
+        let mut item = ax::menu_item(self.pid, path, self.web.is_some())?;
         let mut _active = None;
         if let Some(target) = behind {
             // An item acts on the window with the keyboard, and many are only
             // available while the application is active.
             if !item.enabled || !ax::has_keys(self.pid) {
                 _active = self.hold_keys(&target)?;
-                item = ax::menu_item(self.pid, path)?;
+                item = ax::menu_item(self.pid, path, self.web.is_some())?;
                 // Many applications update their menus only a second after that.
                 let until = Instant::now() + ms(1500);
                 while !item.enabled && Instant::now() < until {
                     self.pause(ms(40))?;
-                    item = ax::menu_item(self.pid, path)?;
+                    item = ax::menu_item(self.pid, path, self.web.is_some())?;
                 }
             }
         }
         if !item.enabled {
             return Err(format!("\"{}\" is disabled.", path.join(" > ")));
         }
+        self.page_free()?;
         match item.press() {
             Press::Unsupported => Err(format!("\"{}\" cannot be chosen.", path.join(" > "))),
             // An item that opens a dialog often answers only once it is closed.
@@ -1529,7 +1897,7 @@ impl Hands {
         for (i, name) in names.iter().enumerate().filter(|(i, _)| *i != current) {
             let arrived = self.go_to(&format!("$'{}'.A1", quote(name))).is_ok()
                 && self.sheet_shown(i, names.len());
-            let read = arrived.then(|| settled(self.pid).ok()).flatten();
+            let read = arrived.then(|| self.settled().ok()).flatten();
             let read = read.filter(|w| in_view(w, i, names.len()));
             let value = match read.map(|w| rows(&w)) {
                 Some(rows) if rows.len() <= SMALL_SHEET => json!(rows),
@@ -1553,7 +1921,7 @@ impl Hands {
     /// Waits for the status bar to tell that sheet `i` is in view, as it does
     /// a moment after the cells.
     fn sheet_shown(&self, i: usize, count: usize) -> bool {
-        let shown = || ax::read_window(self.pid, READ_LIMIT).is_ok_and(|w| in_view(&w, i, count));
+        let shown = || self.read_window().is_ok_and(|w| in_view(&w, i, count));
         self.wait_for(shown).unwrap_or(false)
     }
 
@@ -1696,7 +2064,7 @@ impl Hands {
         }
         let mut wrong = Vec::new();
         for _ in 0..8 {
-            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            *window = self.read_window()?;
             wrong = cells
                 .iter()
                 .filter(|(name, _)| formulas.iter().all(|(n, _)| n != name))
@@ -1745,7 +2113,7 @@ impl Hands {
         } else {
             self.write(text)?;
         }
-        *window = settled(self.pid)?;
+        *window = self.settled()?;
         // Recognition may misread a letter, so only an old value is a failure.
         let before = value.map(|(t, _)| t).unwrap_or_default();
         let now = beside(window, caption).map(|(t, _)| t).unwrap_or_default();
@@ -1771,7 +2139,7 @@ impl Hands {
             && Instant::now() < until
         {
             self.pause(ms(40))?;
-            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            *window = self.read_window()?;
         }
         let field = pick(&window.controls, name)?;
         if field.role == "PopUpButton" {
@@ -1779,6 +2147,10 @@ impl Hands {
         }
         if !matches!(field.role, "TextField" | "TextArea" | "ComboBox") {
             return Err(format!("\"{name}\" is a {}, not a text field.", field.role));
+        }
+        if self.web.is_some() && field.element().is_address_bar() {
+            self.show(field, false);
+            return self.fill_bar(behind, field, name, text);
         }
         let holds = || field.read_value().unwrap_or_default();
         if field.rect().is_none() && field.reveal() {
@@ -1810,10 +2182,73 @@ impl Hands {
         Err(format!("\"{name}\" now holds \"{}\".", shorten(&holds())))
     }
 
+    /// Fills the address bar of Chrome. It is not told what it holds then, and nothing
+    /// is put there without a key, as a keyword would stay before it.
+    fn fill_bar(
+        &mut self,
+        behind: Option<Target>,
+        field: &Control,
+        name: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let web = self.web.clone().ok_or("Only Chrome has an address bar.")?;
+        let hold = |hands: &Self| behind.as_ref().map(|t| hands.hold(t)).transpose();
+        let mut held = hold(self)?;
+        field.request_focus();
+        if !self.wait_for(|| field.is_focused(self.pid))? {
+            let at = field.rect().ok_or(format!("\"{name}\" has no position."))?;
+            drop(held.take());
+            self.click(at.center(), 1, true)?;
+            held = hold(self)?;
+            if !self.wait_for(|| field.is_focused(self.pid))? {
+                return Err(format!(
+                    "\"{name}\" did not take the focus. Nothing was typed."
+                ));
+            }
+        }
+        let filled = web.fill_bar(text, |input| {
+            self.page_free()?;
+            match (&behind, input) {
+                (None, Input::Key(combo)) => self.strike(keys::parse(combo)?, None),
+                (None, Input::Text(text)) => self.write(text),
+                (Some(target), Input::Key(combo)) => {
+                    self.may_type()?;
+                    self.sent = true;
+                    let (code, flags) = keys::to_code(&keys::parse(combo)?)?;
+                    target.stroke(code, flags)
+                }
+                (Some(target), Input::Text(text)) => {
+                    self.sent = true;
+                    self.characters(target, text)
+                }
+            }
+        });
+        drop(held);
+        filled
+    }
+    /// Types a text into the field that has the keyboard, behind other windows.
+    fn characters(&self, target: &Target, text: &str) -> Result<(), String> {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let (part, after) = rest.split_at(self.cut(rest));
+            self.stays()?;
+            self.page_writes(part)?;
+            let goes_on = self.page_letters();
+            target.characters(part, || {
+                self.check()?;
+                self.not_shared()?;
+                goes_on()
+            })?;
+            rest = after;
+        }
+        Ok(())
+    }
+
     /// Puts a text into a field without a key. It is asked for again and again,
     /// as a page that nobody can see reports its changes late.
     fn put(&self, field: &Control, text: &str) -> Result<bool, String> {
         let is_filled = || field.read_value().unwrap_or_default().trim() == text.trim();
+        self.page_free()?;
         field.set_value(text);
         for _ in 0..4 {
             field.reveal();
@@ -1864,20 +2299,15 @@ impl Hands {
             }
         }
         self.may_type()?;
+        // A space would press a button that has taken the keyboard meanwhile.
+        self.page_writes(text)?;
         self.sent = true;
         let (code, flags) = keys::to_code(&keys::parse("cmd+a")?)?;
         target.stroke(code, flags)?;
         if text.is_empty() {
             target.stroke(BACKSPACE, 0)?;
         } else {
-            let mut rest = text;
-            while !rest.is_empty() {
-                let end = rest.char_indices().nth(20).map_or(rest.len(), |(i, _)| i);
-                let (part, after) = rest.split_at(end);
-                self.stays()?;
-                target.characters(part, || self.check().and_then(|()| self.not_shared()))?;
-                rest = after;
-            }
+            self.characters(target, text)?;
         }
         if self.wait_for(is_filled)? || self.put(field, text)? {
             return Ok(());
@@ -1924,6 +2354,7 @@ impl Hands {
                 "\"{name}\" did not take the focus. Nothing was chosen. {ASK}"
             ));
         }
+        self.page_free()?;
         self.sent = true;
         let choose = |item: &str| {
             // A space would open the menu, but not in the middle of a name that is
@@ -1977,7 +2408,7 @@ impl Hands {
         let until = Instant::now() + ms(1000);
         loop {
             self.pause(ms(60))?;
-            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            *window = self.read_window()?;
             let open = pick(&window.controls, text).is_ok_and(|c| c.role == "MenuItem");
             if open || Instant::now() > until {
                 break;
@@ -1990,7 +2421,7 @@ impl Hands {
         // Pages show the new value a moment after the menu closes.
         let until = Instant::now() + ms(1500);
         loop {
-            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            *window = self.read_window()?;
             if pick(&window.controls, name).is_ok_and(shows) {
                 return Ok(());
             }
@@ -2006,7 +2437,7 @@ impl Hands {
         let until = Instant::now() + ms(1500);
         while Instant::now() < until {
             self.pause(ms(40))?;
-            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            *window = self.read_window()?;
             if !pick(&window.controls, name).is_ok_and(|c| c.role == "MenuItem") {
                 break;
             }
@@ -2032,10 +2463,10 @@ impl Hands {
         let until = Instant::now() + ms(700);
         if window.seen {
             // A picture shows one moment. The last step may have changed it.
-            *window = settled(self.pid)?;
+            *window = self.settled()?;
             while locate(window, name).is_err() && Instant::now() < until {
                 self.pause(ms(150))?;
-                *window = settled(self.pid)?;
+                *window = self.settled()?;
             }
             return Ok(());
         }
@@ -2045,7 +2476,7 @@ impl Hands {
                 break;
             }
             sleep(ms(40));
-            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            *window = self.read_window()?;
         }
         Ok(())
     }
@@ -2068,7 +2499,7 @@ impl Hands {
         let until = Instant::now() + ms(if before.is_some() { 400 } else { 1200 });
         while Instant::now() < until {
             self.pause(ms(40))?;
-            *window = ax::read_window(self.pid, READ_LIMIT)?;
+            *window = self.read_window()?;
             found = locate(window, name);
             if found.as_ref().is_ok_and(|r| Some(r.center()) != before) {
                 break;
@@ -2091,7 +2522,7 @@ impl Hands {
     fn reorder(&mut self, window: &mut Window, step: &Move) -> Result<(), String> {
         self.needs_front()?;
         // After an earlier move the items are still sliding to their places.
-        *window = settled(self.pid)?;
+        *window = self.settled()?;
         let (next_to, share) = match (&step.above, &step.below) {
             (Some(name), _) => (name, 0.15),
             (None, Some(name)) => (name, 0.85),
@@ -2111,7 +2542,7 @@ impl Hands {
         }
         let mut rest = text;
         while !rest.is_empty() {
-            let end = rest.char_indices().nth(20).map_or(rest.len(), |(i, _)| i);
+            let end = self.cut(rest);
             self.write_part(&rest[..end])?;
             rest = &rest[end..];
         }
@@ -2121,14 +2552,17 @@ impl Hands {
 
     fn write_part(&mut self, text: &str) -> Result<(), String> {
         if let Some(target) = self.behind()? {
-            let _cover = Cover::over(self.pid);
-            let _active = self.hold_keys(&target)?;
+            let mut held = Some(self.hold(&target)?);
             let first = target.window;
-            for line in text.split_inclusive(['\n', '\t']) {
+            let lines: Vec<&str> = match self.web {
+                Some(_) => window::pieces(text),
+                None => text.split_inclusive(['\n', '\t']).collect(),
+            };
+            for line in lines {
                 let mut rest = line;
                 while !rest.is_empty() {
-                    let end = rest.char_indices().nth(20).map_or(rest.len(), |(i, _)| i);
-                    let (part, after) = rest.split_at(end);
+                    let (part, after) = rest.split_at(self.cut(rest));
+                    self.hold_for(&target, &mut held, Pressed::of_text(part))?;
                     self.may_type()?;
                     // The one before may have closed a dialog.
                     let target = self.target()?;
@@ -2136,7 +2570,12 @@ impl Hands {
                         return Err("The window closed while this was typed. The rest was not typed, as it would have gone to another window that was already open. Look again before going on.".into());
                     }
                     self.sent = true;
-                    target.characters(part, || self.check().and_then(|()| self.not_shared()))?;
+                    let goes_on = self.page_letters();
+                    target.characters(part, || {
+                        self.check()?;
+                        self.not_shared()?;
+                        goes_on()
+                    })?;
                     rest = after;
                 }
             }
@@ -2150,9 +2589,21 @@ impl Hands {
         self.sent = true;
         for part in text.split_inclusive(['\n', '\t']) {
             let plain = part.trim_end_matches(['\n', '\t']);
-            let enigo = self.keyboard()?;
             if !plain.is_empty() {
-                enigo.text(plain).map_err(|e| e.to_string())?;
+                self.take_for(Pressed::of_text(plain))?;
+            }
+            let goes_on = self.page_letters();
+            let mut rest = plain;
+            while !rest.is_empty() {
+                // A page gets one letter at a time, see `Web::goes_on`.
+                let end = match self.web {
+                    Some(_) => rest.chars().next().map_or(0, char::len_utf8),
+                    None => rest.len(),
+                };
+                goes_on()?;
+                let sent = self.keyboard()?.text(&rest[..end]);
+                sent.map_err(|e| e.to_string())?;
+                rest = &rest[end..];
             }
             // As characters these two are ignored by most applications.
             let key = match part.chars().last() {
@@ -2161,6 +2612,7 @@ impl Hands {
                 _ => continue,
             };
             sleep(ms(15));
+            self.take_for(Pressed::of_text(&part[plain.len()..]))?;
             let result = self.keyboard()?.key(key, Direction::Click);
             result.map_err(|e| e.to_string())?;
             sleep(ms(15));
@@ -2170,13 +2622,18 @@ impl Hands {
 
     fn key(&mut self, combo: &str) -> Result<(), String> {
         let keys = keys::parse(combo)?;
+        let pressed = Pressed::of_keys(&keys);
         if let Some(target) = self.behind()? {
             let (code, flags) = keys::to_code(&keys)?;
-            let _cover = Cover::over(self.pid);
-            let _active = self.hold_keys(&target)?;
+            let mut held = Some(self.hold(&target)?);
+            self.hold_for(&target, &mut held, pressed)?;
             self.sent = true;
             return target.stroke(code, flags);
         }
+        self.strike(keys, Some(pressed))
+    }
+    /// A key on the real keyboard. `pressed`: it has to be decided about.
+    fn strike(&mut self, keys: Vec<keys::Named>, pressed: Option<Pressed>) -> Result<(), String> {
         if keys.contains(&keys::Named::Escape) {
             stop::sent_escape();
         }
@@ -2185,6 +2642,9 @@ impl Hands {
             .map(keys::to_enigo)
             .collect::<Result<Vec<_>, _>>()?;
         self.keyboard()?;
+        if let Some(pressed) = pressed {
+            self.take_for(pressed)?;
+        }
         self.sent = true;
         let enigo = self.keyboard()?;
         let (last, modifiers) = keys.split_last().ok_or("No key.")?;
@@ -2220,7 +2680,7 @@ impl Hands {
             let done = format!("{i} of {} pressed.", names.len());
             // The last step may have made the page build its list anew.
             if pick(&window.controls, name).is_ok_and(|c| !c.exists()) {
-                *window = ax::read_window(self.pid, READ_LIMIT)?;
+                *window = self.read_window()?;
                 self.expect(window, name)?;
             }
             let control = match pick(&window.controls, name) {
@@ -2232,10 +2692,13 @@ impl Hands {
                         .map_err(|e| format!("{e} {done}"))?
                         .center();
                     // A row can be selected without a click.
-                    if !self.real && ax::select_row(self.pid, at.0, at.1) {
-                        show::point(self.pid, at, true);
-                        self.sent = true;
-                        continue;
+                    if !self.real {
+                        let at = self.page_point(at)?.at();
+                        if ax::select_row(self.pid, at.0, at.1) {
+                            show::point(self.pid, at, true);
+                            self.sent = true;
+                            continue;
+                        }
                     }
                     self.click(at, 1, false)
                         .map_err(|e| format!("{e} {done}"))?;
@@ -2251,7 +2714,7 @@ impl Hands {
             if sheet {
                 let sheet = control.name.replace('\'', "''");
                 self.go_to(&format!("$'{sheet}'.A1"))?;
-                *window = settled(self.pid)?;
+                *window = self.settled()?;
                 continue;
             }
             if !self.real && matches!(control.role, "PopUpButton" | "MenuButton") {
@@ -2259,6 +2722,7 @@ impl Hands {
             }
             self.show(control, true);
             let item = control.role == "MenuItem";
+            self.page_free().map_err(|e| format!("{e} {done}"))?;
             let cover = (!self.real).then(|| Cover::over(self.pid));
             let pressed = control.press();
             drop(cover);
@@ -2289,9 +2753,18 @@ impl Hands {
         let wanted = text.to_lowercase();
         loop {
             self.check()?;
-            self.place_window(window)?;
-            *window = ax::read_window(self.pid, READ_LIMIT)?;
-            recognize(self.pid, window, false);
+            let read = self.place_window(window);
+            *window = match read.and_then(|()| self.read_window()) {
+                // Another page is still loading.
+                Err(_) if Instant::now() < until && self.page_loads() => {
+                    sleep(ms(60));
+                    continue;
+                }
+                read => read?,
+            };
+            if self.web.is_none() {
+                recognize(self.pid, window, false);
+            }
             if window
                 .texts
                 .iter()
@@ -2306,7 +2779,14 @@ impl Hands {
         }
     }
 
-    fn step(&mut self, window: &mut Window, step: &Step) -> Result<(), String> {
+    /// Comes before every step.
+    fn begin(&self, step: &Step) -> Result<Begun, String> {
+        let web = self.web.as_ref();
+        web.map_or(Ok(()), |web| web.before(step))?;
+        Ok(Begun(()))
+    }
+
+    fn step(&mut self, window: &mut Window, step: &Step, _: &Begun) -> Result<(), String> {
         match step {
             Step::Press(Names::One(n)) => self.press(window, std::slice::from_ref(n)),
             Step::Press(Names::Many(names)) => self.press(window, names),
@@ -2345,10 +2825,12 @@ impl Hands {
             }),
             Step::Type(text) => self.write(text),
             Step::Key(combo) => self.key(combo),
+            Step::Open => self.key("return"),
             Step::Scroll([x, y, lines]) => self
                 .point([*x, *y])
                 .and_then(|at| self.scroll(at, lines.round() as i32)),
             Step::WaitText(text) => self.wait_text(window, text),
+            Step::Go(_) => Err(GO_NEEDS_TAB.into()),
             Step::WaitMs(n) => {
                 let until = Instant::now() + ms(*n);
                 loop {
@@ -2372,20 +2854,48 @@ pub fn run(
     real: bool,
     receivers: HashMap<String, i32>,
     ticket: u64,
+    // Only for Chrome: which pages may be used, how to ask for more, and whether a text had
+    // the focus when the user was asked about the steps.
+    web: Option<(Pages, Asks, bool)>,
 ) -> Result<Value, String> {
     let started = Instant::now();
-    let mut window = read(pid)?;
+    let pages = web.map(|(pages, ..)| pages);
+    let (view, focus) = (|| ax::page_view(pid), || ax::focused_element(pid));
+    let at = |(x, y)| {
+        let (number, _) = ax::reached_at(pid, x, y)?;
+        ax::element_at(pid, Some(number), x, y)
+    };
+    let areas = || ax::page_areas(pid, pages.ok_or("Not in Chrome.")?, false);
+    let web = web.map(|(pages, asks, text_focused)| {
+        Rc::new(Web {
+            pages,
+            asks,
+            view: &view,
+            focus: &focus,
+            at: &at,
+            areas: &areas,
+            behind: !real,
+            typed: Cell::new(text_focused),
+            unasked: Cell::new(false),
+            filled: Filled::default(),
+            moves: Cell::new(true),
+            begun: RefCell::default(),
+        })
+    });
+    let report = |window: &Window| report(pid, window, positions, started, pages.is_some());
+    let mut window = read(pid, pages)?;
     // The first reading may have had to wait for a page, so time another one.
     let again = Instant::now();
     let mut quick = false;
     if !window.seen {
-        if let Ok(fresh) = ax::read_window(pid, READ_LIMIT) {
+        if let Ok(fresh) = ax::read_window(pid, READ_LIMIT, pages) {
             window = fresh;
         }
         quick = again.elapsed() < QUICK;
     }
     let mut hands = Hands {
         pid,
+        web,
         rect: window.rect,
         ticket,
         real,
@@ -2402,16 +2912,21 @@ pub fn run(
     }
     hands.glimpse = hands.glimpse()?;
     if hands.glimpse.is_some() {
-        window = ax::read_window(pid, READ_LIMIT)?;
+        window = ax::read_window(pid, READ_LIMIT, pages)?;
         hands.rect = window.rect;
     }
     let before = (window.title.clone(), contents(&window));
     // A window may open and close again within these steps, such as a question
     // that a later key answers. The client would not know it was there.
-    let at_start: Vec<u32> = ax::window_numbers(pid)
-        .into_iter()
-        .map(|(n, _)| n)
-        .collect();
+    let numbers = || {
+        let mut list = ax::window_numbers(pid);
+        if pages.is_some() {
+            list.iter_mut()
+                .for_each(|(_, title)| *title = window::HIDDEN.into());
+        }
+        list
+    };
+    let at_start: Vec<u32> = numbers().into_iter().map(|(n, _)| n).collect();
     let mut flashes = Flashes::default();
     let mut work = None;
     // Points are taken from the picture the client has seen.
@@ -2422,7 +2937,9 @@ pub fn run(
         if !real {
             ax::remember_windows(pid);
         }
-        let placed = hands.place_window(&mut window);
+        let begun = hands.begin(step);
+        let may_go = begun.is_ok();
+        let begun = begun.and_then(|b| hands.place_window(&mut window).map(|()| b));
         if let (true, Some((rect, texts)), Some(p)) = (acted, &pictured, point_of(step)) {
             let at = (rect.x + p[0], rect.y + p[1]);
             if has_moved(pid, texts, at) {
@@ -2431,14 +2948,14 @@ pub fn run(
                     i + 1,
                     steps.len()
                 );
-                let now = settled(pid).map(|w| report(pid, &w, positions, started));
+                let now = settled(pid, pages).map(|w| report(&w));
                 return Err(now.map_or(e.clone(), |now| format!("{e}\nThe window now: {now}")));
             }
         }
         // The step before may have replaced controls that keep their names.
         let passive = |s: &Step| matches!(s, Step::WaitMs(_) | Step::WaitText(_));
-        let fresh = if i > 0 && !passive(step) && quick {
-            ax::read_window(pid, READ_LIMIT).map(|w| window = w)
+        let fresh = if i > 0 && !passive(step) && quick && may_go {
+            ax::read_window(pid, READ_LIMIT, pages).map(|w| window = w)
         } else {
             Ok(())
         };
@@ -2448,45 +2965,64 @@ pub fn run(
             owners::step(pid);
             work.get_or_insert_with(owners::Work::start);
         }
-        let mut result = placed
-            .and(fresh)
-            .and_then(|()| hands.step(&mut window, step));
-        if !hands.sent && result.as_ref().is_err_and(|e| e == LEFT) {
+        let result = begun.and_then(|begun| {
+            fresh?;
+            let result = hands.step(&mut window, step, &begun);
+            if hands.sent || !result.as_ref().is_err_and(|e| e == LEFT) {
+                return result;
+            }
             // Nothing has happened yet, so the window may come back once.
             hands.enigo = None;
-            result = hands.step(&mut window, step);
-        }
+            hands.step(&mut window, step, &begun)
+        });
         acted |= hands.sent || !passive(step);
-        flashes.after(i, &at_start, &ax::window_numbers(pid));
+        flashes.after(i, &at_start, &numbers());
         // What hovering has brought up stays only as long as the pointer does.
         if !passive(step) && !matches!(step, Step::Hover(_)) {
             mouse::give_back();
         }
         if let Err(mut e) = result {
             // A wait does not find what is in such a window.
-            if let Some(title) = ax::unclear(pid).filter(|_| !real && passive(step)) {
+            if let Some(title) = unclear(pid).filter(|_| !real && passive(step)) {
                 e = format!("{e} {}", is_unclear(&title));
             }
-            let e = format!("Step {} of {} failed: {e}", i + 1, steps.len());
+            let error = e;
+            let e = format!("Step {} of {} failed: {error}", i + 1, steps.len());
             if stop::count() != ticket {
                 return Err(e);
             }
             // Often a dialog is in the way. Seeing it saves the client a call.
             ax::forget_closed(pid);
-            let now = settled(pid).map(|w| report(pid, &w, positions, started));
+            if let Some(Err(why)) = hands.web.as_ref().map(|web| web.page()) {
+                // Nothing is told of a page that has come instead.
+                let why = instead(&error, &why);
+                return Err(format!("Step {} of {} failed: {why}", i + 1, steps.len()));
+            }
+            let now = settled(pid, pages).map(|w| report(&w));
             return Err(now.map_or(e.clone(), |now| format!("{e}\nThe window now: {now}")));
         }
     }
     ax::forget_closed(pid);
+    if let Some(Err(why)) = hands.web.as_ref().map(|web| web.page()) {
+        // Without a window it is no failure, see below.
+        if ax::window_number(pid).is_some() {
+            return Err(match steps.is_empty() {
+                true => why,
+                false => format!("All steps ran. {why}"),
+            });
+        }
+    }
     // The rules of a workbook are often on another sheet, which the client
     // would not see unless it went there.
     let others = match hands.office {
-        true => settled(pid).ok().and_then(|w| hands.other_sheets(&w)),
+        true => settled(pid, pages)
+            .ok()
+            .and_then(|w| hands.other_sheets(&w)),
         false => None,
     };
-    match settled(pid) {
+    match settled(pid, pages) {
         Ok(window) => {
-            let mut result = report(pid, &window, positions, started);
+            let mut result = report(&window);
             if let Some((sheets, back)) = others {
                 result["other_sheets"] = sheets;
                 if let Some(back) = back {
@@ -2501,13 +3037,15 @@ pub fn run(
                 )
             };
             let flashed = flashes.closed_again();
-            let unclear = ax::unclear(pid).filter(|_| !real);
+            let unclear = unclear(pid).filter(|_| !real);
             if let Some(title) = &unclear {
                 result["new_window"] = json!(is_unclear(title));
             }
             if !flashed.is_empty() {
                 result["windows_closed_again"] = json!(flashed);
             } else if unclear.is_none()
+                // What the address bar holds is not told.
+                && !hands.web.as_ref().is_some_and(|web| web.has_filled())
                 && steps.iter().any(acts)
                 && before == (window.title.clone(), contents(&window))
             {
@@ -2655,6 +3193,353 @@ mod tests {
         assert_eq!(pick_index(&names, "C#"), Ok(3));
         for bad in ["Save#3", "Save#0", "Gone", ""] {
             assert!(pick_index(&names, bad).is_err(), "{bad}");
+        }
+    }
+
+    fn shop() -> View {
+        View {
+            pages: vec![Some("https://shop.example/".into())],
+            asks: false,
+        }
+    }
+    /// Hands in Chrome that reach nothing, as this process is never read.
+    fn with_hands(view: View, asks: Asks, run: impl FnOnce(&mut Hands)) {
+        let delete = control("AXButton", "Delete", None);
+        with_focus(view, asks, &|| Some(delete.clone()), run);
+    }
+    fn control(role: &str, name: &str, text: Option<&str>) -> window::Element {
+        window::Element {
+            role: role.into(),
+            name: name.into(),
+            text: text.map(String::from),
+            around: vec![Some("https://shop.example/".into())],
+            is_whole: true,
+            ..Default::default()
+        }
+    }
+    /// The same with this in the focus and at every point.
+    fn with_focus(
+        view: View,
+        asks: Asks,
+        focus: &dyn Fn() -> Option<window::Element>,
+        run: impl FnOnce(&mut Hands),
+    ) {
+        let _alone = stop::ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let shop = "https://shop.example/";
+        let areas = window::Areas {
+            frames: vec![Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+            }],
+            is_all: true,
+            ..Default::default()
+        };
+        let web = Web {
+            pages: &|address| address == Some(shop),
+            asks,
+            view: &|| view.clone(),
+            focus,
+            at: &|_| focus(),
+            areas: &|| Ok(areas.clone()),
+            behind: false,
+            typed: Cell::new(false),
+            unasked: Cell::new(false),
+            filled: Filled::default(),
+            moves: Cell::new(true),
+            begun: RefCell::default(),
+        };
+        run(&mut Hands {
+            pid: std::process::id() as i32,
+            web: Some(Rc::new(web)),
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 100.0,
+            },
+            ticket: stop::count(),
+            real: false,
+            sent: false,
+            receivers: HashMap::new(),
+            enigo: None,
+            office: false,
+            blind: false,
+            glimpse: None,
+            was_home: false,
+        });
+    }
+    #[test]
+    fn no_step_and_no_point_in_chrome_goes_without_the_check() {
+        let shop = shop();
+        let asking = View {
+            asks: true,
+            ..shop.clone()
+        };
+        let press: Step = serde_json::from_value(json!({"press": "OK"})).unwrap();
+        // Steps take a `Begun` and points a `Spot`, which only the checks give.
+        with_hands(asking, &|_| panic!("asked"), |hands| {
+            assert_eq!(hands.begin(&press).err().as_deref(), Some(window::QUESTION));
+            assert!(hands.page_point((50.0, 50.0)).is_err());
+        });
+        with_hands(shop, &|_| panic!("asked"), |hands| {
+            assert!(hands.begin(&press).is_ok());
+            assert_eq!(hands.page_point((50.0, 50.0)).unwrap().at(), (50.0, 50.0));
+            assert_eq!(hands.page_point((5.0, 5.0)).unwrap_err(), window::FRAME);
+            let own = hands.pid;
+            for receiver in [own, 1] {
+                let path = hands.page_path(&[(5.0, 5.0), (50.0, 50.0)], receiver);
+                assert!(path.is_err());
+            }
+            hands.web = None;
+            assert!(hands.page_point((5.0, 5.0)).is_ok());
+        });
+    }
+
+    #[test]
+    fn a_new_tab_is_told_and_does_not_count_as_silent() {
+        let window = |new_tab| {
+            let mut window = Window::default();
+            window.new_tab = new_tab;
+            window
+        };
+        assert!(is_silent(&window(false), true) && !is_silent(&window(true), true));
+        let told = |new_tab| describe(0, &window(new_tab), false, Instant::now());
+        assert_eq!(told(true)["new_tab"], json!(window::NEW_TAB));
+        assert_eq!(told(false).get("new_tab"), None);
+    }
+
+    #[test]
+    fn a_question_opens_only_when_the_keyboard_is_free() {
+        let shop = shop();
+        let is_free = Cell::new(false);
+        let asks = |_: &window::Wish| match is_free.get() {
+            true => Ok(()),
+            false => Err("The keyboard was still held.".to_string()),
+        };
+        with_hands(shop, &asks, |hands| {
+            let key = Pressed::of_keys(&keys::parse("return").unwrap());
+            let element = hands.page_key(key, || is_free.set(true)).unwrap();
+            assert_eq!(element.unwrap().name, "Delete");
+            // Without a question it stays.
+            is_free.set(false);
+            let key = Pressed::of_keys(&keys::parse("a").unwrap());
+            let element = hands.page_key(key, || is_free.set(true)).unwrap();
+            assert!(element.is_none() && !is_free.get());
+        });
+    }
+
+    #[test]
+    fn a_point_is_looked_at_once_more_right_before_the_real_button() {
+        let has_frame = Cell::new(false);
+        let at = || {
+            let mut there = control("AXGroup", "", None);
+            if has_frame.get() {
+                there.around.insert(0, Some("https://bank.example/".into()));
+            }
+            Some(there)
+        };
+        with_focus(shop(), &|_| panic!("asked"), &at, |hands| {
+            hands.page_point((50.0, 50.0)).unwrap();
+            // This process never comes to the front, so nothing is sent here.
+            let error = hands.may_press((50.0, 50.0), 1).unwrap_err();
+            assert!(error != window::FRAME && !hands.sent);
+            has_frame.set(true);
+            let error = hands.may_press((50.0, 50.0), 1).unwrap_err();
+            assert_eq!(error, window::FRAME);
+        });
+    }
+
+    #[test]
+    fn a_refusal_before_the_second_press_tells_that_the_first_was_sent() {
+        let frame = || {
+            let mut there = control("AXGroup", "", None);
+            there.around.insert(0, Some("https://bank.example/".into()));
+            Some(there)
+        };
+        with_focus(shop(), &|_| panic!("asked"), &frame, |hands| {
+            let error = hands.may_press((50.0, 50.0), 2).unwrap_err();
+            assert!(error.starts_with(HALF), "{error}");
+            assert!(error.contains("so nothing more was sent."), "{error}");
+            // Outside of the web the text stays as it is.
+            hands.web.take();
+            assert_eq!(
+                hands.refused(2, "Nothing was sent.".into()),
+                "Nothing was sent."
+            );
+        });
+        assert_eq!(
+            instead(HALF, "Another site."),
+            format!("{HALF}Another site.")
+        );
+        assert_eq!(instead("It broke.", "Another site."), "Another site.");
+    }
+
+    #[test]
+    fn nothing_is_sent_after_a_stop_while_the_page_was_looked_at() {
+        let shown = |address: &str| vec![Some(address.to_string())];
+        // The bars wait for a page that loads, and the user stops meanwhile.
+        let looks = Cell::new(0);
+        let bars = |role: &str, text| {
+            let look = looks.replace(looks.get() + 1);
+            if look == 1 {
+                stop::stop();
+            }
+            let is_old = look < 3;
+            Some(window::Element {
+                around: vec![],
+                outside: shown(["https://shop.example/", "https://bank.example/"][is_old as usize]),
+                ..control(role, "", text)
+            })
+        };
+        let bar = || bars("AXTextField", Some("x"));
+        let stopped = |focus: &dyn Fn() -> _, sends: &dyn Fn(&Hands) -> Result<(), String>| {
+            looks.set(0);
+            with_focus(shop(), &|_| panic!("asked"), focus, |hands| {
+                assert_eq!(sends(hands).unwrap_err(), "Stopped by the user.");
+            });
+        };
+        let escape = || Pressed::of_keys(&keys::parse("escape").unwrap());
+        stopped(&bar, &|hands| hands.page_key(escape(), || {}).map(drop));
+        let button = || bars("AXButton", None);
+        stopped(&button, &|hands| hands.page_point((50.0, 50.0)).map(drop));
+        // Behind the yes to a question it is looked at once more.
+        let expected = control("AXTextField", "", Some("x"));
+        let expected = window::Element {
+            around: vec![],
+            ..expected
+        };
+        stopped(&bar, &|hands| hands.page_still(&expected));
+        stopped(&bar, &|hands| hands.page_writes("x"));
+        // Between two letters there is only a short look.
+        let field = || control("AXTextField", "Name", Some("Ada"));
+        let left = || {
+            stop::stop();
+            Some(field())
+        };
+        stopped(&left, &|hands| {
+            let web = hands.web.as_ref().unwrap();
+            web.begun.replace(Some(field()));
+            hands.page_letters()()
+        });
+        // A drag only goes from page to page, which does not wait.
+        let page = || {
+            stop::stop();
+            Some(window::Element {
+                page: Some(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 100.0,
+                    h: 100.0,
+                }),
+                ..control("AXButton", "", None)
+            })
+        };
+        stopped(&page, &|hands| {
+            let path = hands.page_path(&[(20.0, 20.0), (50.0, 50.0)], hands.pid);
+            path.map(drop)
+        });
+        stopped(&|| None, &|hands| {
+            stop::stop();
+            hands.page_free()
+        });
+    }
+
+    #[test]
+    fn a_return_the_user_was_not_asked_about_is_asked_for_when_it_comes() {
+        let asked = RefCell::new(Vec::new());
+        let asks = |wish: &window::Wish| {
+            asked.borrow_mut().push(wish.clone());
+            Ok(())
+        };
+        // It was taken for one in the address bar, but the page has the keyboard.
+        let field = control("AXTextField", "Message", Some("I quit"));
+        let enter: Step = serde_json::from_value(json!({"key": "return"})).unwrap();
+        with_focus(shop(), &asks, &|| Some(field.clone()), |hands| {
+            hands.web.as_ref().unwrap().typed.set(true);
+            for (step, questions) in [(&enter, 0), (&Step::Open, 1), (&enter, 1)] {
+                hands.begin(step).unwrap();
+                let key = Pressed::of_keys(&keys::parse("return").unwrap());
+                hands.page_key(key, || {}).unwrap();
+                assert_eq!(asked.borrow().len(), questions, "{step:?}");
+            }
+        });
+        assert_eq!(asked.into_inner(), [window::Wish::Return("Message".into())]);
+    }
+
+    #[test]
+    fn every_letter_looks_where_the_keyboard_is() {
+        let field = || control("AXTextField", "Name", Some("Ada"));
+        let foreign = || window::Element {
+            around: ["https://bank.example/", "https://shop.example/"]
+                .map(|a| Some(a.into()))
+                .into(),
+            ..field()
+        };
+        let now = RefCell::new(field());
+        let focus = || Some(now.borrow().clone());
+        with_focus(shop(), &|_| panic!("asked"), &focus, |hands| {
+            let goes_on = hands.page_letters();
+            assert!(goes_on().is_err(), "nothing was decided");
+            hands.page_writes("ab").unwrap();
+            goes_on().unwrap();
+            goes_on().unwrap();
+            now.replace(foreign());
+            assert!(goes_on().is_err());
+            // Also the first letter of a later part of the text.
+            now.replace(field());
+            hands.page_writes("cd").unwrap();
+            let goes_on = hands.page_letters();
+            now.replace(foreign());
+            assert!(goes_on().is_err());
+            // Space would press the button that has the keyboard since the decision.
+            now.replace(field());
+            let text = Pressed::of_text("e f");
+            assert!(hands.page_key(text, || {}).unwrap().is_none());
+            let goes_on = hands.page_letters();
+            now.replace(control("AXButton", "Delete", None));
+            assert!(goes_on().is_err());
+            // Letters for a control that is no field: it was the last one decided about.
+            let letters = Pressed::of_text("ab");
+            assert!(hands.page_key(letters, || {}).unwrap().is_none());
+            hands.page_letters()().unwrap();
+            hands.web = None;
+            hands.page_letters()().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_letter_waits_for_what_the_page_does_with_the_one_before() {
+        // The page is told to have moved the keyboard some time after a letter.
+        let sent = Cell::new(Instant::now());
+        let focus = || {
+            let has_moved = sent.get().elapsed() >= window::LETTER / 2;
+            let text = (!has_moved).then_some("Ada");
+            Some(control("AXTextField", "Name", text))
+        };
+        with_focus(shop(), &|_| panic!("asked"), &focus, |hands| {
+            let web = hands.web.clone().unwrap();
+            web.begun
+                .replace(Some(control("AXTextField", "Name", Some("Ad"))));
+            sent.set(Instant::now());
+            assert!(hands.page_letters()().is_err());
+        });
+    }
+
+    #[test]
+    fn a_quoted_text_stays_in_its_place() {
+        let marks = "a\u{301}\u{302}\u{303}\u{304}b\u{301}";
+        assert_eq!(quoted(marks, 80), "a\u{301}\u{302}b\u{301}");
+        assert_eq!(quoted("aʺb˝c״d〃e❠fˮg”h", 80), "a'b'c'd'e'f'g'h");
+        assert_eq!(quoted("a\u{2800}\u{34f}\u{fe0f}b", 80), "ab");
+        // Ordinary texts stay as they are.
+        for text in [
+            "Şu an “iyi”".replace(['“', '”'], "'"),
+            "नमस्ते हिन्दी".into(),
+            "שָׁלוֹם".into(),
+        ] {
+            assert_eq!(quoted(&text, 80), text);
         }
     }
 }

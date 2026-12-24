@@ -25,6 +25,10 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$TARGET/release/cursorious" "$APP/Contents/MacOS/"
 cp LICENSE "$APP/Contents/Resources/"
+# The user gives this folder to Chrome, see "Connect Chrome…" in the menu.
+cp -R extension "$APP/Contents/Resources/"
+rm -rf "$APP/Contents/Resources/extension/test"
+find "$APP/Contents/Resources/extension" -name .DS_Store -delete
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

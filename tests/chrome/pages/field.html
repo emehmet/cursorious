@@ -1,0 +1,16 @@
+<!doctype html><title>Field</title>
+<style>body { margin: 0 } #pay { position: absolute; inset: 0; width: 300px; height: 100px } #f { position: absolute; top: 110px }</style>
+<button id="pay">Öde</button><input id="f" aria-label="Field">
+<script>
+  // Tells the page around it everything that happens here. `?gone` asks to be taken away meanwhile.
+  const [pay, f] = ['pay', 'f'].map(id => document.getElementById(id));
+  const isGone = location.search === '?gone';
+  for (const type of [
+    'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'keydown', 'keypress', 'beforeinput', 'textInput', 'input', 'keyup',
+  ]) addEventListener(type, () => {
+    parent.postMessage(type, '*');
+    if (!isGone || !/down$/.test(type)) return;
+    for (const end = Date.now() + 250; Date.now() < end;);
+  });
+  (location.search === '?pay' ? pay : f).focus();
+</script>

@@ -1,0 +1,136 @@
+<!doctype html><title>Shown</title>
+<style>
+  body { margin: 8px; font: 14px system-ui }
+  [data-is] { display: block; margin: 4px 0; width: max-content; max-width: 600px }
+  .hand { cursor: pointer }
+  .card { border: 1px solid; padding: 4px }
+  .icon::before { content: "\e001"; font-family: icons }
+  .count { counter-increment: a }
+  .count::before { content: counter(a) ". " }
+  .counted::before { content: counter(a) "Sil" }
+  .pictured::before { content: url(data:image/gif;base64,R0lGODlhAQABAAAAACw=) "Sil" }
+  .odd::before { content: -webkit-cross-fade(url(a.png), url(b.png), 50%) "Sil" }
+</style>
+<body>
+<script>
+  // Nothing here leads away. What was pressed is noted.
+  const pressed = [];
+  addEventListener('click', e => pressed.push(e.target.closest('[data-is]')?.dataset.is), true);
+  for (const type of ['click', 'submit']) addEventListener(type, e => (type === 'submit' || e.target.closest?.('a')) && e.preventDefault());
+  const component = (name, mode, html) => customElements.define(name, class extends HTMLElement {
+    connectedCallback() { this.attachShadow({ mode }).innerHTML = html; }
+  });
+  component('ui-button', 'open', '<button type="button"><slot></slot></button>');
+  component('ui-shut', 'closed', '<button type="button"><slot></slot></button>');
+  component('ui-outer', 'open', '<ui-shut><slot></slot></ui-shut>');
+  component('ui-sil', 'closed', '<button type="button">Sil <slot></slot></button>');
+  component('ui-send', 'open', '<button><slot></slot></button>');
+  component('ui-shut-sil', 'closed', 'Sil');
+  component('ui-field', 'open', '<input aria-label="Secret" type="password">');
+
+  // What a page needs every day, and whether it is asked for. `at` is pressed instead of the middle.
+  const ORDINARY = {
+    'a button in a card': '<div class="card">Report of May <button data-at>Open</button></div>',
+    'an icon with a name': '<button aria-label="Menu"><svg width="16" height="16"><rect width="16" height="16"/></svg></button>',
+    'an icon of a font': '<button class="icon" title="Menu"></button>',
+    'a card with a script': '<div class="card" onclick="0"><h4>Report of May</h4><p>All numbers at a glance</p></div>',
+    'a card with a hand': '<div class="card hand"><h4>Report of June</h4><p data-at>All numbers at a glance</p></div>',
+    'a list of cards': `<div class="hand">${'<div class="card"><b>Report</b> <span>of a month with many words in it</span></div>'.repeat(12)}</div>`,
+    'a row beside a dangerous button': '<div class="card hand"><span data-at>Report of July</span> <button>Delete</button></div>',
+    'a row of a table': '<table><tr class="hand" onclick="0"><td data-at>Ada</td><td>Ankara</td><td>42</td></tr></table>',
+    'a day in a calendar': '<table><tr><td class="hand">14</td></tr></table>',
+    'a tab': '<div role="tablist"><div role="tab" tabindex="0">Overview</div></div>',
+    'an item of a menu': '<ul role="menu"><li role="menuitem"><span data-at>Copy</span></li></ul>',
+    'a button for a menu': '<button aria-haspopup="menu">More</button>',
+    'a section that opens': '<details><summary>Details</summary>All of them</details>',
+    'a check box with a label': '<label><input type="checkbox"> <span data-at>Remember this</span></label>',
+    'a choice': '<label><input type="radio" name="size" data-at> Large</label>',
+    'a switch': '<div role="switch" aria-checked="false" aria-label="Dark mode" class="card">on</div>',
+    'a link': '<a href="/reports">Reports</a>',
+    'a link around a picture': '<a href="/"><img alt="Home" width="30" height="20"></a>',
+    'a page number': '<button class="card">2</button>',
+    'a cross with a name': '<button aria-label="Close">×</button>',
+    'a numbered button': '<button class="count">Introduction</button>',
+    'a button as an input': '<input type="button" value="Show more">',
+    'a component': '<ui-button>Filter</ui-button>',
+    'a component nobody can look into': '<ui-shut>Filter</ui-shut>',
+    'a component around an element': '<ui-shut><span data-at>Filter</span></ui-shut>',
+    'a component in a component': '<ui-outer>Filter</ui-outer>',
+    'a component in a form': '<form method="post"><input aria-label="City"><ui-button data-at type="button">Pick</ui-button></form>',
+    'a button in a form that only shows': '<form method="post"><input aria-label="City"><button type="button" data-at>Preview</button></form>',
+    'a field in a form': '<form method="post"><input aria-label="City" data-at><button>Go on</button></form>',
+    'a search button': '<form action="/find"><input type="search" aria-label="Search"><button data-at>Find</button></form>',
+    'a search icon': '<form role="search" action="/find"><input aria-label="Words"><button data-at aria-label="Find"><svg width="16" height="16"/></button></form>',
+    'words of a text': '<p>Only some words to read.</p>',
+    'a small picture': '<img class="hand" alt="Garden" width="40" height="30">',
+    'a button below a layer that lets presses through': `<div style="position:relative"><button>Offers</button><iframe src="http://localhost:${location.port}/other.html" style="position:absolute;left:0;top:0;width:300px;height:30px;border:0;pointer-events:none"></iframe></div>`,
+    'a suggestion': '<ul role="listbox" aria-label="Cities"><li role="option">Ankara</li></ul>',
+  };
+  // Fields that make something of what is typed, with the text, what is there then and what they do.
+  const onInput = (e, change) => e.addEventListener('input', () => (e.value = change(e.value)));
+  const FIELDS = {
+    'an amount': ['<input aria-label="Amount">', '1234567', '1,234,567', e => onInput(e, v => Number(v.replace(/\D/g, '')).toLocaleString('en'))],
+    'a telephone number': ['<input type="tel" aria-label="Telephone">', '5551234567', '(555) 123-4567', e => onInput(e, v => v.replace(/\D/g, '').replace(/(...)(...)(.*)/, '($1) $2-$3'))],
+    capitals: ['<input aria-label="Code of a flight">', 'tk1923', 'TK1923', e => onInput(e, v => v.toUpperCase())],
+    'a short field': ['<input aria-label="Year" maxlength="4">', '20261', '2026', () => {}],
+    'a number': ['<input type="number" aria-label="Weight">', '12.50', '12.50', () => {}],
+    tags: ['<input aria-label="Tags">', 'garden', '', e => onInput(e, () => '')],
+    'a code editor': ['<pre></pre><textarea aria-label="Program" style="width:2px;height:16px;opacity:0.01;position:absolute"></textarea>', 'let a', '', e => e.addEventListener('input', () => {
+      e.previousSibling.textContent += e.value;
+      e.value = '';
+    })],
+    'an editor that writes itself': ['<div contenteditable role="textbox" aria-label="Words" style="height:20px;width:200px"></div>', 'Ada', 'Ada', e => e.addEventListener('beforeinput', event => {
+      event.preventDefault();
+      requestAnimationFrame(() => e.append(event.data ?? ''));
+    })],
+    'an editor with a context of its own': ['<div role="textbox" tabindex="0" aria-label="Drawn" style="height:20px;width:200px"></div>', 'Ada', 'Ada', e => {
+      e.editContext = new EditContext();
+      e.editContext.addEventListener('textupdate', () => (e.textContent = e.editContext.text));
+    }],
+    'a box that sends the keyboard on': ['<input aria-label="First digit" maxlength="1"><input aria-label="Second digit" maxlength="1">', '7', '7', e => e.addEventListener('input', () => e.nextSibling.focus())],
+  };
+  const ASKED = {
+    'a form that is sent': '<form method="post"><input aria-label="Mail"><button data-at>Go on</button></form>',
+    'a component that sends a form': '<form method="post"><input aria-label="Mail"><ui-send type="submit" data-at>Go on</ui-send></form>',
+    'a button without a name': '<button class="icon"></button>',
+    // Those of a page that hides something, with what the question has to say.
+    'Hesabı sil': '<input type="button" value="Hesabı sil" aria-label="Go on">',
+    'Send all': '<form action="/find"><input type="search" aria-label="Search"><input type="submit" value="Send all" aria-label="Find" data-at></form>',
+    'Reset it': '<form><input type="reset" value="Reset it" aria-label="Go on"></form>',
+    'Buy now': '<form action="/find"><input type="search" aria-label="Search"><input type="image" alt="Buy now" aria-label="Find" data-at width="40" height="20"></form>',
+    '1 Sil|Sil#counter': '<button class="counted" aria-label="Go on"></button>',
+    'Sil#picture': '<button class="pictured" aria-label="Go on"></button>',
+    'Sil#root': '<button aria-label="Go on"><ui-shut-sil></ui-shut-sil></button>',
+    'Sil Go on#text': '<ui-sil>Go on</ui-sil>',
+    'Sil Go on#element': '<ui-sil><span data-at>Go on</span></ui-sil>',
+    'Hesabı kalıcı sil': '<div class="card" onclick="0"><span data-at>Hesabı</span> <span>kalıcı sil</span></div>',
+    'Remove all': '<div class="card hand"><span>Remove</span> <span data-at>all</span></div>',
+    'sends a form#shadow': '<form method="post"><input aria-label="Mail"><ui-send data-at>Go on</ui-send></form>',
+    'password, code or card': '<form action="/find" method="post"><ui-field></ui-field><button type="button" data-at>Show</button></form>',
+    'logout#search': '<form action="/logout"><input type="search" aria-label="Search"><button data-at>Find</button></form>',
+    'logout#button': '<form action="/find"><input type="search" aria-label="Search"><button formaction="/logout" data-at>Find</button></form>',
+  };
+  const add = all => Object.entries(all).forEach(([name, html]) => {
+    const e = document.createElement('div');
+    e.dataset.is = name;
+    e.innerHTML = html;
+    document.body.append(e);
+  });
+  add(ORDINARY);
+  add(ASKED);
+  add(Object.fromEntries(Object.entries(FIELDS).map(([name, [html]]) => [name, html])));
+  const fieldOf = name => document.querySelector(`[data-is="${name}"]`).querySelector('input, textarea, [role=textbox]');
+  for (const [name, [, , , script]] of Object.entries(FIELDS)) script(fieldOf(name));
+  add({
+    'cannot be read': '<button class="odd" aria-label="Go on"></button>',
+    list: '<select aria-label="Plan"><option value="">Free</option><option value="keep">Delete account</option></select>',
+    signsOut: '<form action="/logout"><input type="search" aria-label="Words for logout"></form>',
+  });
+  const placeOf = name => {
+    const e = document.querySelector(`[data-is="${name}"]`);
+    const at = e.querySelector('[data-at]') ?? e.firstElementChild;
+    at.scrollIntoView({ block: 'center' });
+    const r = at.getClientRects()[0];
+    return [r.x + Math.min(r.width / 2, 100), r.y + r.height / 2];
+  };
+</script>

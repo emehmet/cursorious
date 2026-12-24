@@ -1,0 +1,19 @@
+<!doctype html><title>Unsaved</title>
+<textarea id="text"></textarea>
+<a id="leave" href="/other.html">Leave</a>
+<button id="script">Leave by script</button>
+<a id="blank" target="_blank" href="/other.html?blank">New tab</a>
+<script>
+  addEventListener('beforeunload', e => {
+    if (document.getElementById('text').value) e.preventDefault();
+    // False when only the guard has asked.
+    sessionStorage.asked = e.isTrusted;
+  });
+  // In a frame it has a draft from the start, and leaves by itself when told so.
+  if (location.search === '?half') document.getElementById('text').value = 'half';
+  onmessage = ({ data, source }) => {
+    if (data === 'leave') location.href = '/other.html?framed';
+    if (data === 'text') source.postMessage(document.getElementById('text').value, '*');
+  };
+  document.getElementById('script').onclick = () => { location.href = '/other.html'; };
+</script>

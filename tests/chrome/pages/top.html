@@ -1,0 +1,13 @@
+<!doctype html><title>Top</title>
+<style>#pay { position: absolute; inset: 0; width: 600px; height: 300px } #f { position: absolute; top: 320px }</style>
+<button id="pay">Öde</button><input id="f" aria-label="Field">
+<script>
+  // The page before. The server hears of everything that happens in it, also when it comes back.
+  const log = what => navigator.sendBeacon(`/log?${what}&${Math.random()}`);
+  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'click', 'keydown', 'keypress', 'beforeinput', 'input']) addEventListener(type, () => log(type), true);
+  const own = document.getElementById(location.search.includes('field') ? 'f' : 'pay');
+  addEventListener('pageshow', ({ persisted }) => {
+    log(persisted ? 'back' : 'shown');
+    own.focus();
+  });
+</script>

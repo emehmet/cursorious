@@ -1,0 +1,10 @@
+<!doctype html><title>Mirror</title>
+<label>Mail <input id="mail"></label><label>Password <input id="password" type="password" value="hunter22secret"></label>
+<div contenteditable role="textbox" aria-label="Note" id="note" style="width:300px;height:30px"></div>
+<script>
+  // Shows the password in a plain field, or changes what is typed on its own.
+  const [mail, password, note] = ['mail', 'password', 'note'].map(id => document.getElementById(id));
+  let shows = () => `Yours: ${password.value}`;
+  mail.oninput = () => (mail.value = shows(mail.value));
+  note.oninput = () => (note.textContent = shows(note.textContent));
+</script>

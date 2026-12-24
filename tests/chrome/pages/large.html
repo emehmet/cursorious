@@ -1,0 +1,9 @@
+<!doctype html><title>Large</title>
+<script>
+  // About as many nodes as a very long article.
+  const parts = [];
+  for (let i = 0; i < 5000; i++) {
+    parts.push(`<p>Paragraph ${i} has <a href="#${i}">a link ${i}</a> and some more words behind it, as they do.</p>`);
+  }
+  document.write(parts.join(''));
+</script>

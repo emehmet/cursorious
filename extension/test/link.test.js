@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  alarms, ask, atStart, attached, calls, closePort, eventsSent, happens, hold, leftAtStart, methods, port, sent, settle, start, tooEarly, until,
+} from './fake.js';
+import { SITE, aim, begin, holdPress } from './page.js';
+
+test('a tab an earlier worker has left attached is let go', () => {
+  const mine = atStart.filter(c => c.tab === 77).map(c => c.method);
+  assert.ok(mine.includes('Page.stopLoading'));
+  assert.equal(mine.at(-1), 'detach');
+  assert.ok(!tooEarly, 'its guards are still on');
+  assert.ok(!atStart.some(c => c.tab === 79));
+  assert.deepEqual(leftAtStart, []);
+});
+
+test('the extension greets first and says which tab is shown', async () => {
+  await start();
+  assert.deepEqual(sent[0], { event: 'hello', protocol: 1, version: '1.2.0' });
+  assert.deepEqual(sent[1], { event: 'visible', tab: 1, before: null, focused: true, opener: null });
+});
+
+test('a command from before a stop is dropped', async () => {
+  await start();
+  await ask('stop', { stop: 3 });
+  assert.deepEqual(await ask('activate', { stop: 2, tab: 5 }), { error: 'stopped' });
+  assert.deepEqual(methods(5), []);
+  assert.deepEqual(await ask('activate', { stop: 3, tab: 5 }), { ok: {} });
+});
+
+test('after a disconnect one alarm is set', async () => {
+  await start();
+  closePort();
+  await settle();
+  assert.equal(alarms.length, 1);
+  assert.equal(alarms[0].delayInMinutes, 0.5);
+  // Whoever wakes it first, there is one port.
+  const old = port;
+  chrome.alarms.onAlarm.fire({ name: alarms[0].name });
+  const next = port;
+  assert.notEqual(next, old);
+  chrome.alarms.onAlarm.fire({ name: alarms[0].name });
+  chrome.runtime.onStartup.fire();
+  chrome.runtime.onInstalled.fire({ reason: 'update' });
+  assert.equal(port, next);
+  assert.equal(alarms.length, 1);
+});
+
+test('a new port counts stops from the beginning', async () => {
+  await start();
+  await ask('stop', { stop: 3 });
+  await start();
+  assert.deepEqual(await ask('activate', { stop: 0, tab: 5 }), { ok: {} });
+});
+
+test('what an earlier port asked for ends with it', async () => {
+  await start();
+  await ask('attach', { tab: 7, stop: 3 });
+  begin();
+  const { ok } = await ask('aim', { tab: 7, sites: [SITE], x: 1, y: 1, stop: 3 });
+  const go = holdPress();
+  calls.length = 0;
+  port.onMessage.fire({ id: 1, stop: 3, cmd: 'press', tab: 7, aim: ok.token, count: 1 });
+  await until('the press', () => methods(7).includes('Input.dispatchMouseEvent'));
+  await start();
+  await ask('attach', { tab: 7 });
+  go();
+  await settle();
+  assert.ok(!methods(7).includes('Input.dispatchMouseEvent'));
+  // The application counts its ids from the beginning too.
+  assert.ok(!sent.some(m => m.id === 1));
+});
+
+test('a dialog is answered while a press waits', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  begin();
+  const { ok } = await aim();
+  const go = holdPress();
+  calls.length = 0;
+  const press = ask('press', { tab: 7, aim: ok.token, count: 1 });
+  await until('the press', () => methods(7).includes('Input.dispatchMouseEvent'));
+  happens(7, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Sure?' });
+  const [{ dialog }] = eventsSent('dialog');
+  assert.deepEqual(await ask('dialog', { tab: 7, dialog, accept: true }), { ok: { accepted: true } });
+  assert.deepEqual(calls.at(-1).params, { accept: true });
+  go();
+  assert.deepEqual(await press, { ok: { sure: true } });
+});
+
+test('a held request is decided while go waits', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  const done = hold('Page.navigate');
+  const go = ask('go', { tab: 7, url: 'https://b.example/' });
+  await settle();
+  happens(7, 'Fetch.requestPaused', {
+    requestId: 'r', frameId: 'main 7', request: { url: 'https://b.example/' },
+  });
+  await until('held', () => eventsSent('held').length);
+  assert.deepEqual(await ask('held', { hold: eventsSent('held')[0].hold, allow: true }), { ok: {} });
+  assert.equal(calls.at(-1).method, 'Fetch.continueRequest');
+  done();
+  assert.deepEqual(await go, { ok: {} });
+});
+
+test('a stop in the middle of attach leaves no tab attached', async () => {
+  for (const method of ['attach', 'Page.enable', 'Fetch.enable', 'Target.setAutoAttach']) {
+    await start();
+    const go = hold(method);
+    const attach = ask('attach', { tab: 7 });
+    await until(method, () => methods(7).includes(method));
+    const stop = ask('stop', { stop: 1 });
+    await settle();
+    go();
+    assert.deepEqual(await attach, { error: 'stopped' }, method);
+    assert.deepEqual(await stop, { ok: {} });
+    assert.equal(attached.size, 0, method);
+    // Nothing of the old one gets in the way of the next.
+    assert.deepEqual(await ask('attach', { tab: 7, stop: 1 }), { ok: {} }, method);
+    assert.ok(attached.has(7));
+  }
+});
+
+test('an error always has a text', async () => {
+  await start();
+  assert.deepEqual(await ask('eval'), { error: 'Unknown command: eval' });
+  assert.deepEqual(await ask('toString'), { error: 'Unknown command: toString' });
+  await ask('attach', { tab: 7 });
+  const fail = error => (chrome.tabs.update = () => Promise.reject(error));
+  const { update } = chrome.tabs;
+  for (const [error, text] of [
+    [undefined, 'Chrome gave no reason.'],
+    [new Error(''), 'Chrome gave no reason.'],
+    [new Error('{"code":-32000,"message":"No such tab"}'), 'No such tab'],
+    [new Error('Plain'), 'Plain'],
+  ]) {
+    fail(error);
+    assert.deepEqual(await ask('activate', { tab: 1 }), { error: text });
+  }
+  chrome.tabs.update = update;
+});
