@@ -145,9 +145,10 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
     let text = |t: &str, max: usize, allowed: &[char]| {
         let refused = |c: char| c.is_control() && !allowed.contains(&c);
         if t.is_empty() || t.chars().count() > max || t.chars().any(refused) {
-            let breaks = match allowed.contains(&'\n') {
-                true => "with \\n and \\t as the only control characters. \\n presses Return.",
-                false => "without line breaks. Use a key step for Return.",
+            let breaks = match allowed {
+                [] => "without line breaks. Use a key step for Return.",
+                ['\n'] => "with \\n as the only control character.",
+                _ => "with \\n and \\t as the only control characters. \\n presses Return.",
             };
             Err(format!("Text must be 1 to {max} characters {breaks}"))
         } else {
@@ -187,7 +188,7 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
                     .iter()
                     .map(|(_, text)| text)
                     .filter(|t| !t.is_empty())
-                    .try_for_each(|t| plain(t, 2000))?
+                    .try_for_each(|t| text(t, 2000, &['\n']))?
             }
             Step::Scroll(p) => finite(p)?,
             Step::DragTo(h) => finite(&[h.from[0], h.from[1], h.to[0], h.to[1]])?,
@@ -1148,6 +1149,26 @@ pub(crate) fn pick_index(names: &[&str], query: &str) -> Result<usize, String> {
     Err(format!("No control is named \"{query}\"."))
 }
 
+/// The name of a field to fill in. Buttons beside it often have the same one, as Replace
+/// in the bar for finding, and only the field can be meant then.
+pub(crate) fn field_named(controls: &[(&str, &str)], query: &str) -> String {
+    const FILLED: [&str; 4] = ["TextField", "TextArea", "ComboBox", "PopUpButton"];
+    let wanted = query.trim().to_lowercase();
+    let same = controls
+        .iter()
+        .filter(|(_, name)| !wanted.is_empty() && name.trim().to_lowercase() == wanted);
+    let mut fields = same
+        .enumerate()
+        .filter(|(_, (role, _))| FILLED.contains(role));
+    match (fields.next(), fields.next()) {
+        (Some((i, _)), None) => format!("{query}#{}", i + 1),
+        _ => query.to_string(),
+    }
+}
+pub(crate) fn one_line(name: &str) -> String {
+    format!("\"{name}\" takes one line, so nothing was filled in. Send the text without \\n.")
+}
+
 /// Whether a cell shows what was typed. 1246.80 becomes 1246.8.
 fn same_value(shown: &str, typed: &str) -> bool {
     let (shown, typed) = (shown.trim(), typed.trim());
@@ -2101,16 +2122,15 @@ impl<'a> Hands<'a> {
         let mut _active = None;
         if let Some(target) = behind {
             // An item acts on the window with the keyboard, and many are only
-            // available while the application is active.
-            if !item.enabled || !ax::has_keys(self.pid) {
-                _active = self.hold_keys(&target)?;
+            // available while the application is active. Measured: for about a second
+            // after the last step one is still called available that does nothing.
+            _active = self.hold_keys(&target)?;
+            item = ax::menu_item(self.pid, path, self.web.is_some())?;
+            // Many applications update their menus only a second after that.
+            let until = Instant::now() + ms(1500);
+            while !item.enabled && Instant::now() < until {
+                self.pause(ms(40))?;
                 item = ax::menu_item(self.pid, path, self.web.is_some())?;
-                // Many applications update their menus only a second after that.
-                let until = Instant::now() + ms(1500);
-                while !item.enabled && Instant::now() < until {
-                    self.pause(ms(40))?;
-                    item = ax::menu_item(self.pid, path, self.web.is_some())?;
-                }
             }
         }
         if !item.enabled {
@@ -2384,8 +2404,12 @@ impl<'a> Hands<'a> {
         if behind.is_none() {
             self.front()?;
         }
+        let has_breaks = text.contains('\n');
         if window.seen {
-            return self.fill_seen(window, name, text);
+            return match has_breaks {
+                true => Err(one_line(name)),
+                false => self.fill_seen(window, name, text),
+            };
         }
         self.expect(window, name)?;
         // The caption of a field may be drawn before the field.
@@ -2396,7 +2420,20 @@ impl<'a> Hands<'a> {
             self.pause(ms(40))?;
             *window = self.read_window()?;
         }
+        let named: Vec<(&str, &str)> = window
+            .controls
+            .iter()
+            .map(|c| (c.role, c.name.as_str()))
+            .collect();
+        // In Chrome it was asked about the name as it was sent.
+        let name = &match self.web {
+            None if pick(&window.controls, name).is_err() => field_named(&named, name),
+            _ => name.to_string(),
+        };
         let field = pick(&window.controls, name)?;
+        if has_breaks && field.role != "TextArea" {
+            return Err(one_line(name));
+        }
         if field.role == "PopUpButton" {
             return self.choose(window, name, text);
         }
@@ -2412,6 +2449,14 @@ impl<'a> Hands<'a> {
             self.wait_for(|| field.rect().is_some())?;
         }
         self.show(field, false);
+        // No key, as Return sends the text in some applications.
+        if has_breaks {
+            self.sent = true;
+            return match self.put(field, text)? {
+                true => Ok(()),
+                false => Err(format!("\"{name}\" now holds \"{}\". It does not take several lines at once. Press it and use type, where \\n presses Return.", shorten(&holds()))),
+            };
+        }
         if let Some(target) = behind {
             return self.fill_behind(&target, field, name, text);
         }
@@ -3133,7 +3178,10 @@ impl<'a> Hands<'a> {
                 if !window.cells.is_empty()
                     && fields.iter().all(|(n, _)| ax::cell_address(n).is_some()) =>
             {
-                self.fill_cells(window, fields)
+                match fields.iter().find(|(_, text)| text.contains('\n')) {
+                    Some((name, _)) => Err(one_line(name)),
+                    None => self.fill_cells(window, fields),
+                }
             }
             Step::Fill(Fields(fields)) => fields
                 .iter()
@@ -3523,12 +3571,14 @@ mod tests {
             json!([{"fill":{}}]),
             json!([{"move":{"item":"A"}}]),
             json!([{"move":{"item":"A","above":"B","below":"C"}}]),
-            json!([{"fill":{"Name":"two\nlines"}}]),
+            json!([{"fill":{"Name":"two\ttabs"}}]),
+            json!([{"fill":{"Name":"a\r\nb"}}]),
             json!([{"click":[1e9,2]}]),
             json!([{"press":"A","type":"B"}]),
         ] {
             assert!(steps(bad.clone()).is_err(), "{bad}");
         }
+        assert!(steps(json!([{"fill":{"Note":"two\nlines"}}])).is_ok());
     }
 
     #[test]
@@ -3576,6 +3626,17 @@ mod tests {
         assert_eq!(pick_index(&names, "cancel"), Ok(2));
         assert!(pick_index(&names, "Save").is_err());
         assert_eq!(pick_index(&names, "Save#2"), Ok(1));
+        let bar = [
+            ("Button", "Replace"),
+            ("TextField", "replace"),
+            ("CheckBox", "Replace"),
+            ("TextField", "Find"),
+            ("TextField", "Find"),
+        ];
+        assert_eq!(field_named(&bar, "Replace"), "Replace#2");
+        for unclear in ["Find", "Done", "Find#2", ""] {
+            assert_eq!(field_named(&bar, unclear), unclear);
+        }
         assert_eq!(pick_index(&names, "C#"), Ok(3));
         for bad in ["Save#3", "Save#0", "Gone", ""] {
             assert!(pick_index(&names, bad).is_err(), "{bad}");

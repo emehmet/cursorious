@@ -339,6 +339,7 @@ and keys go to that window only.
 |---|---|
 | Press controls or displayed text by name | `{"press": ["Bold", "Save#2"]}` |
 | Fill text fields, choose pop-up items, check the result | `{"fill": {"Full name": "Ada", "Seats": "4"}}` |
+| Fill a text area with several lines, without pressing Return | `{"fill": {"Note": "First line\nSecond line"}}` |
 | Fill cells in LibreOffice | `{"fill": {"B2": "paid", "C2": "12.50"}}` |
 | Choose from the menu bar, without opening it | `{"menu": ["File", "Save"]}` |
 | List what a menu holds | `{"menu": ["File"]}` |

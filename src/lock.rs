@@ -5,7 +5,7 @@
 //! or types there reaches nothing, and everything else stays theirs. When the
 //! agent needs the real pointer and keyboard, the whole screen is kept. A sign
 //! says so, and a click that is held back brings a warning. For work in a tab of
-//! Chrome there is only the sign, and nothing but a click on Stop is kept.
+//! Chrome there is only the sign, and nothing but a click on that is kept.
 //!
 //! Two presses of Escape or a click on the stop button end it at once. The
 //! input is held back by an event listener of this process. If the process
@@ -152,8 +152,14 @@ const BESIDE: u8 = 2;
 static HELD: AtomicU32 = AtomicU32::new(0);
 /// Where the stop buttons are: left, top, right and bottom on the screen.
 static BUTTONS: Mutex<Vec<[f64; 4]>> = Mutex::new(Vec::new());
-/// Where the sign for a window is. A click on it leads to that window.
+/// Where the sign for a window or a tab is. A click on that for a window leads there,
+/// and none reaches what is behind it.
 static SIGN: Mutex<Vec<[f64; 4]>> = Mutex::new(Vec::new());
+/// Where the sign was that the user has just stopped with, and when. It is gone at
+/// once, but the second click of a double click is still meant for it.
+type Stopped = Option<(Instant, Vec<[f64; 4]>)>;
+static STOPPED: Mutex<Stopped> = Mutex::new(None);
+const SECOND_CLICK: Duration = Duration::from_millis(700);
 
 /// Goes up each time the whole screen is given back.
 static SCREENS: AtomicU64 = AtomicU64::new(0);
@@ -390,6 +396,17 @@ fn is_on_sign(at: (f64, f64)) -> bool {
     is_in(&guard(&SIGN), at)
 }
 
+fn has_just_stopped() -> bool {
+    let stopped = guard(&STOPPED);
+    stopped
+        .as_ref()
+        .is_some_and(|(at, _)| at.elapsed() < SECOND_CLICK)
+}
+fn is_on_stopped(at: (f64, f64)) -> bool {
+    let is_there = |s: &Stopped| s.as_ref().is_some_and(|(_, places)| is_in(places, at));
+    has_just_stopped() && is_there(&guard(&STOPPED))
+}
+
 /// The user wants to see the window that is kept from them. The agent goes on.
 /// The click itself reaches nothing in it.
 fn show_window() {
@@ -410,6 +427,9 @@ fn show_window() {
 
 /// Whether the agent has what this click, scrolling or key of the user is for.
 fn is_kept(kind: u32, event: Ref) -> bool {
+    if tap::is_press(kind) && is_on_stopped(unsafe { mouse::place(event) }) {
+        return true;
+    }
     if !LOCKED.load(SeqCst) {
         return false;
     }
@@ -417,10 +437,13 @@ fn is_kept(kind: u32, event: Ref) -> bool {
     if is_screen {
         return true;
     }
-    if tap::is_press(kind) && is_on_stop(unsafe { mouse::place(event) }) {
-        return true;
+    if kind != KEY_DOWN {
+        let at = unsafe { mouse::place(event) };
+        if is_on_stop(at) || is_on_sign(at) {
+            return true;
+        }
     }
-    // Beside a tab everything is the user's.
+    // Beside a tab everything else is the user's.
     let Some(claim) = claimed() else {
         return false;
     };
@@ -433,7 +456,7 @@ fn is_kept(kind: u32, event: Ref) -> bool {
     }
     let at = unsafe { mouse::place(event) };
     if tap::is_press(kind) {
-        return is_on_sign(at) || claim.holds_at(at);
+        return claim.holds_at(at);
     }
     // Scrolling comes in bursts at one place.
     type Seen = (Instant, (f64, f64), Claim, bool);
@@ -491,8 +514,13 @@ extern "C" fn on_event(_proxy: Ref, kind: u32, event: Ref, info: Ref) -> Ref {
         }
     } else if tap::is_press(kind) {
         let at = mouse::of_user(unsafe { mouse::place(event) });
+        if is_on_stopped(at) {
+            return nothing;
+        }
         if is_on_stop(at) {
             eprintln!("Stopped with the button.");
+            let places = [guard(&SIGN).clone(), guard(&BUTTONS).clone()].concat();
+            *guard(&STOPPED) = Some((Instant::now(), places));
             stop::stop();
             return nothing;
         }
@@ -519,7 +547,7 @@ fn listen(ready: &Sender<bool>) {
                 free(place);
             }
         }
-        !LOCKED.load(SeqCst)
+        !LOCKED.load(SeqCst) && !has_just_stopped()
     };
     let ends = || {
         // While nobody can reserve it again.
@@ -831,7 +859,7 @@ fn appear(mtm: MainThreadMarker, title: &str, of: Option<&(Kept, String)>) {
         if let Some(button) = pill.button {
             buttons.push([x + button, y + 10.0, x + width - 10.0, y + 46.0]);
         }
-        if matches!(kept, Some(Kept::Window(_))) {
+        if matches!(kept, Some(Kept::Window(_) | Kept::Tab(_))) {
             places.push([x, y, x + width, y + HEIGHT]);
         }
         panel.orderFrontRegardless();
@@ -943,7 +971,8 @@ pub mod tests {
         *guard(&KEPT) = all.map(|kept| Some((kept?, "Claude".into())));
         LOCKED.store(true, SeqCst);
         *guard(&BUTTONS) = vec![[10.0, 20.0, 30.0, 40.0]];
-        *guard(&SIGN) = vec![];
+        *guard(&SIGN) = vec![[2.0, 20.0, 30.0, 40.0]];
+        *guard(&STOPPED) = None;
     }
     fn tab() -> Option<Kept> {
         Some(Kept::Tab("https://shop.example".into()))
@@ -957,21 +986,25 @@ pub mod tests {
     }
 
     #[test]
-    fn a_tab_keeps_nothing_but_the_stop_button() {
+    fn a_tab_keeps_nothing_but_the_sign() {
         let _alone = guard(&stop::ALONE);
         keep([None, tab()]);
         let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
         assert!(!is_held_back(&key));
         let wheel = CGScrollEventUnit::Line;
         let scrolling = CGEvent::new_scroll_wheel_event2(None, wheel, 1, 3, 0, 0).unwrap();
-        CGEvent::set_location(Some(&scrolling), CGPoint::new(15.0, 25.0));
-        assert!(!is_held_back(&scrolling));
-        for (x, y) in [(5.0, 25.0), (300.0, 300.0)] {
-            for kind in [CGEventType::LeftMouseDown, CGEventType::LeftMouseUp] {
-                assert!(!is_held_back(&mouse_at(kind, x, y)));
-            }
+        for (x, is_on_it) in [(300.0, false), (15.0, true)] {
+            CGEvent::set_location(Some(&scrolling), CGPoint::new(x, 25.0));
+            assert_eq!(is_held_back(&scrolling), is_on_it);
         }
         let stops = stop::count();
+        // Beside the button nothing stops, but nothing behind the sign is clicked.
+        for (x, y, is_on_it) in [(5.0, 25.0, true), (300.0, 300.0, false)] {
+            for kind in [CGEventType::LeftMouseDown, CGEventType::LeftMouseUp] {
+                assert_eq!(is_held_back(&mouse_at(kind, x, y)), is_on_it);
+            }
+        }
+        assert_eq!(stop::count(), stops);
         assert!(is_held_back(&mouse_at(
             CGEventType::LeftMouseDown,
             15.0,
@@ -988,6 +1021,19 @@ pub mod tests {
             15.0,
             25.0
         )));
+        // The second click of a double click, and what comes later.
+        let click = [CGEventType::LeftMouseDown, CGEventType::LeftMouseUp];
+        vanish();
+        for (x, is_there) in [(15.0, true), (300.0, false)] {
+            for kind in click {
+                assert_eq!(is_held_back(&mouse_at(kind, x, 25.0)), is_there);
+            }
+        }
+        assert_eq!(stop::count(), stops + 1);
+        guard(&STOPPED).as_mut().unwrap().0 -= SECOND_CLICK;
+        for kind in click {
+            assert!(!is_held_back(&mouse_at(kind, 15.0, 25.0)));
+        }
     }
     #[test]
     fn a_question_keeps_the_tab_and_the_sign() {

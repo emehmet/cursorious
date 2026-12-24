@@ -72,12 +72,13 @@ export default async t => {
       await sleep(300);
       ok(`${what} in front gives no file without a yes`, (await got()) === null, result, await got());
     } else {
-      const isRefused = /keys do not reach/.test(result.error) && !result.asked.length;
+      // They do not reach it there, so the user is asked for the front, and says no here.
+      const isRefused = /needs the window in front.*It was not sent/.test(result.error) && result.asked.length === 1;
       if (isRefused) refused++;
-      ok(`${what} behind other windows is told to do nothing`, isRefused, result);
+      ok(`${what} behind other windows needs a yes for the front`, isRefused, result);
     }
   }
-  ok('keys were refused behind other windows at least once', refused);
+  ok('that was seen at least once', refused);
   ok('and no file has arrived by them', (await got()) === null, await got());
 
   const chosen = await call({ press: 'one.txt' });

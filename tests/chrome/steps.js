@@ -26,6 +26,15 @@ export default async t => {
   const wanted = ['Ada Löwe 😀', '2026-12-23', 'pe'].map(value => [value, value, value]);
   ok('fields are filled and an option is chosen, and the page hears of it', JSON.stringify(values) === JSON.stringify(wanted) &&
     (await js('at("note").innerText.trim()')) === 'Hello there', filled.error, values);
+  // A button beside the area has the same name, and Return would be told there.
+  await js(`void document.body.insertAdjacentHTML('afterbegin', '<div id="lines"><button>Lines</button><textarea aria-label="Lines">old</textarea></div>')`);
+  await js(`void (window.returns = 0, addEventListener('keydown', () => returns++, true))`);
+  const several = await run({ fill: { Lines: 'one\n\ntwo', Note: 'first\nsecond' } });
+  const lines = await js(`[document.querySelector('#lines textarea').value, at('note').innerText.trim(), returns]`);
+  ok('several lines are filled in without a key', JSON.stringify(lines) === JSON.stringify(['one\n\ntwo', 'first\nsecond', 0]), several.error, lines);
+  const single = await run({ fill: { Name: 'one\ntwo' } });
+  ok('but not into a field with one line', /takes one line/.test(single.error) && (await js('at("name").value')) === 'Ada Löwe 😀', single.error);
+  await js(`void document.getElementById('lines').remove()`);
   const long = 'All of this goes there. '.repeat(20);
   const typed = await run({ fill: { Name: '' } }, { press: 'Name' }, { type: long }, { key: 'cmd+a' }, { key: 'backspace' }, { type: 'Eva' }, { key: 'shift+left' }, { type: 'e' });
   ok('text is typed and edited with keys', (await js('at("name").value')) === 'Eve', typed.error, await js('at("name").value'));

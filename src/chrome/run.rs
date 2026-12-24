@@ -13,7 +13,7 @@ use super::{
 use crate::{
     direct,
     guard::Guard,
-    hands::{clean, is_missing, quoted, shorten, Fields, Names, Place, Step},
+    hands::{clean, is_missing, one_line, quoted, shorten, Fields, Names, Place, Step},
     image,
     keys::{self, Named},
     lock,
@@ -1335,7 +1335,11 @@ impl<'a> Run<'a> {
             Some(page) => page,
             None => self.read()?,
         };
-        let item = self.page.insert(page).find(name)?;
+        let page = self.page.insert(page);
+        let item = match page.find(name) {
+            Err(_) if fill => page.find(&page.field(name))?,
+            found => found?,
+        };
         if !item.enabled {
             return Err(disabled(name));
         }
@@ -1382,12 +1386,17 @@ impl<'a> Run<'a> {
 
     fn fill(&mut self, name: &str, text: &str) -> Result<(), String> {
         let (role, aimed) = self.aim_named(name, true)?;
+        // No Return is pressed for a line break here, so none is asked for.
+        let line = text.replace('\n', " ");
         let act = match role.as_str() {
             _ if aimed.is_list => Act::Choose(text),
             "PopUpButton" | "listbox" => Act::Choose(text),
-            "TextField" | "TextArea" | "ComboBox" => Act::Type(text),
+            "TextField" | "TextArea" | "ComboBox" => Act::Type(&line),
             _ => return Err(format!("\"{name}\" is a {role}, not a text field.")),
         };
+        if text.contains('\n') && role != "TextArea" {
+            return Err(one_line(name));
+        }
         self.is_usable(&aimed)?;
         self.may(&aimed, &act)?;
         let answer = self.act("set", json!({"aim": aimed.token, "text": text}))?;
@@ -3543,6 +3552,17 @@ pub mod tests {
         let what = json!([{"fill": {"Bold": "Ada"}}]);
         let error = run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
         assert!(error.contains("not a text field"), "{error}");
+        // Several lines go into a text area only, without a Return.
+        chrome.controls.push(control("TextArea", "Note"));
+        chrome.controls.push(control("Button", "Note"));
+        chrome.heard.clear();
+        let what = json!([{"fill": {"Note": "a\nb"}}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+        assert_eq!(chrome.acts(), ["set Note a\nb"]);
+        let what = json!([{"fill": {"Name": "a\nb"}}]);
+        let error = run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+        assert!(error.contains("one line"), "{error}");
+        assert_eq!(chrome.acts().len(), 1);
         // The page has changed it. What was typed is not repeated.
         let what = json!([{"fill": {"Name": "geheim"}}]);
         let error = run_steps(&mut client, &mut chrome, what, |browser, command| {
