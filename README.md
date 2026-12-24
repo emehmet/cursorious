@@ -87,6 +87,14 @@ window. It reads the page as text, and presses, types and scrolls there. Its tab
 come to the front, and your window is not reserved. Tabs it opens stand in a group with its
 name and stay open when it is done.
 
+![A drawing in two parts. On the left, a window of Chrome in which you type travel notes. On
+the right, the agent's tab behind yours, where orders are filled in and added at the same
+time.](assets/chrome-tab.gif)
+
+A drawing, not a recording. Measured once on one Mac: in 57 seconds of typing beside a
+working agent, all 986 letters arrived and the cursor never left its place. Meanwhile the
+agent added 37 notes to a page, each in about 0.9 seconds.
+
 **To connect Chrome,** choose "Connect Chrome…" in the menu. The Finder shows a folder
 named `extension`, and a dialog tells the three steps:
 
@@ -426,6 +434,8 @@ No notes were used in the benchmark runs above.
   frame that crashes and comes back in the moment of an input. A field that turns into a
   password while it is typed into can keep what was typed.
 - Editors that use `designMode` cannot be typed into in a tab.
+- In Google Docs the agent can type and format, but it sees the text of the document only in a
+  picture, as Docs draws it. That needs "Allow window pictures" in the menu.
 - Tabs work in Google Chrome only, not in Beta, Dev, Canary, Chromium or other browsers. A
   picture of a whole Chrome window needs macOS 14.2 or later.
 - Chrome lets a tab go when it shows a PDF, when another extension puts a frame into the
