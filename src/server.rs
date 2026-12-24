@@ -123,7 +123,7 @@ struct LookArgs {
     #[serde(default)]
     positions: bool,
     #[serde(default)]
-    image: bool,
+    image: image::Want,
 }
 
 #[derive(Deserialize)]
@@ -141,7 +141,7 @@ struct DoArgs {
     #[serde(default)]
     positions: bool,
     #[serde(default)]
-    image: bool,
+    image: image::Want,
     #[serde(default)]
     front: bool,
     #[serde(default)]
@@ -158,17 +158,17 @@ fn tools() -> Value {
         json!({"type":"string","description":"Name of the application, for example Calculator"});
     let window = json!({"type":"string","description":"Title of the window to work with, as listed under windows when there are several, in the order they were opened. Add #2 for the second with the same title. Without it, the front window of the application. Send it with every call."});
     let positions = json!({"type":"boolean","description":"Also return the center of every text and control as [label, x, y], and of every area as [name, x, y, width, height]"});
-    let image = json!({"type":"boolean","description":"Also return a picture of the window. Only for applications that list no useful controls, or for something drawn such as an icon or a tooltip. The user has to switch this on. In a window of Google Chrome everything but the page is painted over. With tab it shows the part of the page that is in view, but there is none while a filled secret field or a frame of a site that is not allowed can be seen. Picture pixels divided by image_scale are points of the window or page."});
+    let image = json!({"type":["boolean","array"],"items":{"type":"number"},"minItems":4,"maxItems":4,"description":"Also return a picture of the window. [x, y, width, height] instead of true returns only that part, much larger, for small letters and icons. Only for applications that list no useful controls, or for something drawn such as an icon or a tooltip. The user has to switch this on. In a window of Google Chrome everything but the page is painted over. With tab it shows the part of the page that is in view, but there is none while a filled secret field or a frame of a site that is not allowed can be seen. Picture pixels divided by image_scale are points of the window or page; for a part add image_from."});
     let look_tab = "Only for Google Chrome: work with one tab instead of a window. The user goes on in their own tab meanwhile, and the tab does not come to the front. \"list\" returns the tabs that show a web page as [number, site], with the title where the user has allowed the site. A number from the list returns what that tab shows. The user allows each site once; frames of other sites are only named under frames_not_read. Without window, and the list without image.";
     let look_tab = json!({"type":"string","description":format!("{look_tab} {PDF_WITHOUT_TAB}")});
-    let do_tab = "Only for Google Chrome: \"new\" opens the address in \"url\" in a new tab behind the user's, and returns its number and what it shows; with steps they run there. A number from look runs steps in that tab, also behind the user's, who goes on meanwhile. There press, fill, click, double_click, type, key, scroll, hover, wait_text and wait_ms work as in a window, with points measured from the top left corner of the page, and {\"go\":\"https://…\"} opens another page in it. type takes no \\t there; send {\"key\":\"tab\"} instead. The other steps do not work in a tab. A press on something risky is asked for right before it. Without window and open, and \"front\" is refused.";
+    let do_tab = "Only for Google Chrome: \"new\" opens the address in \"url\" in a new tab behind the user's, and returns its number and what it shows; with steps they run there. A number from look runs steps in that tab, also behind the user's, who goes on meanwhile. There press, fill, click, double_click, right_click, shift_click, cmd_click, type, key, scroll, hover, wait_text and wait_ms work as in a window, with points measured from the top left corner of the page, and {\"go\":\"https://…\"} opens another page in it. When a press has made the page ask for files, {\"files\":[\"/path/of/file\"]} right after it gives them; the user is asked each time. {\"close_tab\":true} as the last step closes a tab that you have opened with \"new\"; do that once it is no longer needed, unless the user may want to see it. type takes no \\t there; send {\"key\":\"tab\"} instead. The other steps do not work in a tab. A press on something risky is asked for right before it. Without window and open, and \"front\" is refused.";
     let do_tab = json!({"type":"string","description":format!("{do_tab} {PDF_WITHOUT_TAB}")});
     let url = json!({"type":"string","description":"The complete http or https address for \"tab\": \"new\". The user is shown it and allows each site once."});
     json!({"tools":[
         {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, named areas, the filled cells of a LibreOffice sheet, the address of a web page, and the menus of the menu bar. Fast, takes no screenshot and does not bring the window forward. An application that describes nothing, such as GnuCash, is read with text recognition instead; every text then comes with its position. The application has to be running.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":look_tab,"positions":positions,"image":image}},
          "annotations":{"readOnlyHint":true}},
-        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. In Chrome's window for files rows_left_out counts the rows that are not in view: press or double_click such a file by its exact name, which scrolls to it, or use scroll. Add #2 to a name for the second control with that name. One without a name is given as look shows it, here and in fill: \"[TextField]\" or \"[PopUpButton]#2\"; such a number can change when controls come or go.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button and checks the result. A TextArea also takes \\n, which presses no Return here. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move, drag_to, pressing a pop-up button and some other steps need the window in front. Just send them: Cursorious asks the user itself when it comes to such a step, and then goes on there. If the user says no, the steps before it have run; do not send it again unless they tell you to.",
+        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. In Chrome's window for files rows_left_out counts the rows that are not in view: press or double_click such a file by its exact name, which scrolls to it, or use scroll. Add #2 to a name for the second control with that name. One without a name is given as look shows it, here and in fill: \"[TextField]\" or \"[PopUpButton]#2\"; such a number can change when controls come or go.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button and checks the result. A TextArea also takes \\n, which presses no Return here. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. So do {\"right_click\":\"notes.txt\"}, which opens the menu of what is there and needs the window in front, {\"cmd_click\":\"b.txt\"}, which chooses one more, and {\"shift_click\":\"c.txt\"}, which chooses all up to there. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move, drag_to, pressing a pop-up button and some other steps need the window in front. Just send them: Cursorious asks the user itself when it comes to such a step, and then goes on there. If the user says no, the steps before it have run; do not send it again unless they tell you to.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":do_tab,"url":url,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the window to the front from the first step on and use the real pointer and keyboard. This reserves the whole screen, so Cursorious asks the user itself, also when they have switched its other questions off. Usually leave it out, as a step that needs the front asks for it. Only to reach a window on another desktop, or when an answer names it."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The user then has the window, the tab or the screen back at once. Without it that takes 8 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
     ]})
 }
@@ -540,7 +540,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                 let is_list = tab == "list";
                 let refused = [
                     ("window", a.window.is_some()),
-                    ("image", a.image && is_list),
+                    ("image", a.image.is_any() && is_list),
                 ];
                 target = Some(in_tab(&a.app, tab, None, false, &refused)?);
             }
@@ -568,7 +568,11 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                 return Err(URL_NEEDS_NEW.into());
             }
             hands::validate(&a.steps, a.open || matches!(target, Some(Target::New(_))))?;
-            if target.is_none() && a.steps.iter().any(|s| matches!(s, Step::Go(_))) {
+            if target.is_none()
+                && a.steps
+                    .iter()
+                    .any(|s| matches!(s, Step::Go(_) | Step::Files(_) | Step::CloseTab(_)))
+            {
                 return Err(hands::GO_NEEDS_TAB.into());
             }
             let steps = Some(a.steps);
@@ -619,7 +623,8 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             target,
             steps,
             positions,
-            image: with_image.then(image::enabled),
+            image: with_image.is_any().then(image::enabled),
+            want: with_image,
             last,
         };
         let result = chrome::call(told, args, ticket, state.ask.clone()).await;
@@ -835,9 +840,9 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                     hands::run(pid, &steps, positions, (front, &go_front), receivers, ticket, web)
                 }
             }?;
-            if with_image {
+            if with_image.is_any() {
                 // The steps have already run, so a missing picture is no failure.
-                let picture = hands::picture(pid, ticket, pages);
+                let picture = hands::picture(pid, ticket, pages, with_image);
                 image::put(&mut result, picture, || show::taken(pid));
             }
             Ok(result)

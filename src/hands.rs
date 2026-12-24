@@ -8,7 +8,8 @@ use crate::{
     consent,
     cover::Cover,
     direct::{self, Active, Target},
-    image, keys, mouse,
+    image, keys,
+    mouse::{self, With},
     owners::{self, Owner},
     policy, show, stop,
 };
@@ -113,6 +114,12 @@ pub enum Step {
     Hover(Place),
     Click(Place),
     DoubleClick(Place),
+    /// Opens the menu of what is there.
+    RightClick(Place),
+    /// Chooses everything up to there in a list.
+    ShiftClick(Place),
+    /// Chooses it in addition.
+    CmdClick(Place),
     /// A path in the menu bar.
     Menu(Vec<String>),
     Drag(Vec<Place>),
@@ -131,8 +138,15 @@ pub enum Step {
     WaitMs(u64),
     /// Another page. Only in a tab of Chrome.
     Go(String),
+    /// Paths, for a page that has asked for files. Only in a tab of Chrome.
+    Files(Vec<String>),
+    /// The last step in a tab that the agent has opened itself.
+    CloseTab(bool),
 }
-pub const GO_NEEDS_TAB: &str = "\"go\" works only together with \"tab\".";
+const MENU_OPEN: &str =
+    "A menu is open, so no key was sent. Press its item by name, or close it with escape.";
+pub const GO_NEEDS_TAB: &str =
+    "\"go\", \"files\" and \"close_tab\" work only together with \"tab\".";
 
 /// `opening`: the application may be started without any further step.
 pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
@@ -163,13 +177,33 @@ pub fn validate(steps: &[Step], opening: bool) -> Result<(), String> {
             Err("A number is out of range.".to_string())
         }
     };
-    for step in steps {
+    for (i, step) in steps.iter().enumerate() {
         match step {
+            Step::Files(paths) if paths.is_empty() || paths.len() > 10 => {
+                return Err("Give 1 to 10 files per step.".into())
+            }
+            Step::Files(paths) => paths.iter().try_for_each(|path| {
+                match path.starts_with('/') || path.starts_with("~/") {
+                    true => plain(path, 1000),
+                    false => {
+                        Err("A file needs its whole path, such as /Users/ada/letter.pdf.".into())
+                    }
+                }
+            })?,
+            Step::CloseTab(true) if i + 1 == steps.len() => {}
+            Step::CloseTab(_) => {
+                return Err("{\"close_tab\":true} can only be the last step.".into())
+            }
             Step::Press(Names::Many(n)) if n.is_empty() || n.len() > 60 => {
                 return Err("Press 1 to 60 controls per step.".into())
             }
             Step::Press(_) | Step::WaitText(_) => {}
-            Step::Hover(place) | Step::Click(place) | Step::DoubleClick(place) => {
+            Step::Hover(place)
+            | Step::Click(place)
+            | Step::DoubleClick(place)
+            | Step::RightClick(place)
+            | Step::ShiftClick(place)
+            | Step::CmdClick(place) => {
                 if let Place::Point(p) = place {
                     finite(p)?
                 }
@@ -757,9 +791,14 @@ pub fn view(pid: i32) -> Result<View, String> {
 
 /// A picture of the window. In Chrome it shows nothing but the pages, see
 /// `window::picture`.
-pub fn picture(pid: i32, ticket: u64, pages: Option<Pages>) -> Result<image::Picture, String> {
+pub fn picture(
+    pid: i32,
+    ticket: u64,
+    pages: Option<Pages>,
+    want: image::Want,
+) -> Result<image::Picture, String> {
     let Some(pages) = pages else {
-        return image::take(pid, ticket, None);
+        return image::take(pid, ticket, None, want);
     };
     let sight = || {
         let window = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
@@ -773,7 +812,7 @@ pub fn picture(pid: i32, ticket: u64, pages: Option<Pages>) -> Result<image::Pic
     };
     let number = ax::window_number(pid);
     let at = |(x, y)| ax::element_at(pid, number, x, y);
-    let take = |shown: &[Rect]| image::take(pid, ticket, Some(shown));
+    let take = |shown: &[Rect]| image::take(pid, ticket, Some(shown), want);
     window::picture(pages, &at, sight, take)
 }
 
@@ -1181,7 +1220,11 @@ fn same_value(shown: &str, typed: &str) -> bool {
 /// The point of a click that names none.
 fn point_of(step: &Step) -> Option<[f64; 2]> {
     match step {
-        Step::Click(Place::Point(p)) | Step::DoubleClick(Place::Point(p)) => Some(*p),
+        Step::Click(Place::Point(p))
+        | Step::DoubleClick(Place::Point(p))
+        | Step::RightClick(Place::Point(p))
+        | Step::ShiftClick(Place::Point(p))
+        | Step::CmdClick(Place::Point(p)) => Some(*p),
         _ => None,
     }
 }
@@ -1794,11 +1837,20 @@ impl<'a> Hands<'a> {
         &mut self,
         count: i64,
         checked: bool,
+        find: impl FnMut(&Self, bool) -> Result<(f64, f64), String>,
+    ) -> Result<(), String> {
+        self.click_with(With::Nothing, count, checked, find)
+    }
+    fn click_with(
+        &mut self,
+        with: With,
+        count: i64,
+        checked: bool,
         mut find: impl FnMut(&Self, bool) -> Result<(f64, f64), String>,
     ) -> Result<(), String> {
         let mut at = find(self, false)?;
         if let Some(target) = self.behind()? {
-            let Some(need) = self.click_behind(&target, at, count, checked)? else {
+            let Some(need) = self.click_behind(&target, at, count, with, checked)? else {
                 return Ok(());
             };
             self.take_front(need)?;
@@ -1812,8 +1864,8 @@ impl<'a> Hands<'a> {
         self.go(&spot)?;
         sleep(ms(12));
         let send = |is_down, n| match is_down {
-            true => mouse::press(spot.at(), n),
-            false => mouse::release(spot.at(), n),
+            true => mouse::press_with(spot.at(), n, with),
+            false => mouse::release_with(spot.at(), n, with),
         };
         direct::presses(
             count,
@@ -1846,8 +1898,12 @@ impl<'a> Hands<'a> {
         target: &Target,
         at: (f64, f64),
         count: i64,
+        with: With,
         checked: bool,
     ) -> Result<Option<Need>, String> {
+        if with == With::Right {
+            return Ok(Some(Need::Menu));
+        }
         let Some(target) = self.clear(target, at)? else {
             return Ok(Some(Need::Point));
         };
@@ -1922,13 +1978,13 @@ impl<'a> Hands<'a> {
                 let looked = self.page_press(&aim, n);
                 looked.map_err(|e| self.refused(n, e))
             };
-            let sent = target.click(spot.at(), count, self.blind, go_on);
+            let sent = target.click(spot.at(), count, with, self.blind, go_on);
             return sent.map(|()| None);
         }
         // LibreOffice confirms a press and ignores it.
         let button = found.filter(|c| {
             let role = matches!(c.role, "Button" | "CheckBox" | "RadioButton" | "Link");
-            role && count == 1 && !self.office
+            role && count == 1 && with == With::Nothing && !self.office
         });
         let Some(button) = button else {
             return Ok(Some(Need::Point));
@@ -2826,13 +2882,19 @@ impl<'a> Hands<'a> {
         window: &mut Window,
         place: &Place,
         count: i64,
+        with: With,
     ) -> Result<(), String> {
-        self.click(count, false, |hands, again| match place {
+        if with != With::Nothing && self.web.is_some() {
+            return Err("In a window of Chrome there are only click and double_click. Use a tab of it, with \"tab\".".into());
+        }
+        // A menu that opens does nothing yet, and what is pressed in it is asked for.
+        let is_menu = with == With::Right;
+        self.click_with(with, count, is_menu, |hands, again| match place {
             Place::Point(p) if again && !hands.is_still_there(*p) => Err("What was at that point in the picture has moved or changed while the user was asked, so nothing was sent. Look again and give the point anew.".into()),
             Place::Name(name) if again => hands.found_again(window, name),
             _ => {
                 let at = hands.place(window, place)?;
-                if let Place::Name(name) = place {
+                if let (Place::Name(name), false) = (place, is_menu) {
                     no_hidden_risk(window, name)?;
                 }
                 Ok(at)
@@ -2872,8 +2934,23 @@ impl<'a> Hands<'a> {
         self.drag(&[(x, from), (x, row.y + row.h * share)], self.pid)
     }
 
+    /// Keys choose in an open menu without its name, so nobody could be asked about it.
+    fn no_menu(&self) -> Result<(), String> {
+        let is_open = ax::has_popup(self.pid)
+            && self
+                .read_window()?
+                .controls
+                .iter()
+                .any(|c| c.role == "MenuItem");
+        match is_open {
+            true => Err(MENU_OPEN.into()),
+            false => Ok(()),
+        }
+    }
+
     /// In parts, so that little is lost if another window takes the keyboard.
     fn write(&mut self, text: &str) -> Result<(), String> {
+        self.no_menu()?;
         self.panel_keys()?;
         if !self.real.get() {
             return self.write_part(text);
@@ -2969,6 +3046,9 @@ impl<'a> Hands<'a> {
 
     fn key(&mut self, combo: &str) -> Result<(), String> {
         let keys = keys::parse(combo)?;
+        if !keys.contains(&keys::Named::Escape) {
+            self.no_menu()?;
+        }
         let pressed = Pressed::of_keys(&keys);
         self.panel_keys()?;
         if let Some(target) = self.behind()? {
@@ -3194,8 +3274,11 @@ impl<'a> Hands<'a> {
                 }
                 self.hover(at)
             }
-            Step::Click(place) => self.click_place(window, place, 1),
-            Step::DoubleClick(place) => self.click_place(window, place, 2),
+            Step::Click(place) => self.click_place(window, place, 1, With::Nothing),
+            Step::DoubleClick(place) => self.click_place(window, place, 2, With::Nothing),
+            Step::RightClick(place) => self.click_place(window, place, 1, With::Right),
+            Step::ShiftClick(place) => self.click_place(window, place, 1, With::Shift),
+            Step::CmdClick(place) => self.click_place(window, place, 1, With::Command),
             Step::Menu(path) => self.menu(path),
             Step::Drag(points) => {
                 let path = |hands: &Self, window: &mut Window| {
@@ -3225,7 +3308,7 @@ impl<'a> Hands<'a> {
             Step::Open => self.key("return"),
             Step::Scroll([x, y, lines]) => self.scroll([*x, *y], lines.round() as i32),
             Step::WaitText(text) => self.wait_text(window, text),
-            Step::Go(_) => Err(GO_NEEDS_TAB.into()),
+            Step::Go(_) | Step::Files(_) | Step::CloseTab(_) => Err(GO_NEEDS_TAB.into()),
             Step::WaitMs(n) => {
                 let until = Instant::now() + ms(*n);
                 loop {
@@ -3557,7 +3640,8 @@ mod tests {
             {"type_ring":{"center":[10,10],"radius":5,"items":["12","1"]}},
             {"fill":{"Name":"A","Note":""}},{"hover":"Actions"},{"hover":[1,2]},
             {"key":"cmd+z"},{"scroll":[1,1,3]},{"wait_ms":10},{"type":"two\n\tlines"},
-            {"menu":["File","Save"]},{"click":[1,2]},{"double_click":"notes.txt"}
+            {"menu":["File","Save"]},{"click":[1,2]},{"double_click":"notes.txt"},
+            {"right_click":"notes.txt"},{"shift_click":[1,2]},{"cmd_click":"notes.txt"}
         ]))
         .is_ok());
         for bad in [

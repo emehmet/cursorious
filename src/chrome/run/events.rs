@@ -165,6 +165,7 @@ impl Run<'_> {
                 let before = format!("A download{} has started: ", from_site(&site));
                 self.quote(site, page, [&before, &name, "its name cannot be told", "."])
             }
+            Event::Files { takes: true, .. } => self.note(WANTS_FILES),
             Event::Files { .. } => self.note("The page wanted a file to be chosen, and nothing was opened. Only the user can choose files, so leave this to them."),
             Event::Refused { what, .. } => self.note(match what.as_str() {
                 "print" => "The page wanted to print. Only the user can do that.",
@@ -570,6 +571,10 @@ impl Run<'_> {
             }
         }
         true
+    }
+    /// It has got them, so nothing is left to do about it.
+    pub(super) fn has_files(&mut self) {
+        self.wants.said.retain(|said| said != WANTS_FILES);
     }
     /// Everything the page has said in this call.
     pub(super) fn page_said(&self) -> Vec<String> {
@@ -1010,6 +1015,7 @@ mod tests {
             (json!({"event": "refused", "what": "print", "late": false}), "The page wanted to print. Only the user can do that."),
             (popup("about:blank"), "The page wanted to open an empty window, and it was not opened. Sign-in windows are left to the user."),
             (popup("mailto:"), "The page wanted to open an address that begins with “mailto:”, and it was not opened. Only http and https can be."),
+            (json!({"event": "files", "takes": true}), WANTS_FILES),
             (json!({"event": "files"}), "The page wanted a file to be chosen, and nothing was opened. Only the user can choose files, so leave this to them."),
         ] {
             chrome.heard.clear();

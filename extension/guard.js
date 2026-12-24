@@ -15,7 +15,7 @@ function guard(secret) {
 
   // A page can put its own in the place of these later. An older one may have an
   // `EventTarget` of its own already.
-  const { apply } = Reflect;
+  const { apply, defineProperty } = Reflect;
   const { now } = Date;
   /**
    * Works only until this time. After Cancel in Chrome's bar nobody can switch
@@ -93,6 +93,8 @@ function guard(secret) {
     if (!isFirst) wouldAsk();
     return olderAsks;
   };
+  /** Before the tab is closed, whatever its age. */
+  state.asks = wouldAsk;
   // Closing and going back may send no request that could be held. So Chrome asks
   // itself: the extension switches off all guards first and then calls `leave`.
   let pending = null;
@@ -293,6 +295,24 @@ function guard(secret) {
     if (popup) tell({ what: 'popup', sized: false, ...popup });
     else submit.call(this);
   };
+  /**
+   * The gate prevents the menu of Chrome and a tab of its own before the page hears of the
+   * click. Many pages do nothing for one that is prevented, so they are told only what
+   * they have done themselves.
+   */
+  const onEarly = event => {
+    const { isTrusted, type, metaKey, shiftKey } = event;
+    if (!isOn() || !isTrusted || (type === 'click' && !metaKey && !shiftKey)) return;
+    const prevent = event.preventDefault;
+    let isPrevented = false;
+    const act = () => {
+      isPrevented = true;
+      apply(prevent, event, []);
+    };
+    defineProperty(event, 'preventDefault', { configurable: true, writable: true, value: act });
+    defineProperty(event, 'defaultPrevented', { configurable: true, get: () => isPrevented });
+    defineProperty(event, 'returnValue', { configurable: true, get: () => !isPrevented, set: value => value || act() });
+  };
   /** Between two calls every input is of the user, and so is what comes of it. */
   const onUser = event => {
     if (!event.isTrusted || isOn() || !catchesTabs()) return;
@@ -381,6 +401,8 @@ function guard(secret) {
   const listen = () => {
     const hear = (type, f, isEarly = false) => apply(addEventListener, window, [type, f, isEarly]);
     hear('beforeunload', onLeave);
+    hear('click', onEarly, true);
+    hear('contextmenu', onEarly, true);
     hear('click', onClick, true);
     hear('submit', onSubmit, true);
     hear('pointerdown', onUser, true);
@@ -437,3 +459,4 @@ export const leaveBy = until => `window.__cursorious?.leave(${until})`;
 /** Null also where no guard runs or one from before an update of the extension. */
 export const SECRETS = 'window.__cursorious?.secrets?.() ?? null';
 export const WOULD_ASK = '!!window.__cursorious?.wouldAsk()';
+export const ASKS = '!!window.__cursorious?.asks()';

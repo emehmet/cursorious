@@ -125,6 +125,9 @@ pub enum Event {
     /// The page wanted the user to choose some.
     Files {
         tab: i64,
+        /// There is a field that they can be given to.
+        #[serde(default)]
+        takes: bool,
     },
     /// So much of what has come between two calls is not told.
     More {
@@ -144,7 +147,7 @@ impl Event {
             | Event::Popup { tab, .. }
             | Event::Refused { tab, .. }
             | Event::Download { tab, .. }
-            | Event::Files { tab }
+            | Event::Files { tab, .. }
             | Event::More { tab, .. }
             | Event::Detached { tab } => *tab,
         }
@@ -776,6 +779,9 @@ pub mod tests {
         }
         pub fn answer(&mut self, command: &Value, ok: Value) {
             self.send(json!({"id": command["id"], "ok": ok}));
+        }
+        pub fn fail(&mut self, command: &Value, error: &str) {
+            self.send(json!({"id": command["id"], "error": error}));
         }
         /// The bridge ends.
         pub fn close(&self) {

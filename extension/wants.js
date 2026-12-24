@@ -122,6 +122,7 @@ export function downloadBegins(state, { url, suggestedFilename, frameId }) {
   else if (!isShown(state.tab)) keep(state, { ...message, late: true });
 }
 
+let wishes = 0;
 /** No panel of macOS comes up in front of the user. For the page nothing was chosen. */
 export const catchFiles = (state, session) =>
   tell(state, session, 'Page.setInterceptFileChooserDialog', { enabled: state.catchesFiles, mode: 'cancel' }).catch(() => {});
@@ -134,4 +135,12 @@ export function catchAllFiles(state, isOn) {
   state.catchesFiles = isOn;
   return [...state.sessions.keys()].map(session => catchFiles(state, session));
 }
-export const filesWanted = state => state.isOn && send({ event: 'files', tab: state.tab });
+export function filesWanted(state, session, { frameId, mode, backendNodeId }) {
+  if (!state.isOn) return;
+  // A script can ask for files without a field, and then there is nothing to give them to.
+  const isField = backendNodeId !== undefined;
+  // The object ends with its document. The number may be another element in the next one.
+  const object = isField && tell(state, session, 'DOM.resolveNode', { backendNodeId }).then(a => a.object?.objectId, () => {});
+  state.wish = isField ? { number: ++wishes, session, frame: frameId, several: mode === 'selectMultiple', object } : null;
+  send({ event: 'files', tab: state.tab, takes: isField });
+}

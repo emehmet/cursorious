@@ -17,7 +17,13 @@ class Listens {
     this.hears(event);
   }
 }
-class HTMLElement extends Listens {
+class Node extends Listens {
+  get parentNode() {
+    return this.parent ?? null;
+  }
+}
+class Element extends Node {}
+class HTMLElement extends Element {
   constructor(root, parent = null, { shadow = null, isEdited = false, ...more } = {}) {
     super();
     Object.assign(this, { root, parent, shadow, isEdited, value: '', ...more });
@@ -38,7 +44,7 @@ class ShadowRoot extends Listens {
   }
   getSelection = () => ({ anchorNode: this.at ?? null });
 }
-Object.assign(globalThis, { HTMLElement, HTMLInputElement, HTMLTextAreaElement: class {}, HTMLSelectElement: class {}, ShadowRoot });
+Object.assign(globalThis, { Node, Element, HTMLElement, HTMLInputElement, HTMLTextAreaElement: class {}, HTMLSelectElement: class {}, ShadowRoot });
 globalThis.InputEvent = class {};
 /** What Chrome tells of the document itself. */
 let changes;
@@ -331,6 +337,33 @@ test('what is let go because of a stop completes no press', () => {
     assert.equal(chrome.send('keyup', own, all), false, 'a button does nothing then');
   });
   assert.deepEqual(heard, ['keydown']);
+});
+
+test('Chrome opens no tab and no menu for a click of the agent, and the user keeps theirs', () => {
+  const { state, body } = page();
+  const at = { clientX: 5, clientY: 5, detail: 1 };
+  const node = localName => new HTMLElement(document, body, { localName });
+  const click = (own, more, type = 'click') => {
+    document.hit = own;
+    let goesOn;
+    during(state, 'press', own, () => {
+      for (const one of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) chrome.send(one, own, { ...at, ...more });
+      goesOn = chrome.send(type, own, { ...at, ...more });
+    });
+    return goesOn;
+  };
+  const link = node('a');
+  const inLink = new HTMLElement(document, link, { localName: 'span' });
+  for (const own of [link, inLink, node('button')]) {
+    for (const more of [{ metaKey: true }, { shiftKey: true }]) assert.equal(click(own, more), false, own.localName);
+    assert.equal(click(own, {}), true, own.localName);
+  }
+  assert.equal(click(node('div'), { metaKey: true }), true);
+  assert.equal(click(node('div'), {}, 'contextmenu'), false);
+  // Long after the input.
+  const later = { ...at, timeStamp: performance.now() + 60000 };
+  assert.equal(chrome.send('click', link, { ...later, metaKey: true }), true);
+  assert.equal(chrome.send('contextmenu', link, later), true);
 });
 
 test('Return in a field presses the button of its form', () => {

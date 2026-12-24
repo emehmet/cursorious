@@ -1,5 +1,5 @@
 // The tabs the debugger is attached to.
-import { AHEAD, BINDING, GUARD, LEAVE, ON, WOULD_ASK, leaveBy, off } from './guard.js';
+import { AHEAD, ASKS, BINDING, GUARD, LEAVE, ON, WOULD_ASK, leaveBy, off } from './guard.js';
 import { ARRIVED, GATE, HOLD, STAY, WORLD } from './gate.js';
 import { EMPTY, Told, check, send } from './link.js';
 import { expect } from './opened.js';
@@ -77,6 +77,8 @@ const newState = tab => ({
   kept: [],
   leftOut: 0,
   catchesFiles: false,
+  /** The field that a page has asked files for last. */
+  wish: null,
   /** For a new tab that is wanted, and then 0. */
   pressedAt: 0,
   /** The last input of the agent. */
@@ -146,6 +148,7 @@ export const contextOf = (tab, { frame, session }) =>
 export const scriptsOf = (tab, { frame, session }) =>
   [...working(tab).contexts.values()].find(of => of.session === session && of.frame === frame)?.id;
 export const memory = tab => working(tab).memory;
+export const wishOf = tab => working(tab).wish;
 /** Whether the page cannot answer: one of its dialogs is open or it is about to leave. */
 export async function stuck(tab, ms) {
   const state = working(tab);
@@ -576,6 +579,22 @@ export async function go(tab, address, stop) {
   // A page that could not be loaded is in the history as well.
   if (isNew) await forgetEmpty(tab);
   if (errorText) throw new Error(errorText);
+}
+
+/**
+ * For a tab that was opened here, which only the application knows. It stays attached
+ * meanwhile, so whatever the page still asks does not come up in front of the user.
+ */
+export async function close(tab, stop) {
+  const state = working(tab);
+  const asks = await everywhere(state, ASKS, undefined, SLOW);
+  check(stop);
+  if (asks.includes(true)) throw new Error('unsaved');
+  if (asks.some(one => one !== false)) throw new Error('The page does not answer.');
+  // The user has gone there, or has nothing else open in that window.
+  if (isShown(tab)) throw new Error('shown');
+  await chrome.tabs.remove(tab);
+  begun.delete(tab);
 }
 
 /** Null while Chrome changes from one page to the next. */

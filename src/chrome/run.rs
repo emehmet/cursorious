@@ -87,6 +87,7 @@ pub struct Args {
     pub positions: bool,
     /// A picture is wanted, and whether the user has switched that on.
     pub image: Option<bool>,
+    pub want: image::Want,
     /// The agent needs the tab no longer after this.
     pub last: bool,
 }
@@ -103,6 +104,8 @@ pub trait Questions {
     fn leave(&mut self, site: &Site, address: Option<&str>) -> bool;
     /// The page itself asks this.
     fn confirm(&mut self, site: &Site, text: &str) -> bool;
+    /// These files are about to go to the page.
+    fn files(&mut self, files: &Picked, sites: &[String]) -> bool;
     /// From now on a question ends with a no when this is true.
     fn until(&mut self, is_over: IsOver);
 }
@@ -149,6 +152,9 @@ impl Questions for Dialogs {
     }
     fn confirm(&mut self, site: &Site, text: &str) -> bool {
         self.hear(page_question(site, text, turkish()))
+    }
+    fn files(&mut self, files: &Picked, sites: &[String]) -> bool {
+        self.hear(choose_question(files, sites, turkish()))
     }
     fn until(&mut self, is_over: IsOver) {
         self.is_over = is_over;
@@ -584,7 +590,7 @@ fn work(
     let _guard = keep_user(tab.channel.pid());
     let _working = tab.channel.work(tab.chrome_tab);
     let mut run = Run::new(tab, questions, client, args.steps.is_some(), args.positions);
-    (run.is_last, run.image) = (args.last, args.image);
+    (run.is_last, run.image, run.want) = (args.last, args.image, args.want);
     run.all(url, args.steps.as_deref()).map_err(|mut e| {
         // With the page it has been told already.
         if run.sure().is_ok() && !e.contains("\nThe page now: ") {
@@ -620,10 +626,22 @@ fn needs_front(step: &Step) -> bool {
     )
 }
 
+/// Chrome would open another tab or window for it, in front of the user.
+const LEADS: &str = "This leads to another page, and with cmd or shift Chrome would open it in a new tab or window. Nothing was pressed. Press it, or open its address with \"tab\": \"new\".";
+/// The page has asked for them and has not got them yet.
+const WANTS_FILES: &str = "The page wants files to be chosen, and no panel was opened. Give them with {\"files\": [\"/path/of/file\"]} as the next step, which asks the user, or leave it to them.";
+const NO_WISH: &str = "The page has not asked for files. Press the button for it first, and send files right after that in the same call.";
+const NO_ACCESS: &str = "Chrome does not let the extension give files to pages yet. Nothing was given. Ask the user to open chrome://extensions, choose Details at Cursorious and switch on \"Allow access to file URLs\", once.";
+const FILE_CHANGED: &str =
+    "The file has changed its place while the user was asked, so it was not given.";
+const NOT_OWN: &str = "Only a tab that you have opened yourself can be closed, and this one is not. Leave it to the user.";
+const SHOWN: &str = "The user has this tab in view, so it stays open.";
+const TOO_OLD: &str = "The extension in Chrome is older than Cursorious and cannot do this yet, so nothing was done. Ask the user to update it.";
+
 fn fit_a_tab(steps: &[Step]) -> Result<(), String> {
     match steps.iter().position(needs_front) {
         None => Ok(()),
-        Some(i) => Err(format!("Step {} of {} does not work in a tab. There are press, fill, click, double_click, type, key, scroll, hover, wait_text, wait_ms and go. None of the steps has run.", i + 1, steps.len())),
+        Some(i) => Err(format!("Step {} of {} does not work in a tab. There are press, fill, click, double_click, right_click, shift_click, cmd_click, type, key, scroll, hover, wait_text, wait_ms, go, files and close_tab. None of the steps has run.", i + 1, steps.len())),
     }
 }
 
@@ -659,9 +677,29 @@ impl Aimed {
             None => Ok(()),
             Some("menu") => Err("This list would open a menu of macOS in front of the user. Use fill with the option.".into()),
             Some("calendar") => Err("This could open a calendar in front of the user. Use fill with the value, for example 2026-12-23.".into()),
+            Some("files") => Err("This opens a panel of macOS for files. Send {\"press\": …} for it and {\"files\": [\"/path\"]} right after that, and no panel opens.".into()),
             Some(_) => Err("This would open a panel of macOS in front of the user. Leave it to them.".into()),
         }
     }
+}
+/// The field that the page has asked files for.
+#[derive(Deserialize)]
+struct Wanted {
+    number: u64,
+    several: bool,
+    page: String,
+    /// Of the frame it is in.
+    site: String,
+}
+/// Where a file really is. The page gets that one, and the user is asked about it.
+fn real_file(path: &str) -> Result<String, String> {
+    let whole = match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => std::path::Path::new(&home).join(rest),
+        _ => path.into(),
+    };
+    let real = std::fs::canonicalize(whole).ok().filter(|p| p.is_file());
+    let real = real.and_then(|real| real.into_os_string().into_string().ok());
+    real.ok_or_else(|| format!("There is no file {path} that can be given."))
 }
 /// What the page says of an element, once nothing in it is secret.
 #[derive(Deserialize)]
@@ -780,6 +818,7 @@ pub struct Run<'a> {
     positions: bool,
     /// As in `Args`.
     image: Option<bool>,
+    want: image::Want,
     started: Instant,
     /// How much of the time since then was spent on questions and other events.
     away: Duration,
@@ -827,6 +866,7 @@ impl<'a> Run<'a> {
             is_last: false,
             positions,
             image: None,
+            want: image::Want::default(),
             started: Instant::now(),
             away: Duration::ZERO,
             waited: Duration::ZERO,
@@ -981,6 +1021,88 @@ impl<'a> Run<'a> {
         self.settled().map(|_| ())
     }
 
+    /// To the field that has asked for them. The user is asked every time.
+    fn give_files(&mut self, paths: &[String]) -> Result<(), String> {
+        let real = |path: &String| real_file(path);
+        let files = paths.iter().map(real).collect::<Result<Vec<_>, _>>()?;
+        let until = self.worked() + APPEARS;
+        let wanted = loop {
+            let answer = self.request("wanted", json!({}), ACT);
+            let answer = answer.map_err(|e| match e.as_str() {
+                "no access" => NO_ACCESS.into(),
+                e if e.contains("Unknown command") => TOO_OLD.into(),
+                _ => e,
+            })?;
+            match Wanted::deserialize(&answer) {
+                Ok(wanted) => break wanted,
+                Err(_) if self.worked() > until => return Err(NO_WISH.into()),
+                Err(_) => self.listen(AGAIN)?,
+            }
+        };
+        if files.len() > 1 && !wanted.several {
+            return Err("The page takes only one file here. Nothing was given.".into());
+        }
+        let page = Site::of(&wanted.page).map_err(|_| NO_PAGE)?;
+        if !self.tab.allowed.may(&page) {
+            return Err(elsewhere(&page));
+        }
+        let site = Site::of(&wanted.site).map_err(|_| NO_SITE)?;
+        let started = Instant::now();
+        let result = self.ask_site(&site, None);
+        self.away += started.elapsed();
+        result?;
+
+        let mut sites = vec![page.to_string(), site.to_string()];
+        sites.dedup();
+        let address = |path: &String| Url::from_file_path(path).ok().map(String::from);
+        let picked = Picked::of(&files.iter().map(address).collect::<Vec<_>>());
+        if !self.tab.allowed.all {
+            self.is_there()?;
+            let started = Instant::now();
+            let questions = &mut self.questions;
+            let answer = self.tab.allowed.hears(|| questions.files(&picked, &sites));
+            self.away += started.elapsed();
+            self.is_there()?;
+            if !answer? {
+                return Err(
+                    "The user did not allow this file. Nothing was given to the page.".into(),
+                );
+            }
+        }
+        if files
+            .iter()
+            .any(|path| real_file(path).as_ref() != Ok(path))
+        {
+            return Err(FILE_CHANGED.into());
+        }
+        let args = json!({"number": wanted.number, "files": files});
+        self.act("give", args)?;
+        self.has_files();
+        Ok(())
+    }
+
+    /// Only one the agent has opened. The user's own are theirs to close.
+    fn close(&mut self) -> Result<(), String> {
+        let number = self.tab.number;
+        if !self.tab.allowed.own.contains(&number) {
+            return Err(NOT_OWN.into());
+        }
+        self.give_way()?;
+        // That it is let go is what is wanted now.
+        self.is_attached = false;
+        if let Err(e) = self.request("close", json!({}), GO) {
+            self.is_attached = true;
+            return Err(match e.as_str() {
+                "unsaved" => UNSAVED.into(),
+                "shown" => SHOWN.into(),
+                e if e.contains("Unknown command") => TOO_OLD.into(),
+                _ => e,
+            });
+        }
+        self.tab.allowed.own.remove(&number);
+        Ok(())
+    }
+
     fn all(&mut self, url: Option<&Url>, steps: Option<&[Step]>) -> Result<Value, String> {
         self.show(&self.tab.site.clone())?;
         self.attach()?;
@@ -1016,6 +1138,14 @@ impl<'a> Run<'a> {
                     self.has_acted,
                 );
             }
+        }
+        if matches!(steps.last(), Some(Step::CloseTab(_))) {
+            let mut result = json!({"closed_tab": self.tab.number});
+            let said = self.page_said();
+            if !said.is_empty() {
+                result["page_said"] = json!(said);
+            }
+            return Ok(result);
         }
         match self.settled() {
             Ok(page) => self.told(&page),
@@ -1086,7 +1216,11 @@ impl<'a> Run<'a> {
             "secret" => SECRET_SHOWN.into(),
             _ => e,
         })?;
-        image::of_tab(answer["png"].as_str().unwrap_or_default(), page.size)
+        image::of_tab(
+            answer["png"].as_str().unwrap_or_default(),
+            page.size,
+            self.want,
+        )
     }
     fn report(&self, page: &Page) -> Value {
         let mut result = describe(page, self.tab.number, self.positions, self.started);
@@ -1108,6 +1242,9 @@ impl<'a> Run<'a> {
             }
             Step::Click(place) => self.press_at(place, 1),
             Step::DoubleClick(place) => self.press_at(place, 2),
+            Step::RightClick(place) => self.click_at(place, "right"),
+            Step::ShiftClick(place) => self.click_at(place, "shift"),
+            Step::CmdClick(place) => self.click_at(place, "cmd"),
             // Aiming takes the pointer there.
             Step::Hover(place) => match place {
                 Place::Name(name) => self.aim_named(name, false).map(|_| ()),
@@ -1124,6 +1261,8 @@ impl<'a> Run<'a> {
             Step::WaitText(text) => self.wait_text(text),
             Step::WaitMs(n) => self.listen(Duration::from_millis(*n)),
             Step::Go(address) => self.go_to(address),
+            Step::Files(paths) => self.give_files(paths),
+            Step::CloseTab(_) => self.close(),
             Step::Menu(_)
             | Step::Drag(_)
             | Step::Move(_)
@@ -1361,9 +1500,32 @@ impl<'a> Run<'a> {
             }
         }
     }
+    /// With the right button or a modifier.
+    fn click_at(&mut self, place: &Place, how: &str) -> Result<(), String> {
+        let aimed = match place {
+            Place::Name(name) => self.aim_named(name, false)?.1,
+            Place::Point(at) => self.aim_point(at)?,
+        };
+        self.is_usable(&aimed)?;
+        aimed.stays_closed()?;
+        let leads = aimed.element.href.is_some() || aimed.element.submits;
+        if leads && how != "right" {
+            return Err(LEADS.into());
+        }
+        self.may(&aimed, &Act::Press)?;
+        let answer = self.act("click", json!({"aim": aimed.token, "how": how}));
+        let answer = answer.map_err(|e| match e.contains("Unknown command") {
+            true => TOO_OLD.into(),
+            false => e,
+        })?;
+        has_arrived(&answer)
+    }
     fn press(&mut self, aimed: &Aimed, count: u8) -> Result<(), String> {
         self.is_usable(aimed)?;
-        aimed.stays_closed()?;
+        // While an input is on its way the extension catches the panel for files.
+        if aimed.opens.as_deref() != Some("files") || count != 1 {
+            aimed.stays_closed()?;
+        }
         let act = match count {
             2 => Act::PressTwice,
             _ => Act::Press,
@@ -1386,6 +1548,9 @@ impl<'a> Run<'a> {
 
     fn fill(&mut self, name: &str, text: &str) -> Result<(), String> {
         let (role, aimed) = self.aim_named(name, true)?;
+        if aimed.opens.as_deref() == Some("files") {
+            aimed.stays_closed()?;
+        }
         // No Return is pressed for a line break here, so none is asked for.
         let line = text.replace('\n', " ");
         let act = match role.as_str() {
@@ -1679,7 +1844,7 @@ pub mod tests {
                 "read" => self.read(command),
                 "aim" => self.aim(command),
                 "named" => self.controls[command["aim"].as_u64().unwrap() as usize - 100].clone(),
-                "press" | "key" | "insert" => json!({"sure": true}),
+                "press" | "click" | "key" | "insert" => json!({"sure": true}),
                 "set" => json!({"value": command["text"]}),
                 "hide" => command["texts"].clone(),
                 _ => json!({}),
@@ -1756,6 +1921,10 @@ pub mod tests {
         fn confirm(&mut self, site: &Site, text: &str) -> bool {
             self.hears(format!("confirm {site} {text}"))
         }
+        fn files(&mut self, files: &Picked, sites: &[String]) -> bool {
+            let (_, message) = choose_question(files, sites, false);
+            self.hears(format!("files {} {message}", sites.join(" ")))
+        }
         fn until(&mut self, is_over: IsOver) {
             self.is_over = is_over;
         }
@@ -1802,6 +1971,7 @@ pub mod tests {
                 steps,
                 positions: false,
                 image: self.image,
+                want: image::Want::default(),
                 last: self.is_last,
             };
             let Client {
@@ -2628,6 +2798,7 @@ pub mod tests {
             steps: Some(vec![]),
             positions: false,
             image: None,
+            want: image::Want::default(),
             last: false,
         };
         let Client { allowed, user, .. } = &mut client;
@@ -3137,6 +3308,48 @@ pub mod tests {
     }
 
     #[test]
+    fn a_click_with_a_modifier_or_the_right_button_is_told_as_such() {
+        let place = Place::new();
+        let mut link = control("Link", "Next page");
+        link["href"] = json!("https://shop.example/next");
+        let mut send = control("Button", "Search");
+        send["submits"] = json!(true);
+        let mut chrome = page_of(&place, vec![control("option", "Row"), link, send]);
+        let mut client = worker(|_| false, &chrome);
+        let what =
+            json!([{"cmd_click": "Row"}, {"shift_click": "Row"}, {"right_click": "Next page"}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+        let hows = |chrome: &Browser| -> Vec<Value> {
+            let clicks = chrome.heard.iter().filter(|c| c["cmd"] == "click");
+            clicks.map(|c| c["how"].clone()).collect()
+        };
+        assert_eq!(hows(&chrome), ["cmd", "shift", "right"]);
+        // Those would open a tab or a window.
+        for name in ["Next page", "Search"] {
+            for step in ["cmd_click", "shift_click"] {
+                let what = json!([{step: name}]);
+                let error = run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+                assert!(error.contains("leads to another page"), "{error}");
+            }
+        }
+        assert_eq!(hows(&chrome).len(), 3);
+        // An extension from before says that it does not know it.
+        let error = run_steps(
+            &mut client,
+            &mut chrome,
+            json!([{"cmd_click": "Row"}]),
+            |browser, command| {
+                let is_click = command["cmd"] == "click";
+                if is_click {
+                    browser.fake.fail(command, "Unknown command: click");
+                }
+                is_click
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("older than Cursorious"), "{error}");
+    }
+    #[test]
     fn a_double_click_is_asked_for_as_such() {
         let place = Place::new();
         let mut chrome = page_of(&place, vec![control("Button", "Sil")]);
@@ -3265,6 +3478,159 @@ pub mod tests {
         })
         .unwrap_err();
         assert!(error.contains("not saved"), "{error}");
+    }
+
+    #[test]
+    fn files_go_to_the_page_only_after_a_yes_for_each() {
+        let place = Place::new();
+        let folder = std::env::temp_dir().join(format!("cu-give-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        for name in ["a.txt", "secret"] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        std::os::unix::fs::symlink("secret", folder.join("link.txt")).unwrap();
+        let at = |name: &str| folder.join(name).display().to_string();
+        let mut field = control("Button", "Paper");
+        field["opens"] = json!("files");
+        let mut chrome = page_of(&place, vec![field]);
+        let wanted = |several: bool, site: &'static str| {
+            move |browser: &mut Browser, command: &Value| {
+                let is_it = command["cmd"] == "wanted";
+                if is_it {
+                    let page = "https://shop.example";
+                    let answer =
+                        json!({"number": 3, "several": several, "page": page, "site": site});
+                    browser.fake.answer(command, answer);
+                }
+                is_it
+            }
+        };
+        const OWN: &str = "https://shop.example";
+        let given = |chrome: &Browser| -> Vec<Value> {
+            let all = chrome.heard.iter().filter(|c| c["cmd"] == "give");
+            all.map(|c| c["files"].clone()).collect()
+        };
+        let mut client = worker(|_| true, &chrome);
+        let what = |names: &[&str]| {
+            let paths: Vec<String> = names.iter().map(|name| at(name)).collect();
+            json!([{"press": "Paper"}, {"files": paths}])
+        };
+        run_steps(
+            &mut client,
+            &mut chrome,
+            what(&["a.txt"]),
+            wanted(false, OWN),
+        )
+        .unwrap();
+        run_steps(
+            &mut client,
+            &mut chrome,
+            what(&["a.txt"]),
+            wanted(false, OWN),
+        )
+        .unwrap();
+        assert_eq!(client.user.asked.len(), 2, "every time");
+        assert!(client.user.asked[0].contains("files https://shop.example "));
+        assert!(client.user.asked[0].contains("“a.txt”"));
+        // The user sees where a link leads, and the page gets just that.
+        run_steps(
+            &mut client,
+            &mut chrome,
+            what(&["link.txt"]),
+            wanted(false, OWN),
+        )
+        .unwrap();
+        assert!(client.user.asked[2].contains("“secret”"));
+        let all = json!([[at("a.txt")], [at("a.txt")], [at("secret")]]);
+        assert_eq!(json!(given(&chrome)), all);
+        // A frame of another site is asked for by itself, and named.
+        let two = what(&["a.txt", "secret"]);
+        run_steps(
+            &mut client,
+            &mut chrome,
+            two.clone(),
+            wanted(true, "https://frame.example"),
+        )
+        .unwrap();
+        assert_eq!(client.user.asked[3], "site https://frame.example -");
+        assert!(
+            client.user.asked[4].starts_with("files https://shop.example https://frame.example ")
+        );
+
+        chrome.heard.clear();
+        for (what, several, says) in [
+            (two, false, "only one file"),
+            (what(&["none.txt"]), false, "There is no file"),
+            (
+                json!([{"files": [folder.display().to_string()]}]),
+                false,
+                "There is no file",
+            ),
+            (json!([{"fill": {"Paper": "x"}}]), false, "right after"),
+        ] {
+            let error =
+                run_steps(&mut client, &mut chrome, what, wanted(several, OWN)).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
+        // Without a wish of the page there is nothing to give it to.
+        let error =
+            run_steps(&mut client, &mut chrome, what(&["a.txt"]), |_, _| false).unwrap_err();
+        assert!(error.contains("has not asked for files"), "{error}");
+        let mut client = worker(|_| false, &chrome);
+        let error = run_steps(
+            &mut client,
+            &mut chrome,
+            what(&["a.txt"]),
+            wanted(false, OWN),
+        )
+        .unwrap_err();
+        assert!(error.contains("did not allow this file"), "{error}");
+        assert!(given(&chrome).is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn only_a_tab_of_the_agent_is_closed() {
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[(7, SHOP, "Cart")]);
+        let close = || json!([{"wait_ms": 1}, {"close_tab": true}]);
+        let mut client = worker(|_| true, &chrome);
+        let error = run_steps(&mut client, &mut chrome, close(), |_, _| false).unwrap_err();
+        assert!(error.contains("not. Leave it to the user"), "{error}");
+        assert!(!chrome.commands().contains(&"close"));
+
+        let number = chrome.number(7);
+        client.allowed.own.insert(number);
+        for (why, says) in [
+            ("unsaved", "not saved"),
+            ("shown", "in view"),
+            ("Unknown command: close", "older than"),
+        ] {
+            let error = run_steps(&mut client, &mut chrome, close(), |browser, command| {
+                let is_close = command["cmd"] == "close";
+                if is_close {
+                    browser.fake.fail(command, why);
+                }
+                is_close
+            })
+            .unwrap_err();
+            assert!(
+                error.contains(says) && error.contains("The page now: "),
+                "{error}"
+            );
+            assert!(client.allowed.own.contains(&number));
+        }
+        // Chrome tells that it is gone before the answer comes.
+        let result = run_steps(&mut client, &mut chrome, close(), |browser, command| {
+            if command["cmd"] == "close" {
+                browser.is_told(json!({"event": "detached", "tab": 7, "reason": "target_closed"}));
+            }
+            false
+        })
+        .unwrap();
+        assert_eq!(result["closed_tab"], number);
+        assert!(!client.allowed.own.contains(&number));
     }
 
     #[test]

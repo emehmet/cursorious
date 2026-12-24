@@ -58,7 +58,7 @@ export default async t => {
   says(...byPage(false), shop);
   await quiet('thirty questions are asked once', [{ press: 'Storm' }], r => r.out === 'storm 0' && r.asked.length === 1 && /29 more questions/.test(r.said));
   says(shop);
-  await quiet('no panel opens for a file', [{ press: 'Pick' }], r => /Only the user can choose files/.test(r.said));
+  await quiet('no panel opens for a file', [{ press: 'Pick' }], r => /no panel was opened/.test(r.said));
   await quiet('nor for a script that asks for one', [{ press: 'Picker' }], r => r.out === 'picker AbortError' && /Only the user can choose files/.test(r.said));
   // Chrome tells the user of it in a bubble of its own.
   await quiet('a download is told', [{ press: 'Export' }, { wait_ms: 200 }], r => (r.windows = 0) || r.said === `A download from ${site} has started: “report.txt”.`);

@@ -151,9 +151,9 @@ itself within about half a minute, and the dialog closes then. The folder stays 
   yours before the agent does something in it. `mail.google.com` and `docs.google.com` are
   two sites. A frame of another site inside a page is one of its own. In a window of Chrome
   also each file of your disk that it shows; a yes counts for that one file only.
-- Every time, in a window of Chrome: before a page gets a file that the agent has chosen in
-  the window for files. The question names the file, its folder, what a link leads to and
-  the site. At most 10 files at a time.
+- Every time: before a page gets a file from the agent, in a tab or in Chrome's window for
+  files. The question names the file, its folder, what a link leads to and the site. At most
+  10 files at a time.
 - Every time: a risky press, right before it, and leaving the page in a tab of yours.
 - Always, also with "Allow everything, don't ask": a yes-or-no question of the page, and
   leaving a page with text that is not saved.
@@ -302,7 +302,8 @@ flicker more often.
 **`look`** returns the front window of an application: title, size, displayed
 text, control names with their current values, and named areas. With
 `"positions": true` it adds where each one is. With `"image": true` it adds a
-picture of the window, if you have switched that on. A LibreOffice sheet is
+picture of the window, if you have switched that on, and with `"image": [x, y, width, height]`
+one of that part only, much larger. A LibreOffice sheet is
 returned row by row (`"A2=GNC-512 | D2=1248.6"`) with the names of the other
 sheets, and a web page in Chrome or a related browser with its address. The
 titles of the menus are listed too.
@@ -345,6 +346,8 @@ and keys go to that window only.
 | List what a menu holds | `{"menu": ["File"]}` |
 | Rest the pointer (in front) | `{"hover": "Actions"}` `{"hover": [120, 80]}` |
 | Click, double-click | `{"click": [120, 80]}` `{"double_click": "notes.txt"}` |
+| Open the menu of something (in front, but not in a tab) | `{"right_click": "notes.txt"}` |
+| Choose one more, or all up to there | `{"cmd_click": "b.txt"}` `{"shift_click": "c.txt"}` |
 | Reorder a list by name (in front) | `{"move": {"item": "Milk", "above": "Bread"}}` |
 | Drag one stroke (in front) | `{"drag": [[10, 10], [200, 90]]}` |
 | Drag to another application (in front) | `{"drag_to": {"from": [80, 120], "app": "TextEdit", "to": [200, 150]}}` |
@@ -352,6 +355,9 @@ and keys go to that window only.
 | Type around a circle | `{"type_ring": {"center": [300, 300], "radius": 180, "items": ["12", "1"]}}` |
 | Scroll | `{"scroll": [200, 200, 5]}` |
 | Wait | `{"wait_text": "Done"}` `{"wait_ms": 200}` |
+| Open another page (only in a tab) | `{"go": "https://example.com"}` |
+| Give files to a page that asks for them (only in a tab) | `{"files": ["/Users/ada/letter.pdf"]}` |
+| Close a tab the agent has opened (only in a tab, as the last step) | `{"close_tab": true}` |
 
 A control without a name goes by its role, as `look` shows it: `"[TextField]"`, or
 `"[PopUpButton]#2"` for the second of several. The numbers can change when controls come or
@@ -489,8 +495,12 @@ No notes were used in the benchmark runs above.
 - A PDF or a file from your disk can only be used in a Chrome window that shows it, without
   `tab`. A page of Chrome itself, such as its settings, cannot be used. Nor can anything be
   dragged into or out of Chrome.
-- In a tab only you choose files and use sign-in windows. In a window of Chrome, without
-  `tab`, the agent can choose files too, and you are asked before a page gets one. While
+- In a tab only you use sign-in windows. There the agent can give a page files once the page
+  has asked for them, and you are asked first. The extension from the Chrome Web Store needs
+  "Allow access to file URLs" for that: `chrome://extensions`, "Details" at Cursorious.
+- The agent can only close tabs that it has opened itself, and none that you are looking at
+  or that holds text that is not saved.
+- In a window of Chrome, without `tab`, the agent can choose files too. While
   that window is behind others it takes presses and double clicks there, but no keys, so
   no path can be typed. It can go through all your folders there and sees the names in
   them without a question. If a page holds a frame of another site, the question names the
