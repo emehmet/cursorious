@@ -20,6 +20,7 @@ use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
 };
 use objc2_vision::{VNImageRequestHandler, VNRecognizeTextRequest, VNRequestTextRecognitionLevel};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -33,6 +34,8 @@ use std::{
 
 /// Models shrink larger pictures, and then their coordinates no longer fit.
 const MAX_SIDE: f64 = 1500.0;
+/// Pixels for each point of a part. A screen has two, and more only makes them larger.
+const LARGEST: f64 = 4.0;
 /// For tabs of Chrome too.
 pub const SWITCHED_OFF: &str =
     "Window pictures are switched off. The user can allow them in the Cursorious menu.";
@@ -50,11 +53,42 @@ pub fn toggle() {
     }
 }
 
+/// What the agent wants to see.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(
+    untagged,
+    expecting = "\"image\" is true, or [x, y, width, height] for a part of it"
+)]
+pub enum Want {
+    Whole(bool),
+    /// From the top left corner of the window or page, in points.
+    Part(Part),
+}
+type Part = [f64; 4];
+impl Default for Want {
+    fn default() -> Self {
+        Want::Whole(false)
+    }
+}
+impl Want {
+    pub fn is_any(self) -> bool {
+        self != Want::Whole(false)
+    }
+    fn part(self) -> Option<Part> {
+        match self {
+            Want::Whole(_) => None,
+            Want::Part(part) => Some(part),
+        }
+    }
+}
+
 pub struct Picture {
     /// A PNG, encoded as Base64.
     pub data: String,
     /// Picture pixels per point of the window or page.
     pub scale: f64,
+    /// Where the part begins, in points.
+    pub from: Option<[f64; 2]>,
 }
 
 /// Puts it into the answer, or why there is none. `effect` shows the user that the
@@ -65,32 +99,83 @@ pub fn put(result: &mut Value, picture: Result<Picture, String>, effect: impl Fn
             effect();
             result["image"] = json!(picture.data);
             result["image_scale"] = json!(picture.scale);
+            if let Some(from) = picture.from {
+                result["image_from"] = json!(from);
+            }
         }
         Err(e) => result["image_error"] = json!(e),
     }
 }
 
 /// `pages`: only these parts of the screen may be seen, and no other window.
-pub fn take(pid: i32, ticket: u64, pages: Option<&[ax::Rect]>) -> Result<Picture, String> {
+pub fn take(
+    pid: i32,
+    ticket: u64,
+    pages: Option<&[ax::Rect]>,
+    want: Want,
+) -> Result<Picture, String> {
     if pages.is_some() {
         tells_windows_apart(objc2::available!(macos = 14.2))?;
     }
-    let (mut shot, scale) = shoot(pid, 1.0, pages.is_some())?;
+    let part_of_it = want.part();
+    // All that the screen has of it.
+    let zoom = match (part_of_it, ax::window_rect(pid)) {
+        (Some(_), Some(window)) => 2.0 / fit(&window),
+        _ => 1.0,
+    };
+    let (mut shot, mut scale) = shoot(pid, zoom, pages.is_some())?;
     if let Some(pages) = pages {
         let window = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
         let parts: Vec<ax::Rect> = pages.iter().map(|r| part(r, &window, scale)).collect();
         shot = Shot(only(&shot.0, &parts).ok_or("The picture could not be painted over.")?);
     }
+    let mut from = None;
+    if let Some(part) = part_of_it {
+        let (image, new, begins) = enlarged(&shot.0, scale, part)?;
+        (shot, scale, from) = (Shot(image), new, Some(begins));
+    }
     let data = encode(&shot.0).ok_or("The picture could not be encoded.")?;
     if stop::count() != ticket {
         return Err("Stopped by the user.".into());
     }
-    Ok(Picture { data, scale })
+    Ok(Picture { data, scale, from })
+}
+/// What makes a large window as small as a picture may be.
+fn fit(window: &ax::Rect) -> f64 {
+    (MAX_SIDE / window.w.max(window.h)).min(1.0)
+}
+
+/// A part of a picture that has `scale` pixels for each point, made larger. Gives how many
+/// it has then, and where it begins, in points.
+fn enlarged(
+    image: &CGImage,
+    scale: f64,
+    [x, y, w, h]: Part,
+) -> Result<(CFRetained<CGImage>, f64, [f64; 2]), String> {
+    let most = (
+        CGImage::width(Some(image)) as f64,
+        CGImage::height(Some(image)) as f64,
+    );
+    let (left, top) = ((x * scale).floor().max(0.0), (y * scale).floor().max(0.0));
+    let (width, height) = (
+        ((x + w) * scale).ceil().min(most.0) - left,
+        ((y + h) * scale).ceil().min(most.1) - top,
+    );
+    if !(w > 0.0 && h > 0.0 && width >= 1.0 && height >= 1.0) {
+        return Err("This part is outside of the window or page. It is [x, y, width, height] in points, from the top left corner.".into());
+    }
+    let rect = CGRect::new(CGPoint::new(left, top), CGSize::new(width, height));
+    let part = CGImage::with_image_in_rect(Some(image), rect);
+    let (width, height) = (width / scale, height / scale);
+    let new = (MAX_SIDE / width.max(height)).min(LARGEST);
+    let part = part.and_then(|part| resized(&part, width * new, height * new));
+    let part = part.ok_or("The part could not be cut out of the picture.")?;
+    Ok((part, new, [left / scale, top / scale]))
 }
 
 /// From a PNG the extension has taken of a tab. `size`: of the page, in points. It becomes
 /// as large as one of a window.
-pub fn of_tab(png: &str, size: [i64; 2]) -> Result<Picture, String> {
+pub fn of_tab(png: &str, size: [i64; 2], want: Want) -> Result<Picture, String> {
     let unclear = "The picture from Chrome cannot be read.";
     let image = decode(png).ok_or(unclear)?;
     let [w, h] = size.map(|side| side as f64);
@@ -98,10 +183,19 @@ pub fn of_tab(png: &str, size: [i64; 2]) -> Result<Picture, String> {
         return Err(unclear.into());
     }
     let taken = CGImage::width(Some(&image)) as f64 / w;
-    let scale = (MAX_SIDE / w.max(h)).min(1.0).min(taken);
-    let image = resized(&image, w * scale, h * scale).ok_or(unclear)?;
+    let (image, scale, from) = match want.part() {
+        Some(part) => {
+            let (image, scale, from) = enlarged(&image, taken, part)?;
+            (image, scale, Some(from))
+        }
+        None => {
+            let scale = (MAX_SIDE / w.max(h)).min(1.0).min(taken);
+            let image = resized(&image, w * scale, h * scale).ok_or(unclear)?;
+            (image, scale, None)
+        }
+    };
     let data = encode(&image).ok_or("The picture could not be encoded.")?;
-    Ok(Picture { data, scale })
+    Ok(Picture { data, scale, from })
 }
 fn decode(png: &str) -> Option<CFRetained<CGImage>> {
     let data = NSData::initWithBase64EncodedString_options(
@@ -246,7 +340,7 @@ fn shoot(pid: i32, zoom: f64, alone: bool) -> Result<(Shot, f64), String> {
         true => vec![],
         false => ax::others(pid),
     };
-    let scale = (MAX_SIDE / rect.w.max(rect.h)).min(1.0) * zoom;
+    let scale = fit(&rect) * zoom;
     let (send, receive) = channel();
     let found = RcBlock::new(move |content: *mut SCShareableContent, _: *mut NSError| {
         let started = match unsafe { Retained::retain(content) } {
@@ -404,7 +498,7 @@ mod tests {
     #[test]
     fn pictures_are_off_until_the_user_switches_them_on() {
         assert!(!enabled());
-        assert!(take(1, stop::count(), None).is_err_and(|e| e == SWITCHED_OFF));
+        assert!(take(1, stop::count(), None, Want::Whole(true)).is_err_and(|e| e == SWITCHED_OFF));
     }
 
     #[test]
@@ -417,6 +511,7 @@ mod tests {
         let picture = Picture {
             data: "iVBOR".into(),
             scale: 0.5,
+            from: None,
         };
         let answer = json!({"image": "iVBOR", "image_scale": 0.5});
         assert_eq!(told(Ok(picture)), (answer, 1));
@@ -465,7 +560,7 @@ mod tests {
             ((3200, 20), [2000, 12], (1500, 9), 0.75),
         ] {
             let sent = encode(&sample(pixels.0, pixels.1)).unwrap();
-            let picture = of_tab(&sent, points).unwrap();
+            let picture = of_tab(&sent, points, Want::Whole(true)).unwrap();
             assert_eq!(picture.scale, scale);
             let found = decode(&picture.data).unwrap();
             let size = (CGImage::width(Some(&found)), CGImage::height(Some(&found)));
@@ -476,9 +571,59 @@ mod tests {
             ("bm90IGEgcGljdHVyZQ==", [90, 60]),
             ("%", [90, 60]),
         ] {
-            assert!(of_tab(sent, points).is_err());
+            assert!(of_tab(sent, points, Want::Whole(true)).is_err());
         }
-        assert!(of_tab(&encode(&sample(9, 9)).unwrap(), [0, 0]).is_err());
+        assert!(of_tab(&encode(&sample(9, 9)).unwrap(), [0, 0], Want::Whole(true)).is_err());
+    }
+
+    #[test]
+    fn a_part_is_cut_out_and_made_larger() {
+        // Two pixels for one point.
+        let sent = encode(&sample(200, 120)).unwrap();
+        let look = |part| of_tab(&sent, [100, 60], Want::Part(part));
+        let size = |picture: &Picture| {
+            let image = decode(&picture.data).unwrap();
+            let middle = pixels(&image)[CGImage::width(Some(&image)) / 2];
+            let size = (CGImage::width(Some(&image)), CGImage::height(Some(&image)));
+            (size, middle)
+        };
+        let picture = look([20.0, 10.0, 30.0, 20.0]).unwrap();
+        assert_eq!((picture.scale, picture.from), (4.0, Some([20.0, 10.0])));
+        let ((w, h), top) = size(&picture);
+        assert_eq!((w, h), (120, 80));
+        // The middle of its upper edge is at (35, 10).
+        assert!(
+            top[0].abs_diff(70) <= 1 && top[1].abs_diff(20) <= 1,
+            "{top:?}"
+        );
+        // What is outside is left out.
+        let picture = look([90.0, -5.0, 100.0, 15.0]).unwrap();
+        assert_eq!(
+            (size(&picture).0, picture.from),
+            ((40, 40), Some([90.0, 0.0]))
+        );
+        for part in [
+            [100.0, 0.0, 5.0, 5.0],
+            [-9.0, 0.0, 5.0, 5.0],
+            [5.0, 5.0, 0.0, 5.0],
+            [5.0, 5.0, 5.0, -5.0],
+        ] {
+            assert!(look(part).is_err_and(|e| e.contains("outside")), "{part:?}");
+        }
+        // A large one is no larger than any other picture.
+        let wide = encode(&sample(4000, 10)).unwrap();
+        let picture = of_tab(&wide, [2000, 5], Want::Part([0.0, 0.0, 2000.0, 5.0])).unwrap();
+        assert_eq!((picture.scale, size(&picture).0 .0), (0.75, 1500));
+        let want = |v: Value| serde_json::from_value::<Want>(v);
+        assert_eq!(
+            want(json!([1, 2, 3, 4])).unwrap(),
+            Want::Part([1.0, 2.0, 3.0, 4.0])
+        );
+        assert!(want(json!(true)).unwrap().is_any() && !want(json!(false)).unwrap().is_any());
+        assert!(want(json!([1, 2]))
+            .unwrap_err()
+            .to_string()
+            .contains("[x, y, width, height]"));
     }
 
     #[test]

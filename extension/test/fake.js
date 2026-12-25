@@ -61,6 +61,7 @@ globalThis.chrome = {
     },
   },
   action: events(['onClicked']),
+  extension: { isAllowedFileSchemeAccess: async () => answers.isAllowedFileSchemeAccess ?? true },
   runtime: {
     ...events(['onInstalled', 'onStartup', 'onMessage']),
     openOptionsPage: () => note('openOptionsPage'),

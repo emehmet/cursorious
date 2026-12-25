@@ -3,7 +3,7 @@
 //!
 //! macOS has no public way to do this completely. The event fields and the
 //! focus record follow the open source Cua Driver (MIT, Cua AI, Inc.).
-use crate::ax;
+use crate::{ax, mouse::With};
 use std::{
     ffi::{c_char, c_int, c_void, CString},
     sync::{
@@ -318,6 +318,18 @@ impl Target {
         phase: i64,
         gesture: i64,
     ) -> Result<(), String> {
+        self.mouse_with(kind, at, clicks, phase, gesture, 0)
+    }
+    /// `flags`: the modifiers that are held.
+    fn mouse_with(
+        &self,
+        kind: u32,
+        at: (f64, f64),
+        clicks: i64,
+        phase: i64,
+        gesture: i64,
+        flags: u64,
+    ) -> Result<(), String> {
         let functions = private()?;
         let point = Point { x: at.0, y: at.1 };
         let made = if kind == ENTERED { MOVED } else { kind };
@@ -339,7 +351,7 @@ impl Target {
         };
         unsafe {
             CGEventSetType(event.0, kind);
-            CGEventSetFlags(event.0, 0);
+            CGEventSetFlags(event.0, flags);
             (functions.set_window_location)(event.0, local.0, local.1);
             (functions.post)(self.pid, event.0);
         }
@@ -367,6 +379,7 @@ impl Target {
         &self,
         at: (f64, f64),
         count: i64,
+        with: With,
         gtk: bool,
         go_on: impl Fn(i64) -> Result<(), String>,
     ) -> Result<(), String> {
@@ -379,7 +392,7 @@ impl Target {
         }
         let send = |is_down, n| {
             let kind = if is_down { DOWN } else { UP };
-            self.mouse(kind, at, n, 3, gesture)
+            self.mouse_with(kind, at, n, 3, gesture, with.flags())
         };
         presses(count, go_on, send, |n| if n < count { 80 } else { 40 })
     }

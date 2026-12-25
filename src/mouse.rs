@@ -27,19 +27,45 @@ extern "C" {
 }
 const DOWN: u32 = 1;
 const UP: u32 = 2;
+const RIGHT_DOWN: u32 = 3;
+const RIGHT_UP: u32 = 4;
 const MOVED: u32 = 5;
 const DRAGGED: u32 = 6;
 const CLICK_STATE: u32 = 1;
 
+/// What a click is made with.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum With {
+    Nothing,
+    /// The right button.
+    Right,
+    Shift,
+    Command,
+}
+impl With {
+    /// The flags of the event.
+    pub fn flags(self) -> u64 {
+        match self {
+            With::Nothing | With::Right => 0,
+            With::Shift => 0x2_0000,
+            With::Command => 0x10_0000,
+        }
+    }
+}
+
 fn post(kind: u32, at: (f64, f64), clicks: i64) -> Result<(), String> {
+    post_with(kind, at, clicks, With::Nothing)
+}
+fn post_with(kind: u32, at: (f64, f64), clicks: i64, with: With) -> Result<(), String> {
+    let button = u32::from(with == With::Right);
     unsafe {
         let at = Point { x: at.0, y: at.1 };
-        let event = CGEventCreateMouseEvent(ptr::null(), kind, at, 0);
+        let event = CGEventCreateMouseEvent(ptr::null(), kind, at, button);
         if event.is_null() {
             return Err("The pointer event could not be created.".into());
         }
         // Without this a modifier the user holds would change the click.
-        CGEventSetFlags(event, 0);
+        CGEventSetFlags(event, with.flags());
         CGEventSetIntegerValueField(event, CLICK_STATE, clicks);
         CGEventPost(0, event);
         CFRelease(event);
@@ -154,13 +180,25 @@ pub fn move_to(at: (f64, f64)) -> Result<(), String> {
     Err("The pointer did not reach that point, as the user keeps moving the mouse. Nothing was clicked.".into())
 }
 pub fn press(at: (f64, f64), clicks: i64) -> Result<(), String> {
-    post(DOWN, at, clicks)
+    press_with(at, clicks, With::Nothing)
+}
+pub fn press_with(at: (f64, f64), clicks: i64, with: With) -> Result<(), String> {
+    let kind = if with == With::Right {
+        RIGHT_DOWN
+    } else {
+        DOWN
+    };
+    post_with(kind, at, clicks, with)
 }
 pub fn drag_to(at: (f64, f64)) -> Result<(), String> {
     post(DRAGGED, at, 1)
 }
 pub fn release(at: (f64, f64), clicks: i64) -> Result<(), String> {
-    post(UP, at, clicks)
+    release_with(at, clicks, With::Nothing)
+}
+pub fn release_with(at: (f64, f64), clicks: i64, with: With) -> Result<(), String> {
+    let kind = if with == With::Right { RIGHT_UP } else { UP };
+    post_with(kind, at, clicks, with)
 }
 
 #[cfg(test)]

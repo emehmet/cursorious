@@ -1,5 +1,5 @@
 //! What the extension has read of a tab, and how agents see it: like a window.
-use crate::hands::{clean, is_missing, pick_index, shorten};
+use crate::hands::{clean, field_named, is_missing, pick_index, shorten};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -132,6 +132,11 @@ impl Page {
             }
         }
         Err(error)
+    }
+    /// The name of the field that is meant, where a button has the same one.
+    pub fn field(&self, name: &str) -> String {
+        let named = self.controls.iter().map(|i| (&*i.role, &*i.name));
+        field_named(&named.collect::<Vec<_>>(), name)
     }
 }
 

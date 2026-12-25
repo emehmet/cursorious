@@ -1131,6 +1131,13 @@ pub fn has_keys(pid: i32) -> bool {
     }
 }
 
+/// Whether something like a menu is open. Lists of suggestions look the same from here.
+pub fn has_popup(pid: i32) -> bool {
+    // The level of menus.
+    let is_one = |w: &Listed| w.owner == i64::from(pid) && w.visible && w.level == 101;
+    window_list(1 | 16, 0).iter().any(is_one)
+}
+
 /// Whether the chosen window stays above all normal ones, as notifications and
 /// palettes do. Such a window can be used without having the keyboard.
 pub fn floats(pid: i32) -> bool {

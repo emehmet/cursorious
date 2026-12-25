@@ -5,8 +5,8 @@ import { CHANGED, again, look, redrawn } from './aim.js';
 import { choose, hasKeyboard, setValue, takeKeyboard, valueOf } from './inspect.js';
 import { keyOf } from './keys.js';
 import { Told, check } from './link.js';
-import { hiding, lookForSecrets, telling } from './read.js';
-import { command, holding, pressing } from './tabs.js';
+import { hiding, lookForSecrets, siteOfFrame, telling } from './read.js';
+import { command, frames, holding, pressing, wishOf } from './tabs.js';
 
 /** What Chrome scrolls for one line of a wheel. */
 const LINE = 40;
@@ -18,6 +18,13 @@ const BESIDE = [-1, -1];
  */
 const FAR = -30_000;
 const ALL_MODIFIERS = 15;
+const PLAIN = { button: 'left', down: 1, modifiers: 0 };
+/** `down` is the button as the page sees it while it is held. */
+const CLICKS = {
+  right: { button: 'right', down: 2, modifiers: 0 },
+  shift: { ...PLAIN, modifiers: 8 },
+  cmd: { ...PLAIN, modifiers: 4 },
+};
 /** Until the gate has said that an input has arrived. */
 const ARRIVES = 300;
 /** Of a text, before the field is looked at again. */
@@ -104,7 +111,13 @@ async function sending(tab, stop, work) {
 }
 
 /** The answer says whether the input has arrived. */
-export async function press({ tab, aim: number, count, stop }) {
+export const press = ({ tab, aim, count, stop }) => pressed(tab, aim, count, stop, PLAIN);
+/** A command of its own, as an older extension would take it for a plain press. */
+export async function click({ tab, aim, how, stop }) {
+  if (!Object.hasOwn(CLICKS, how)) throw new Error('There is no such click.');
+  return pressed(tab, aim, 1, stop, CLICKS[how]);
+}
+async function pressed(tab, number, count, stop, { button, down, modifiers }) {
   if (![1, 2].includes(count)) throw new Error('A press has 1 or 2 clicks.');
   const aim = aimedAt(tab, number);
   let sure = true;
@@ -112,13 +125,13 @@ export async function press({ tab, aim: number, count, stop }) {
     const click = ({ frame, local, input }) => sending(tab, stop, async () => {
       const send = (of, type, buttons, at) => {
         check(stop);
-        return mouse(tab, of, type, at, { button: 'left', buttons, clickCount });
+        return mouse(tab, of, type, at, { button, buttons, clickCount, modifiers });
       };
-      const release = { type: 'mouseReleased', x: FAR, y: FAR, button: 'left', buttons: 0, clickCount };
+      const release = { type: 'mouseReleased', x: FAR, y: FAR, button, buttons: 0, clickCount };
       const forget = holding(tab, frame, 'Input.dispatchMouseEvent', release);
       let isRight;
       try {
-        await send(frame, 'mousePressed', 1, local);
+        await send(frame, 'mousePressed', down, local);
         isRight = await input.arrived(ARRIVES);
         forget();
         await send(frame, 'mouseReleased', 0, isRight ? local : BESIDE);
@@ -244,6 +257,28 @@ function partsOf(text) {
     part += one;
   }
   return part ? [...parts, part] : parts;
+}
+
+/** For which sites the files are that the page has asked for last. Empty if it wants none. */
+export async function wanted({ tab }) {
+  const wish = wishOf(tab);
+  if (!(await wish?.object)) return {};
+  // Chrome gives none without this, which the user has to switch on.
+  if (!(await chrome.extension.isAllowedFileSchemeAccess())) throw new Error('no access');
+  const all = await frames(tab);
+  const frame = all.find(one => one.frame === wish.frame);
+  return frame ? { number: wish.number, several: wish.several, page: siteOfFrame(all[0]), site: siteOfFrame(frame) } : {};
+}
+/** The page hears of it as if the user had chosen them. */
+export async function give({ tab, number, files, stop }) {
+  const wish = wishOf(tab);
+  if (!Array.isArray(files) || wish?.number !== number) throw new Error(CHANGED);
+  const objectId = await wish.object;
+  check(stop);
+  pressing(tab);
+  await command(tab, { session: wish.session }, 'DOM.setFileInputFiles', { files, objectId }).catch(cause => {
+    throw new Error(CHANGED, { cause });
+  });
 }
 
 export async function scroll({ tab, x, y, lines, stop }) {

@@ -129,6 +129,24 @@ test('one that comes after the call is told with the next, but not what the user
   assert.deepEqual(eventsSent('download').map(d => [d.name, d.late]), [['all.csv', true]]);
 });
 
+test('files go to the field that has asked for them, once Chrome lets the extension read any', async () => {
+  await ready();
+  begin();
+  answers['DOM.resolveNode'] = ({ backendNodeId }) => ({ object: { objectId: `field ${backendNodeId}` } });
+  happens(7, 'Page.fileChooserOpened', { frameId: 'main 7', mode: 'selectMultiple', backendNodeId: 5 });
+  assert.equal(eventsSent('files')[0].takes, true);
+  answers.isAllowedFileSchemeAccess = false;
+  assert.deepEqual(await ask('wanted', { tab: 7 }), { error: 'no access' });
+  delete answers.isAllowedFileSchemeAccess;
+  const { ok } = await ask('wanted', { tab: 7 });
+  assert.deepEqual({ ...ok, number: 0 }, { number: 0, several: true, page: 'https://a.example', site: 'https://a.example' });
+  assert.deepEqual(await ask('give', { tab: 7, number: ok.number + 1, files: ['/a'] }), { error: 'changed' });
+  assert.deepEqual(await ask('give', { tab: 7, number: ok.number, files: ['/a'] }), { ok: {} });
+  const given = calls.filter(c => c.method === 'DOM.setFileInputFiles');
+  assert.deepEqual(given.map(c => c.params), [{ files: ['/a'], objectId: 'field 5' }]);
+  delete answers['DOM.resolveNode'];
+});
+
 test('files are caught from just before an input until the call rests', async () => {
   await ready();
   happens(7, 'Target.attachedToTarget', { sessionId: 's', targetInfo: { type: 'iframe', targetId: 'f' } });
@@ -145,7 +163,8 @@ test('files are caught from just before an input until the call rests', async ()
   happens(7, 'Target.attachedToTarget', { sessionId: 't', targetInfo: { type: 'iframe', targetId: 'g' } });
   await until('the new frame is prepared', () => catching().length === 3);
   happens(7, 'Page.fileChooserOpened', { frameId: 'main 7', mode: 'selectSingle' });
-  assert.deepEqual(eventsSent('files'), [{ event: 'files', tab: 7 }]);
+  assert.deepEqual(eventsSent('files'), [{ event: 'files', tab: 7, takes: false }]);
+  assert.deepEqual(await ask('wanted', { tab: 7 }), { ok: {} });
   await ask('idle', { tab: 7 });
   assert.deepEqual(catching().slice(3), [[undefined, false], ['s', false], ['t', false]]);
   await ask('attach', { tab: 7 });

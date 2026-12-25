@@ -290,6 +290,23 @@ test('a request that is still being checked is not let through by a stop', async
   assert.deepEqual(passed(), []);
 });
 
+test('a tab is closed only behind the user and with nothing unsaved', async () => {
+  await start();
+  await ask('attach', { tab: 7 });
+  answers['Runtime.evaluate'] = () => ({ result: { value: true } });
+  assert.deepEqual(await ask('close', { tab: 7 }), { error: 'unsaved' });
+  answers['Runtime.evaluate'] = () => ({ result: { value: false } });
+  show(7);
+  await settle();
+  assert.deepEqual(await ask('close', { tab: 7 }), { error: 'shown' });
+  assert.equal(count(7, 'tabs.remove'), 0);
+  show(USER);
+  await settle();
+  assert.deepEqual(await ask('close', { tab: 7 }), { ok: {} });
+  assert.equal(count(7, 'tabs.remove'), 1);
+  delete answers['Runtime.evaluate'];
+});
+
 test('a stop right after go lets nothing through', async () => {
   await start();
   await ask('attach', { tab: 7 });

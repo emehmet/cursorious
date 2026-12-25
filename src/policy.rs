@@ -108,6 +108,15 @@ const RISKY_PHRASES: &[&str] = &[
     "place order",
     "confirm order",
     "empty trash",
+    "to trash",
+    "to bin",
+    "çöpe ",
+    // As Finder writes it, and without the apostrophe.
+    "çöp sepeti'ne",
+    "çöp sepeti'ni",
+    "çöp sepetine",
+    "çöp kutusu'na",
+    "çöp kutusuna",
     "sign out",
     "log out",
     "çıkış yap",
@@ -175,7 +184,12 @@ pub fn risky_steps(steps: &[Step], text_focused: bool) -> Vec<String> {
                 typed = true;
             }
             Step::TypeRing(_) | Step::Fill(_) => typed = true,
-            Step::Click(Place::Name(n)) | Step::DoubleClick(Place::Name(n)) if is_risky_name(n) => {
+            Step::Click(Place::Name(n))
+            | Step::DoubleClick(Place::Name(n))
+            | Step::ShiftClick(Place::Name(n))
+            | Step::CmdClick(Place::Name(n))
+                if is_risky_name(n) =>
+            {
                 found.push(format!("click “{n}”"));
             }
             Step::Menu(path) => {
@@ -1232,6 +1246,18 @@ mod tests {
         assert!(risky(json!([{"type":"hi\n"}]), false));
         assert!(risky(json!([{"click":"Delete"}]), false));
         assert!(!risky(json!([{"double_click":"notes.txt"}]), false));
+        assert!(risky(json!([{"cmd_click":"Delete"}]), false));
+        assert!(risky(json!([{"shift_click":"Delete"}]), false));
+        for name in [
+            "Move to Trash",
+            "Move to Bin",
+            "Çöp Sepeti’ne Taşı",
+            "Çöp Sepetine Taşı",
+        ] {
+            assert!(risky(json!([{"press": name}]), false), "{name}");
+        }
+        // It only opens a menu.
+        assert!(!risky(json!([{"right_click":"Delete"}]), false));
         assert!(risky(json!([{"key":"cmd+space"}]), false));
         assert!(!risky(json!([{"key":"cmd+z"}]), true));
         // Return may send a message, but it is harmless without text.

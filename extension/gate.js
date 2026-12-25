@@ -41,6 +41,8 @@ export function gate(dom, hold) {
   const isField = node => [HTMLInputElement, HTMLTextAreaElement, HTMLSelectElement].some(type => node instanceof type);
   // A document gives an element with this name.
   const hostOf = root => (root instanceof ShadowRoot ? root.host : null);
+  const { get: parent } = Object.getOwnPropertyDescriptor(Node.prototype, 'parentNode');
+  const parentOf = node => Reflect.apply(parent, node, []);
   /** What of a node an event can name. Of a closed shadow root it only tells what that belongs to. */
   const pathTo = (event, node) => {
     const path = event.composedPath();
@@ -125,6 +127,15 @@ export function gate(dom, hold) {
     return isRight;
   };
   const inputAt = ({ timeStamp }) => inputs.findLast(({ from, to }) => timeStamp >= from && timeStamp <= to);
+  /** The page may only just have made a link or a button for sending of it. */
+  const opensMore = (event, { node }) => {
+    if (event.type === 'contextmenu') return true;
+    if (event.type !== 'click' || !(event.metaKey || event.shiftKey)) return false;
+    const path = [...event.composedPath()];
+    // Of a closed shadow root the path tells nothing.
+    for (let one = node; one; one = parentOf(one) ?? hostOf(one)) path.push(one);
+    return path.some(one => one instanceof Element && (/^(a|area|button)$/i.test(one.localName) || (one instanceof HTMLInputElement && /^(submit|image)$/.test(one.type))));
+  };
   const receive = event => {
     if (!event.isTrusted) return;
     const input = inputAt(event);
@@ -134,6 +145,9 @@ export function gate(dom, hold) {
     } catch {
       // What cannot be told is not let through.
     }
+    // The page does what it does, but Chrome opens no menu and no other tab in front of
+    // the user. The guard hides that this has been prevented already.
+    if (isOpen && input && opensMore(event, input)) event.preventDefault();
     if (isOpen) return;
     event.stopImmediatePropagation();
     event.preventDefault();
