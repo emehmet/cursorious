@@ -349,11 +349,14 @@ async function begin({ isReal, settings }) {
   }, 15_000);
   /** In the service worker, past the application. */
   const inWorker = expression => evaluate(expression, session);
-  // The tabs of the last test go, and the window stays.
+  // The tabs of the last test go, and the window stays. Not so when something of Chrome is
+  // still open over it, such as the bubble after a download. Measured: that only closes
+  // with its window or when the user closes it, and the application leaves it to them.
   const url = `${site}/user.html`;
   const pagesNow = async () => (await devtools('Target.getTargets')).targetInfos.filter(one => one.type === 'page').map(one => one.targetId);
   const old = await pagesNow();
-  const [window] = await inWorker('chrome.windows.getAll({ windowTypes: ["normal"] }).then(all => all.map(w => w.id))');
+  const all = await inWorker('chrome.windows.getAll({ windowTypes: ["normal"] }).then(all => all.map(w => w.id))');
+  const [window] = (await windows()).length > all.length ? [] : all;
   const user = {
     tab: await inWorker(window ? `chrome.tabs.create({ windowId: ${window}, url: '${url}', active: true }).then(t => t.id)`
       : `chrome.windows.create({ url: '${url}', focused: false, width: 900, height: 650 }).then(w => w.tabs[0].id)`),

@@ -845,7 +845,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                 hold_screen()
             };
             let mut result = match steps {
-                None => hands::look(pid, positions, Instant::now(), pages),
+                None => hands::look(pid, positions, Instant::now(), ticket, pages),
                 Some(steps) => {
                     let web = pages.map(|pages| (pages, &asks as window::Asks, text_focused));
                     hands::run(pid, &steps, positions, (front, &go_front), receivers, ticket, web)

@@ -763,6 +763,8 @@ pub struct Window {
     pub frames: Vec<String>,
     /// A question of the page is open, which is not read. Only in Chrome.
     pub asks: bool,
+    /// A PDF has not described all of itself yet. Only in Chrome.
+    pub unfinished: bool,
     /// It shows a new tab, whose page is not read. Only in Chrome.
     pub new_tab: bool,
 }
@@ -1636,6 +1638,28 @@ pub fn glimpse(pid: i32, whole: bool) -> Option<Glimpse> {
     None
 }
 
+/// Waits until the window stands where it says. Measured: Chrome glides back after a
+/// glimpse for 0.25 s and tells the end of that at once, but the places in its page are
+/// those on the way.
+pub fn wait_for_rest(pid: i32) {
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        let (Some(number), Some(told)) = (window_number(pid), window_rect(pid)) else {
+            return;
+        };
+        let list = window_list(1 | 16, 0);
+        // One that is not on the screen does not move.
+        let Some(window) = list.iter().find(|w| w.number == i64::from(number)) else {
+            return;
+        };
+        let [x, y, ..] = window.bounds;
+        if (x - told.x).abs() < 0.5 && (y - told.y).abs() < 0.5 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
 /// Where a window is on the screen.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Place {
@@ -2268,6 +2292,8 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
     let mut visited = 0;
     let mut rows_left_out = 0;
     let mut complete = true;
+    // Something may not have been entered.
+    let mut is_cut = false;
     while let Some((node, depth, parent, (tool, marks), at)) = queue.pop_front() {
         if parent == "table" && cells.len() < 3000 {
             if let Some(at) = node.filled("AXTitle").and_then(|n| cell_address(&n)) {
@@ -2282,6 +2308,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         }
         visited += 1;
         if visited > 4000 || controls.len() >= 400 || started.elapsed() > limit {
+            is_cut = true;
             complete = false;
             break;
         }
@@ -2344,6 +2371,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
                     .map(|c| (c, depth + 1, parent, (tool, marks), at)),
             );
         } else {
+            is_cut = true;
             complete = false;
         }
         if texts.len() >= 500 || areas.len() >= 40 {
@@ -2402,6 +2430,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         }
     }
     let (mut frames, mut asks, mut new_tab) = (Vec::new(), false, false);
+    let mut unfinished = false;
     if let Some(filter) = filter {
         if let Some(problem) = filter.problem() {
             return Err(problem);
@@ -2414,6 +2443,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
             title = window::HIDDEN.into();
         }
         (asks, new_tab) = (filter.asks(), filter.new_tab);
+        unfinished = filter.is_unfinished(is_cut);
         frames.extend(filter.frames.into_iter().map(|(site, _)| site));
     }
     Ok(Window {
@@ -2430,6 +2460,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         complete: complete && rows_left_out == 0,
         frames,
         asks,
+        unfinished,
         new_tab,
     })
 }

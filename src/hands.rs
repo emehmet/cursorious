@@ -274,9 +274,10 @@ pub fn look(
     pid: i32,
     positions: bool,
     started: Instant,
+    ticket: u64,
     pages: Option<Pages>,
 ) -> Result<Value, String> {
-    let window = read(pid, pages)?;
+    let window = read(pid, pages, &Patience::new(ticket))?;
     let mut result = report(pid, &window, positions, started, pages.is_some());
     result["menus"] = json!(ax::menus(pid));
     Ok(result)
@@ -361,6 +362,13 @@ fn report(pid: i32, window: &Window, positions: bool, started: Instant, web: boo
     }
     if window.seen {
         result["menus"] = json!(ax::menus(pid));
+    }
+    if window.unfinished {
+        let is_hidden = ax::is_out_of_sight(pid) || ax::is_covered(pid);
+        result["note"] = json!(match is_hidden {
+            true => "This page has not described all of itself, as a PDF does not while other windows cover it or it is hidden. Ask the user to let a part of the window show, then look again.",
+            false => "This page has not described all of itself yet, as a PDF does while it loads. Look again in a moment. If nothing more comes, this is all there is.",
+        });
     }
     if is_silent(window, is_browser(&bundle(pid))) && is_chromium(pid) && ax::is_covered(pid) {
         result["note"] = json!("Other windows have covered this one completely since its page was loaded, and such a page describes nothing. Send do with the step {\"wait_ms\":300}, which moves it so that a bit of it shows meanwhile. If that does not help, ask the user to let a part of it show.");
@@ -800,7 +808,14 @@ pub fn picture(
     let Some(pages) = pages else {
         return image::take(pid, ticket, None, want);
     };
+    ax::wait_for_rest(pid);
+    let number = ax::window_number(pid);
     let sight = || {
+        check(ticket)?;
+        // The user may have gone to another window, and `at` only knows this one.
+        if ax::window_number(pid) != number {
+            return Err(window::CHANGED.to_string());
+        }
         let window = ax::window_rect(pid).ok_or_else(|| ax::no_window(pid))?;
         let areas = ax::page_areas(pid, pages, true)?;
         let view = ax::page_view(pid);
@@ -810,7 +825,6 @@ pub fn picture(
         }
         window::Sight::of(&areas, view.asks, window)
     };
-    let number = ax::window_number(pid);
     let at = |(x, y)| ax::element_at(pid, number, x, y);
     let take = |shown: &[Rect]| image::take(pid, ticket, Some(shown), want);
     window::picture(pages, &at, sight, take)
@@ -818,10 +832,14 @@ pub fn picture(
 
 /// Reads the window. Web content describes itself only some time after the
 /// first question, so the first reading of an application may take longer.
-fn read(pid: i32, pages: Option<Pages>) -> Result<Window, String> {
+fn read(pid: i32, pages: Option<Pages>, patience: &Patience) -> Result<Window, String> {
+    if pages.is_some() {
+        ax::wait_for_rest(pid);
+    }
     let mut window = ax::read_window(pid, READ_LIMIT, pages)?;
     if pages.is_some() {
-        // `view` has already made it describe itself.
+        // `view` has already made it describe itself, but a PDF comes in parts.
+        window = finished(pid, pages, window, patience)?;
         if refresh(pid, &window) {
             window = ax::read_window(pid, READ_LIMIT, pages)?;
         }
@@ -854,6 +872,73 @@ fn read(pid: i32, pages: Option<Pages>) -> Result<Window, String> {
     }
     recognize(pid, &mut window, false);
     Ok(window)
+}
+
+/// How much longer one call waits for PDFs. One that wants a password never shows a sheet,
+/// so this is for the whole call.
+struct Patience {
+    ticket: u64,
+    left: Cell<Duration>,
+}
+impl Patience {
+    /// Measured: a small PDF takes 0.2 s.
+    const MOST: Duration = Duration::from_millis(1500);
+    fn new(ticket: u64) -> Self {
+        Patience {
+            ticket,
+            left: Cell::new(Self::MOST),
+        }
+    }
+    /// Runs a round again and again until it is done, the time is used up or the user has
+    /// stopped.
+    fn wait(&self, mut round: impl FnMut() -> Result<bool, String>) -> Result<(), String> {
+        let (started, left) = (Instant::now(), self.left.get());
+        let result = loop {
+            if let Err(why) = check(self.ticket) {
+                break Err(why);
+            }
+            if started.elapsed() >= left {
+                break Ok(());
+            }
+            match round() {
+                Ok(false) => {}
+                Ok(true) => break Ok(()),
+                Err(why) => break Err(why),
+            }
+        };
+        self.left.set(left.saturating_sub(started.elapsed()));
+        result
+    }
+}
+
+/// Waits for the rest of a PDF. While other windows cover it nothing more would come, so
+/// then a bit of it shows meanwhile.
+fn finished(
+    pid: i32,
+    pages: Option<Pages>,
+    mut window: Window,
+    patience: &Patience,
+) -> Result<Window, String> {
+    if !window.unfinished || patience.left.get().is_zero() || ax::is_out_of_sight(pid) {
+        return Ok(window);
+    }
+    check(patience.ticket)?;
+    let glimpse = ax::is_covered(pid).then(|| ax::glimpse(pid, false));
+    if !matches!(glimpse, Some(None)) {
+        patience.wait(|| {
+            sleep(ms(60));
+            window = ax::read_window(pid, READ_LIMIT, pages)?;
+            Ok(!window.unfinished)
+        })?;
+    }
+    if glimpse.is_none() {
+        return Ok(window);
+    }
+    drop(glimpse);
+    // The places in it are those of where it stood meanwhile. It was also moved when no
+    // place was found.
+    ax::wait_for_rest(pid);
+    ax::read_window(pid, READ_LIMIT, pages)
 }
 
 /// Nothing in it can be named.
@@ -896,7 +981,7 @@ fn refresh(pid: i32, window: &Window) -> bool {
 
 /// Reads the window once it has stopped changing, so that clients do not have
 /// to guess how long to wait.
-fn settled(pid: i32, pages: Option<Pages>) -> Result<Window, String> {
+fn settled(pid: i32, pages: Option<Pages>, patience: &Patience) -> Result<Window, String> {
     let same = |a: &Window, b: &Window| {
         a.title == b.title
             && a.texts == b.texts
@@ -906,8 +991,12 @@ fn settled(pid: i32, pages: Option<Pages>) -> Result<Window, String> {
                 .zip(&b.controls)
                 .all(|(a, b)| a.name == b.name && a.value == b.value && a.enabled == b.enabled)
     };
-    let started = Instant::now();
+    let mut started = Instant::now();
     let mut last = ax::read_window(pid, READ_LIMIT, pages)?;
+    if last.unfinished {
+        last = finished(pid, pages, last, patience)?;
+        started = Instant::now();
+    }
     // Nothing is recognized in Chrome, as a picture does not tell whose text it is.
     if is_blank(&last) && pages.is_none() {
         sleep(ms(100));
@@ -929,7 +1018,8 @@ fn settled(pid: i32, pages: Option<Pages>) -> Result<Window, String> {
         }
         sleep(ms(60));
     }
-    Ok(last)
+    // It may have been opened by these steps and come only now.
+    finished(pid, pages, last, patience)
 }
 
 /// True once per process.
@@ -1296,6 +1386,7 @@ struct Hands<'a> {
     pictured: Option<(Rect, Texts)>,
     /// The stop counter this call started with.
     ticket: u64,
+    patience: &'a Patience,
     /// The window is in front and the screen reserved, so the real pointer and
     /// keyboard are used. Otherwise all input goes right to the window, wherever
     /// it is, and nothing of the user moves.
@@ -1423,7 +1514,7 @@ impl<'a> Hands<'a> {
         ax::read_window(self.pid, READ_LIMIT, self.pages())
     }
     fn settled(&self) -> Result<Window, String> {
-        settled(self.pid, self.pages())
+        settled(self.pid, self.pages(), self.patience)
     }
 
     // The next ones do nothing in other applications. They may wait for a page that loads,
@@ -3369,7 +3460,8 @@ pub fn run(
         })
     });
     let report = |window: &Window| report(pid, window, positions, started, pages.is_some());
-    let mut window = read(pid, pages)?;
+    let patience = &Patience::new(ticket);
+    let mut window = read(pid, pages, patience)?;
     // The first reading may have had to wait for a page, so time another one.
     let again = Instant::now();
     let mut quick = false;
@@ -3387,6 +3479,7 @@ pub fn run(
         // Points are taken from the picture the client has seen.
         pictured: window.seen.then(|| (window.rect, window.texts.clone())),
         ticket,
+        patience,
         real,
         front,
         sent: false,
@@ -3436,7 +3529,7 @@ pub fn run(
                     i + 1,
                     steps.len()
                 );
-                let now = settled(pid, pages).map(|w| report(&w));
+                let now = settled(pid, pages, patience).map(|w| report(&w));
                 return Err(now.map_or(e.clone(), |now| format!("{e}\nThe window now: {now}")));
             }
         }
@@ -3490,7 +3583,7 @@ pub fn run(
                 let why = instead(&error, &why);
                 return Err(format!("Step {} of {} failed: {why}", i + 1, steps.len()));
             }
-            let now = settled(pid, pages).map(|w| report(&w));
+            let now = settled(pid, pages, patience).map(|w| report(&w));
             return Err(now.map_or(e.clone(), |now| format!("{e}\nThe window now: {now}")));
         }
     }
@@ -3507,12 +3600,12 @@ pub fn run(
     // The rules of a workbook are often on another sheet, which the client
     // would not see unless it went there.
     let others = match hands.office {
-        true => settled(pid, pages)
+        true => settled(pid, pages, patience)
             .ok()
             .and_then(|w| hands.other_sheets(&w)),
         false => None,
     };
-    match settled(pid, pages) {
+    match settled(pid, pages, patience) {
         Ok(window) => {
             let mut result = report(&window);
             if let Some((sheets, back)) = others {
@@ -3566,6 +3659,31 @@ mod tests {
         validate(&s, false).map(|_| s)
     }
 
+    #[test]
+    fn one_call_waits_only_once_for_what_never_comes() {
+        let _alone = stop::ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let patience = Patience::new(stop::count());
+        patience.left.set(ms(40));
+        let rounds = Cell::new(0);
+        let round = |is_done| {
+            rounds.set(rounds.get() + 1);
+            sleep(ms(15));
+            Ok(is_done)
+        };
+        patience.wait(|| round(true)).unwrap();
+        assert!(rounds.take() == 1 && !patience.left.get().is_zero());
+        patience.wait(|| round(false)).unwrap();
+        assert!(rounds.take() > 0 && patience.left.get().is_zero());
+        patience.wait(|| round(false)).unwrap();
+        assert_eq!(rounds.take(), 0);
+        // Nor after a stop.
+        let stopped = Patience::new(stop::count().wrapping_add(1));
+        assert!(stopped
+            .wait(|| round(false))
+            .unwrap_err()
+            .contains("Stopped"));
+        assert_eq!(rounds.take(), 0);
+    }
     #[test]
     fn a_press_that_gave_a_file_is_never_followed_by_a_click() {
         for code in [-25204, -25205, -25206] {
@@ -3856,6 +3974,7 @@ mod tests {
             number: None,
             pictured: None,
             ticket: stop::count(),
+            patience: &Patience::new(stop::count()),
             real: &Cell::new(false),
             front,
             sent: false,
