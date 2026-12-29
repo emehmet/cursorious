@@ -39,6 +39,8 @@ const PROTOCOL: u64 = 1;
 const LOOK: Duration = Duration::from_millis(50);
 /// So many events wait at most, and only the newest stay. A call ends at fewer.
 const MOST_WAITING: usize = 200;
+/// A tab that the user has asked for comes up within this time.
+const WANTED: Duration = Duration::from_secs(5);
 /// A tab that comes up this soon after a click was brought up by the user.
 const SWITCH: Duration = Duration::from_secs(1);
 
@@ -245,6 +247,8 @@ struct State {
     shown: Option<i64>,
     /// When a window of this profile last had the focus. Stays when it is lost.
     last_front: Option<Instant>,
+    /// The tab the user wants to see, and since when.
+    wanted: Option<(i64, Instant)>,
     /// Tabs a call works in, once for every `Working`.
     used: Vec<i64>,
     gone: bool,
@@ -314,6 +318,14 @@ impl Channel {
         let (its, others) = all.partition(|event| event.tab() == chrome_tab);
         *kept = others;
         Vec::from(its)
+    }
+
+    /// The user wants to see this tab, so it comes up in its window and stays there. The
+    /// window comes to the front too. An older extension can only do the first.
+    pub fn show(&self, chrome_tab: i64) {
+        lock(&self.state).wanted = Some((chrome_tab, Instant::now()));
+        self.tell("activate", json!({"tab": chrome_tab}));
+        self.tell("show", json!({"tab": chrome_tab}));
     }
 
     /// Whether this is the active tab of the Chrome window that has the focus.
@@ -519,14 +531,15 @@ impl Channel {
 
     /// Another tab is active in its window, or only the focus has changed: then
     /// `before` is null or the tab itself. A tab the agent works in, or one that
-    /// tab has opened, goes back, unless the user has just switched to it.
+    /// tab has opened, goes back, unless the user has just switched to it or wants to
+    /// see it.
     fn came_up(&self, message: &Value) {
         let Some(tab) = message["tab"].as_i64() else {
             return;
         };
         let before = message["before"].as_i64();
         let opener = message["opener"].as_i64();
-        let is_used = {
+        let (is_used, is_wanted) = {
             let mut state = lock(&self.state);
             if message["focused"] == true {
                 state.shown = Some(tab);
@@ -534,10 +547,19 @@ impl Channel {
             } else if state.shown == Some(tab) || (before.is_some() && state.shown == before) {
                 state.shown = None;
             }
-            state.used.contains(&tab) || opener.is_some_and(|tab| state.used.contains(&tab))
+            let is_it = |(of, at): &mut (i64, Instant)| *of == tab && at.elapsed() < WANTED;
+            let is_wanted = before.is_some() && state.wanted.take_if(is_it).is_some();
+            // The user has gone on from there, and it may not come up by itself again.
+            state
+                .wanted
+                .take_if(|(of, _)| before == Some(*of) && *of != tab);
+            let is_used = |tab: i64| state.used.contains(&tab);
+            (is_used(tab) || opener.is_some_and(is_used), is_wanted)
         };
         match before {
-            Some(before) if is_used && before != tab && presence::switched_for() > SWITCH => {
+            Some(before)
+                if is_used && !is_wanted && before != tab && presence::switched_for() > SWITCH =>
+            {
                 self.tell("activate", json!({"tab": before}));
             }
             _ => {}
@@ -753,7 +775,7 @@ pub mod tests {
         pub channel: Arc<Channel>,
     }
     impl Fake {
-        fn command(&mut self) -> Value {
+        pub fn command(&mut self) -> Value {
             self.write.set_read_timeout(Some(LONG)).unwrap();
             let mut line = String::new();
             self.read.read_line(&mut line).unwrap();
@@ -767,7 +789,7 @@ pub mod tests {
             let line = std::mem::take(&mut self.part);
             serde_json::from_slice(&line).ok()
         }
-        fn hears_nothing(&mut self) -> bool {
+        pub fn hears_nothing(&mut self) -> bool {
             self.write.set_read_timeout(Some(ms(100))).unwrap();
             let mut line = String::new();
             let is_silent = self.read.read_line(&mut line).is_err();
@@ -1318,6 +1340,35 @@ pub mod tests {
         drop(working);
         chrome.shows(7, 3);
         assert!(chrome.hears_nothing(), "no call works in it");
+    }
+
+    #[test]
+    fn a_tab_the_user_wants_to_see_stays() {
+        let place = Place::new();
+        let mut chrome = place.chrome();
+        let _working = chrome.channel.work(7);
+        chrome.channel.show(7);
+        for cmd in ["activate", "show"] {
+            let command = chrome.command();
+            assert_eq!((&command["cmd"], &command["tab"]), (&json!(cmd), &json!(7)));
+        }
+        chrome.shows(7, 3);
+        assert!(chrome.hears_nothing());
+        // Only this once, and no other one.
+        chrome.shows(3, 7);
+        // It was active in its window already, and then the user has left it.
+        chrome.channel.show(7);
+        chrome.command();
+        chrome.command();
+        chrome.shows(3, 7);
+        chrome.shows(7, 3);
+        assert_eq!(chrome.command()["cmd"], "activate");
+        let _other = chrome.channel.work(8);
+        chrome.channel.show(7);
+        chrome.command();
+        chrome.command();
+        chrome.shows(8, 3);
+        assert_eq!(chrome.command()["cmd"], "activate");
     }
 
     #[test]

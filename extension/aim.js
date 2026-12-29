@@ -12,6 +12,7 @@ const STILL = 1500;
 /** `judge` asks for anything longer, whatever it says. */
 const LONGEST = 100_000;
 const LONGEST_AROUND = 1_000_000;
+const LONGEST_ROW = 200;
 
 const wait = ms => new Promise(done => setTimeout(done, ms));
 
@@ -288,6 +289,7 @@ async function describe(tab, at, found, isKey, allowed, input) {
     // Of an active item that is named but not there nothing is known.
     name: facts.isLost ? undefined : nameOf(mainNow),
     text: whole(facts.text),
+    row: facts.row == null ? null : cut(String(facts.row), LONGEST_ROW),
     around: length <= LONGEST_AROUND ? texts : undefined,
     submits: facts.submits,
     search: facts.search,

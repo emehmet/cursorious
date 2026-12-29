@@ -99,6 +99,8 @@ export function inspect(known, isKey, x, y, ...closed) {
     'button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'tab', 'checkbox', 'radio', 'switch',
     'treeitem', 'textbox', 'searchbox', 'combobox', 'slider', 'spinbutton', 'listbox',
   ].map(role => `[role~="${role}" i]`);
+  /** What a list repeats, as in read.js. */
+  const ROW = 'li, tr, article, [role~="row" i], [role~="listitem" i], [role~="article" i]';
   const CONTROL = `button, input, select, textarea, summary, option, label, ${roles}`;
   const resolved = address => {
     try {
@@ -149,6 +151,16 @@ export function inspect(known, isKey, x, y, ...closed) {
   // Of a component it is not known which part of it takes the press.
   const isLeftOut = e => !shadowOf(this) && isControl(e) && e !== this;
   const text = isKey || isControl(main) ? textOf(main) : areaText(area, isLeftOut);
+  // By this the user knows which of several equal buttons it is.
+  const rows = isKey ? [] : way.filter(e => e !== main && is(e, ROW));
+  const isNotTold = e => e === main || (is(e, CONTROL) && !is(e, 'label, [role~="link" i]'));
+  let row = null;
+  for (let i = 0; i < rows.length && !row; i++) {
+    // Of a row further out not what stands in the other rows in it, as one of them would be named.
+    const say = isLeftOut => textOf(rows[i], { isLeftOut: e => (i > 0 && is(e, ROW)) || isLeftOut(e), longest: 200, isCut: true });
+    // What it is about may be a button itself.
+    row = say(isNotTold) || say(e => e === main);
+  }
   // A sign of a font says nothing, but what comes up beside the pointer does.
   const title = typeof text !== 'string' || /[\p{L}\p{N}]/u.test(text) ? '' : read(main, 'title') ?? '';
   return {
@@ -167,6 +179,7 @@ export function inspect(known, isKey, x, y, ...closed) {
     download: way.some(e => addressOf(e) !== null && read(e, 'download') !== null),
     secret: isSecret(own), secretForm: form.secretForm, hasInputs: form.hasInputs,
     text: title ? `${text} ${title}`.trim() : text,
+    row: row || null,
     around: around.map(e => textOf(e)),
     labels: around.map(e => is(e, 'label')),
   };

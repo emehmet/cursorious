@@ -1,0 +1,47 @@
+<!doctype html><title>Rows</title>
+<p id="out">Nothing yet</p>
+<ul id="list"></ul>
+<table><thead><tr><th>Name<th>Seats<th></thead><tbody id="table"></tbody></table>
+<ul id="todo"></ul>
+<table id="team">
+                    <tbody>
+                    </tbody></table>
+<div style="height:1500px"></div>
+<section id="part" aria-label="Part"><p>Loading the rest</p></section>
+<script>
+  const at = id => document.getElementById(id);
+  const say = text => (at('out').textContent = text);
+  for (let n = 1; n <= 10; n++) {
+    at('list').insertAdjacentHTML('beforeend', `<li style="height:120px"><input type="checkbox"> <span>Task ${n}</span> <button>Edit</button> <button>Sil</button></li>`);
+  }
+  for (const name of ['Ada', 'Eva']) {
+    at('table').insertAdjacentHTML('beforeend', `<tr><td>${name}<td><input aria-label="Seats" value="4"><td><button>Open</button><button>Dead</button></tr>`);
+  }
+  document.querySelectorAll('button, [type=checkbox]').forEach(e => {
+    const row = e.closest('li, tr');
+    const name = row.querySelector('span, td').textContent;
+    if (e.textContent !== 'Dead') e.onclick = () => say(`${e.textContent || 'box'} ${name}`);
+  });
+  // Rows with a button as their title, inside a card. They are removed one by one.
+  at('todo').outerHTML = '<article>Board <ul id="todo"></ul></article>';
+  for (const name of ['Milk', 'Bread', 'Eggs']) {
+    at('todo').insertAdjacentHTML('beforeend', `<li><button>${name}</button> <button>Undo</button> <button>Remove</button></li>`);
+    const row = at('todo').lastElementChild;
+    row.lastElementChild.onclick = () => (row.remove(), say(`Remove ${name}`));
+  }
+  // The cells before the name are empty, and the source is laid out widely.
+  const wide = '\n' + ' '.repeat(40);
+  for (const name of ['Kim', 'Lou']) {
+    at('team').tBodies[0].insertAdjacentHTML('beforeend', `<tr>${`${wide}<td>${wide}<i>${wide}</i>`.repeat(6)}<td>${wide}${name}${wide}<td><button>Remove</button></tr>`);
+  }
+  document.querySelectorAll('#team button').forEach(e => (e.onclick = () => say(`Remove ${e.closest('tr').innerText.trim().split(/\s/)[0]}`)));
+  // More shows up in a row while the pointer is there.
+  document.body.insertAdjacentHTML('afterbegin', `<style>.more { display: none } #mails li:hover .more { display: inline }</style><ul id="mails">${['Ada', 'Eva'].map(name => `<li>${name} wrote 12:30 <a class="more" href="#x">Forward</a> <button onclick="say('Archive ${name}')">Archive</button></li>`).join('')}</ul>`);
+  // The same elements show the next entries once one is gone.
+  const queue = ['One', 'Two', 'Three'];
+  document.body.insertAdjacentHTML('afterbegin', `<ol id="queue">${'<li><span></span> <button>Finish</button></li>'.repeat(3)}</ol>`);
+  const gone = [];
+  const show = () => [...at('queue').children].forEach((li, i) => (li.hidden = !queue[i], li.firstElementChild.textContent = queue[i] ?? ''));
+  [...at('queue').children].forEach((li, i) => (li.lastElementChild.onclick = () => (gone.push(...queue.splice(i, 1)), show(), say(`Finish ${gone}`))));
+  show();
+</script>

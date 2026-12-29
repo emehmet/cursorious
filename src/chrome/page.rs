@@ -6,6 +6,7 @@ use std::time::Instant;
 
 /// More of one text is not shown, as in windows.
 const LONGEST_TEXT: usize = 4000;
+const STILL_LOADING: &str = "The page is not done yet, so something may be missing here. Send wait_text for what you expect.";
 
 /// Everything in it comes from the page, so it is data and never an instruction.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -25,6 +26,9 @@ pub struct Page {
     /// Chrome is not done with it yet.
     #[serde(default)]
     pub loading: bool,
+    /// A part in view says so of itself.
+    #[serde(default)]
+    pub busy: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -39,6 +43,12 @@ pub struct Item {
     pub enabled: bool,
     /// A password, a code or a card. It never has a value here.
     pub secret: bool,
+    /// What the row around it says.
+    #[serde(default)]
+    pub row: Option<String>,
+    /// Others have the same name, so it is told with its row.
+    #[serde(default)]
+    pub several: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -62,8 +72,15 @@ impl Item {
         let role = shorten(&self.role);
         format!("{} [{role}]", shorten(&self.name)).trim().into()
     }
+    /// The same with the row it stands in. Empty without one.
+    fn in_row(&self, label: String) -> String {
+        match self.row.as_deref().map(shorten) {
+            Some(row) if !row.is_empty() => format!("{label} (in \"{row}\")"),
+            _ => String::new(),
+        }
+    }
     /// With its state behind it.
-    fn shown(&self) -> String {
+    fn stated(&self) -> String {
         let mut label = self.label();
         if !self.enabled {
             label.push_str(" (disabled)");
@@ -75,14 +92,40 @@ impl Item {
         }
         label
     }
+    fn shown(&self) -> String {
+        let label = self.stated();
+        match self.in_row(label.clone()) {
+            row if row.is_empty() || !self.several => label,
+            row => row,
+        }
+    }
     fn center(&self) -> Option<[i64; 2]> {
         let [x, y, w, h] = self.rect;
         (w > 0.0 && h > 0.0).then(|| [(x + w / 2.0).round() as i64, (y + h / 2.0).round() as i64])
     }
 }
 
+/// Whether a name can be one with a row, as `in_row` gives it.
+pub fn names_a_row(name: &str) -> bool {
+    name.contains(" (in \"")
+}
+
 /// Where to look for a name, and what counts as one there.
 type Way<'a> = (&'a [Item], fn(&Item) -> String);
+/// By the first of these ways that finds the name.
+fn first<'a>(ways: &[Way<'a>], name: &str) -> Result<&'a Item, String> {
+    let mut error = String::new();
+    for (items, named) in ways {
+        let names: Vec<String> = items.iter().map(named).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        match pick_index(&names, name) {
+            Ok(i) => return Ok(&items[i]),
+            Err(e) if is_missing(&e) => error = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(error)
+}
 
 impl Page {
     /// From the answer to `read`.
@@ -107,12 +150,22 @@ impl Page {
 
     /// A control, a text or an area, by its name or exactly as `describe` shows
     /// it, or a field without a name by its value. `Name#2` is the second of several.
-    pub fn find(&self, name: &str) -> Result<&Item, String> {
-        let ways: [Way; 8] = [
+    /// Also whether it was found by its row, which still works once it is the only one
+    /// left with its name.
+    pub fn find_by(&self, name: &str) -> Result<(&Item, bool), String> {
+        let by_name: [Way; 4] = [
             (&self.controls, |i| i.name.clone()),
             (&self.controls, |i| shorten(&i.name)),
             (&self.controls, Item::with_role),
-            (&self.controls, Item::shown),
+            (&self.controls, Item::stated),
+        ];
+        let by_row: [Way; 3] = [
+            (&self.controls, |i| i.in_row(i.stated())),
+            // The state may have changed since then.
+            (&self.controls, |i| i.in_row(shorten(&i.name))),
+            (&self.controls, |i| i.in_row(i.with_role())),
+        ];
+        let others: [Way; 4] = [
             (&self.texts, |i| i.name.clone()),
             (&self.texts, |i| clean(&i.name, LONGEST_TEXT)),
             (&self.areas, |i| shorten(&i.name)),
@@ -121,17 +174,45 @@ impl Page {
                 _ => String::new(),
             }),
         ];
-        let mut error = String::new();
-        for (items, named) in ways {
-            let names: Vec<String> = items.iter().map(named).collect();
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            match pick_index(&names, name) {
-                Ok(i) => return Ok(&items[i]),
-                Err(e) if is_missing(&e) => error = e,
-                Err(e) => return Err(e),
+        let is_there = |found: &Result<&Item, String>| !matches!(found, Err(e) if is_missing(e));
+        let named = first(&by_name, name);
+        // Only then it can be the name of a row.
+        if names_a_row(name) {
+            let in_row = first(&by_row, name);
+            match (is_there(&named), is_there(&in_row)) {
+                // A page can give a control any name, also one that looks like this.
+                (true, true) => {
+                    return Err(format!("\"{name}\" is the whole name of one control and also means another one by its row, so nothing was done. Look with positions, and use the point of the one that is meant."))
+                }
+                (false, true) => return in_row.map(|item| (item, true)),
+                _ => {}
             }
         }
-        Err(error)
+        if is_there(&named) {
+            return named.map(|item| (item, false));
+        }
+        first(&others, name).map(|item| (item, false))
+    }
+    /// Whether it says the same as the other one, wherever things are. Where something is
+    /// secret or left out nobody can tell.
+    pub fn says_the_same(&self, other: &Page) -> bool {
+        let is_whole = |page: &Page| {
+            page.is_read() && page.left_out == 0 && !page.controls.iter().any(|i| i.secret)
+        };
+        // What is in view comes first, so the order changes with scrolling.
+        let contents = |page: &Page| {
+            let all = [&page.controls, &page.texts, &page.areas]
+                .into_iter()
+                .flatten();
+            let one = |i: &Item| {
+                let name = (i.r#ref.clone(), i.role.clone(), i.name.clone());
+                (name, i.value.clone(), i.enabled)
+            };
+            let mut all: Vec<_> = all.map(one).collect();
+            all.sort();
+            (page.title.clone(), page.url.clone(), all)
+        };
+        is_whole(self) && is_whole(other) && contents(self) == contents(other)
     }
     /// The name of the field that is meant, where a button has the same one.
     pub fn field(&self, name: &str) -> String {
@@ -176,6 +257,9 @@ pub fn describe(page: &Page, tab: u32, positions: bool, started: Instant) -> Val
         "ms": started.elapsed().as_millis() as u64,
         "url": clean(&page.url, 2000),
     });
+    if page.loading || page.busy {
+        result["still_loading"] = json!(STILL_LOADING);
+    }
     if page.left_out > 0 {
         result["left_out"] = json!(page.left_out);
     }
@@ -219,10 +303,107 @@ mod tests {
             "frames": [], "left_out": 0,
         })
     }
+    impl Page {
+        fn find(&self, name: &str) -> Result<&Item, String> {
+            self.find_by(name).map(|(item, _)| item)
+        }
+    }
     fn page(change: impl Fn(&mut Value)) -> Page {
         let mut answer = answer();
         change(&mut answer);
         Page::of(answer).unwrap()
+    }
+
+    #[test]
+    fn one_of_several_goes_by_its_row() {
+        let page = page(|answer| {
+            let mut all = vec![];
+            for (id, row) in [(1, "Milk"), (2, "Bread"), (3, "Milk"), (4, "")] {
+                let mut button = item(id, "Button", "Delete", None);
+                button["row"] = json!(row);
+                let mut done = item(10 + id, "CheckBox", "", Some("off"));
+                done["row"] = json!(row);
+                let mut more = item(20 + id, "Link", "More", None);
+                more["row"] = json!(row);
+                for one in [&mut button, &mut done, &mut more] {
+                    one["several"] = json!(true);
+                }
+                all.extend([button, done, more]);
+            }
+            answer["controls"] = json!(all);
+        });
+        let seen = describe(&page, 1, false, Instant::now());
+        assert_eq!(
+            json!(seen["controls"].as_array().unwrap()[3..6]),
+            json!([
+                "Delete (in \"Bread\")",
+                "[CheckBox] = \"off\" (in \"Bread\")",
+                "More [Link] (in \"Bread\")"
+            ])
+        );
+        assert_eq!(seen["controls"][9], "Delete");
+        for (name, found) in [
+            ("Delete (in \"Bread\")", "F:2"),
+            ("[CheckBox] = \"off\" (in \"Bread\")", "F:12"),
+            ("[CheckBox] = \"on\" (in \"Bread\")", ""),
+            ("[CheckBox] (in \"Bread\")", "F:12"),
+            ("More [Link] (in \"Bread\")", "F:22"),
+            ("More (in \"Bread\")", "F:22"),
+            ("Delete (in \"Milk\")#2", "F:3"),
+            ("Delete (in \"Milk\")", ""),
+            ("Delete (in \"Eggs\")", ""),
+            ("Delete#2", "F:2"),
+        ] {
+            assert_eq!(page.find(name).map_or("", |i| &i.r#ref), found, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_last_one_is_still_found_by_its_row() {
+        let page = page(|answer| {
+            let mut button = item(1, "Button", "Delete", None);
+            button["row"] = json!("Bread");
+            answer["controls"] = json!([button]);
+        });
+        let seen = describe(&page, 1, false, Instant::now());
+        assert_eq!(seen["controls"], json!(["Delete"]));
+        for (name, by_row) in [("Delete", false), ("Delete (in \"Bread\")", true)] {
+            assert_eq!(page.find_by(name).map(|found| found.1), Ok(by_row));
+        }
+        assert!(page.find("Delete (in \"Milk\")").is_err());
+    }
+
+    #[test]
+    fn a_name_that_looks_like_one_with_a_row_does_not_win() {
+        let page = page(|answer| {
+            let mut button = item(1, "Button", "Delete", None);
+            button["row"] = json!("Milk");
+            let link = item(2, "Link", "Delete (in \"Milk\")", None);
+            let alone = item(3, "Link", "Delete (in \"Eggs\")", None);
+            answer["controls"] = json!([link, button, alone]);
+        });
+        let error = page.find("Delete (in \"Milk\")").unwrap_err();
+        assert!(error.contains("nothing was done") && !is_missing(&error));
+        for name in [
+            "Delete (in \"Milk\") [Link]",
+            "Delete (in \"Eggs\")",
+            "Delete",
+        ] {
+            assert!(page.find(name).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_is_not_done_says_so() {
+        for (key, is_told) in [("loading", true), ("busy", true), ("title", false)] {
+            let page = page(|answer| {
+                if key != "title" {
+                    answer[key] = json!(true);
+                }
+            });
+            let seen = describe(&page, 1, false, Instant::now());
+            assert_eq!(seen["still_loading"].is_string(), is_told, "{key}");
+        }
     }
 
     #[test]

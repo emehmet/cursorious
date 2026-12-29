@@ -1054,6 +1054,10 @@ impl Picked {
             _ => Picked::Unknown,
         }
     }
+    /// The user is asked about these also with the questions switched off.
+    pub(super) fn needs_a_yes(&self) -> bool {
+        matches!(self, Picked::Files(files) if files.iter().any(File::may_be_hidden))
+    }
 }
 
 /// Collects the addresses around something, from inside to outside.
@@ -1315,7 +1319,8 @@ pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result
             "The user did not allow this file. The window for files is still open.",
         ),
     };
-    if allowed.all || allowed.hears(|| ask(&header, &message, ticket, &|| false))? {
+    let is_hidden = matches!(wish, Wish::Choose(chosen, _) if chosen.needs_a_yes());
+    if (allowed.all && !is_hidden) || allowed.hears(|| ask(&header, &message, ticket, &|| false))? {
         return Ok(());
     }
     Err(refused.into())
@@ -4796,6 +4801,8 @@ mod tests {
 
     const LETTER: &str = "file:///Users/ada/My%20files/letter.txt";
     const FOLDER: &str = "file:///Users/ada/My%20files/";
+    /// One that every Mac has, so it is known to be no link.
+    const PLAIN: &str = "file:///System/Library/CoreServices/SystemVersion.plist";
     fn files(addresses: &[&str]) -> Picked {
         Picked::of(&some(addresses))
     }
@@ -5078,12 +5085,30 @@ mod tests {
         assert!(user.asked().is_empty());
         drop(user);
         // "Allow everything" covers it.
+        choose(files(&[PLAIN]));
         let user = User::new(|| panic!("asked"));
         user.allowed.borrow_mut().all = true;
         user.with(&over(SHOP), &open_button(), |web| {
             assert_eq!(send(web, key("return")), Ok(()));
             assert_eq!(click(web, 1), Ok(1));
         });
+        drop(user);
+        // But not files that often hold keys, nor what may hold or be one.
+        for address in [
+            "file:///System/.key",
+            "file:///System/.ssh/id",
+            "file:///System/Applications/",
+            LETTER,
+        ] {
+            choose(files(&[PLAIN, address]));
+            let user = User::new(|| false);
+            user.allowed.borrow_mut().all = true;
+            user.with(&over(SHOP), &open_button(), |web| {
+                let error = send(web, key("return")).unwrap_err();
+                assert!(error.contains("did not allow"), "{address}: {error}");
+            });
+            assert_eq!(user.asked().len(), 1, "{address}");
+        }
     }
 
     #[test]

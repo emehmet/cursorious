@@ -12,6 +12,12 @@ const ALIVE = 1500;
 const PAGE = 6000;
 const FRAMES = 700;
 const LIMITS = { controls: 600, texts: 2000, characters: 30_000, areas: 40 };
+/** Of the row a control stands in: what is shown of one, of all, and how much is looked through for that. */
+const LONGEST_ROW = 60;
+const ROWS_SHOWN = 10_000;
+const ROWS_READ = 100_000;
+const MOST_IN_ROW = 200;
+const MOST_COMMON = 2000;
 /** The application shows less of a name and of a text, and cuts them itself. */
 export const LONGEST_NAME = 300;
 const SHOWN_NAME = 160;
@@ -56,6 +62,10 @@ const AREAS = new Set([
   'list', 'listbox', 'menu', 'menubar', 'figure', 'article', 'Iframe',
 ]);
 
+/** What a list repeats. By its text one of several equal buttons is told from the others. */
+const LISTS = new Set([...AREAS, 'LayoutTable', 'feed']);
+const ROWS = new Set(['row', 'LayoutTableRow', 'listitem', 'article']);
+
 const property = (node, name) => node.properties?.find(p => p.name === name)?.value?.value;
 const text = value => (value === undefined || value === null ? '' : String(value));
 
@@ -96,10 +106,12 @@ export function boxesOf({ documents, strings }, frame, place, ratio, marked) {
     const attributes = {};
     const list = nodes.attributes[i] ?? [];
     for (let at = 0; at < list.length; at += 2) attributes[strings[list[at]].toLowerCase()] = strings[list[at + 1]];
+    const isBusy = /^\s*true\s*$/i.test(attributes['aria-busy']);
     const box = {
       rect: [0, 0, 0, 0],
       secret: (marked ? marked.has(id) : isTyped(strings[nodes.nodeName[i]], attributes.type)) || /^\s*password\s*$/i.test(attributes.type) || SECRET_KIND.test(attributes.autocomplete),
       contents: [attributes.value, strings[nodes.nodeValue[i]]],
+      ...(isBusy && { isBusy }),
     };
     boxes.set(id, box);
     return box;
@@ -274,20 +286,73 @@ const isIn = ([x, y, width, height], [left, top, w, h]) =>
   width > 0 && height > 0 && x < left + w && y < top + h && x + width > left && y + height > top;
 
 /**
+ * Adds to every control the text of the row it stands in, and `several` where others have
+ * the same name, as then it is told by its row. What a button says only counts in a row
+ * without any other text, and what a control says in most rows of its list never does. Such
+ * names stay in `common`, or a row would be called otherwise once it is the last one. A
+ * row without any text says nothing, and then the one around it counts.
+ */
+function tellRows(controls, rows, hide, common) {
+  const keyOf = item => item.name.toLowerCase() || `[${item.role}]`;
+  /** How many controls have a name, and for every list its rows and those with this name. */
+  const [counts, lists] = [new Map(), new Map()];
+  const inList = (list, key) => `${list} ${key}`;
+  for (const item of controls) {
+    const [key, row] = [keyOf(item), rows.get(item.ref)];
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    if (!row) continue;
+    if (!lists.has(row.list)) lists.set(row.list, { all: new Set(), by: new Map() });
+    const list = lists.get(row.list);
+    list.all.add(row);
+    list.by.set(key, (list.by.get(key) ?? new Set()).add(row));
+  }
+  for (const [list, { all, by }] of lists) {
+    for (const [key, { size }] of by) if (size > 1 && size * 2 > all.size && common.size < MOST_COMMON) common.add(inList(list, key));
+  }
+  const wordsOf = (row, item, isButton) => {
+    let words = '';
+    const said = new Set();
+    for (const { name, inside } of row.texts) {
+      if (words.length > LONGEST_ROW + SPARE) break;
+      if ((inside?.role === 'Button') !== isButton || inside?.ref === item.ref || said.has(name)) continue;
+      if (inside && common.has(inList(row.list, keyOf(inside)))) continue;
+      said.add(name);
+      words += `${words && ' '}${name}`;
+    }
+    return words;
+  };
+  const isOne = item => counts.get(keyOf(item)) === 1;
+  let [shown, read] = [0, 0];
+  for (const item of [...controls.filter(one => !isOne(one)), ...controls.filter(isOne)]) {
+    let words = '';
+    for (let row = rows.get(item.ref); row && !words; row = row.around) words = wordsOf(row, item, false) || wordsOf(row, item, true);
+    read += Math.min(words.length, LONGEST_ROW + SPARE);
+    if (read > ROWS_READ) return;
+    if (!words) continue;
+    item.row = hide(words, LONGEST_ROW);
+    if (isOne(item) || shown > ROWS_SHOWN) continue;
+    item.several = true;
+    shown += item.row.length;
+  }
+}
+
+/**
  * `ax` has the nodes of the accessibility tree, `boxes` the answers of
  * `boxesOf` and `view` what can be seen in the page's view, each by frame.
- * What is in view comes first.
+ * What is in view comes first. `common`: see `tellRows`.
  */
-export function compact(ax, boxes, view, limits, hide = hidingAll(allSecrets(ax, boxes))) {
+export function compact(ax, boxes, view, limits, hide = hidingAll(allSecrets(ax, boxes)), common = new Set()) {
   const found = { controls: [], texts: [], areas: [] };
+  /** The row around every control, by its `ref`. */
+  const rows = new Map();
   for (const [frame, nodes] of ax) {
     const known = boxes.get(frame);
     const seen = view.get(frame);
     const byId = new Map(nodes.map(node => [node.nodeId, node]));
-    // Not recursive, as a page may be nested deeply. `inside` is the control around.
-    const rest = nodes.filter(node => !byId.has(node.parentId)).map(node => ({ node, inside: null })).reverse();
+    // Not recursive, as a page may be nested deeply. `inside` is the control around, `row` the row.
+    const rest = nodes.filter(node => !byId.has(node.parentId)).map(node => ({ node, inside: null, row: null, list: null })).reverse();
     while (rest.length) {
-      const { node, inside } = rest.pop();
+      const { node, inside, row, list } = rest.pop();
       byId.delete(node.nodeId);
       // Unknown is what Chrome draws itself, such as the inside of a field, what
       // has come since the snapshot and what belongs to another frame.
@@ -295,6 +360,8 @@ export function compact(ax, boxes, view, limits, hide = hidingAll(allSecrets(ax,
       const role = roleOf(node);
       const name = text(node.name?.value).trim();
       let around = inside;
+      const within = !node.ignored && ROWS.has(node.role?.value) ? { texts: [], around: row, list } : row;
+      const listed = !node.ignored && LISTS.has(node.role?.value) ? `${frame}:${node.backendDOMNodeId}` : list;
       if (box && !node.ignored) {
         const item = {
           ref: `${frame}:${node.backendDOMNodeId}`, role: role ?? node.role?.value ?? '', name, value: null,
@@ -305,9 +372,12 @@ export function compact(ax, boxes, view, limits, hide = hidingAll(allSecrets(ax,
         if (role) {
           if (!box.secret) item.value = valueOf(node, role);
           if (role !== 'Image' || name) add(found.controls);
+          rows.set(item.ref, row);
           around = item;
         } else if (!box.secret && name) {
           if (item.role === 'StaticText') {
+            // What a field holds changes, and is not what the row is about.
+            if (row && row.texts.length < MOST_IN_ROW && !HAS_VALUE.has(inside?.role)) row.texts.push({ name, inside });
             const said = [inside?.name, inside?.value].map(one => one?.slice(0, SHOWN_NAME));
             if (!said.some(one => one?.includes(name))) add(found.texts);
           } else if (AREAS.has(item.role)) add(found.areas);
@@ -317,7 +387,7 @@ export function compact(ax, boxes, view, limits, hide = hidingAll(allSecrets(ax,
       if (box?.secret || node.role?.value === 'MenuListPopup') continue;
       for (const id of (node.childIds ?? []).toReversed()) {
         const child = byId.get(id);
-        if (child) rest.push({ node: child, inside: around });
+        if (child) rest.push({ node: child, inside: around, row: within, list: listed });
       }
     }
   }
@@ -337,6 +407,7 @@ export function compact(ax, boxes, view, limits, hide = hidingAll(allSecrets(ax,
     return taken;
   };
   const controls = take(found.controls, limits.controls);
+  tellRows(controls, rows, hide, common);
   const texts = take(found.texts, limits.texts, limits.characters);
   const areas = take(found.areas, limits.areas);
   return { controls, texts, areas, left_out: leftOut };
@@ -436,6 +507,15 @@ export function placing(tab, all, view) {
   return place;
 }
 
+/**
+ * Whether a part that is in view says itself that it is still being loaded. Measured: the
+ * accessibility tree of Chrome does not tell it.
+ */
+const isBusy = ({ nodes, boxes, seen }) => !!seen && nodes.some(node => {
+  const box = boxes.get(node.backendDOMNodeId);
+  return !node.ignored && !!box?.isBusy && isIn(box.rect, seen);
+});
+
 /** Whether a frame is one of these sites. */
 function allowing(sites) {
   const allowed = new Set(sites.map(siteOf));
@@ -469,7 +549,7 @@ const secretsIn = parts => parts.reduce((all, part) => all.union(part.secrets), 
  */
 function remember(tab, page, all, found) {
   const known = memory(tab);
-  if (known.page !== page) Object.assign(known, { page, frames: new Map() });
+  if (known.page !== page) Object.assign(known, { page, frames: new Map(), common: new Set() });
   for (const [frame, secrets] of found) known.frames.set(frame, secrets ?? null);
   for (const [frame, secrets] of known.frames) if (!secrets && !all.some(one => one.frame === frame)) known.frames.delete(frame);
 }
@@ -565,7 +645,7 @@ export async function read({ tab, sites, stop }) {
   const [main, ...others] = all ?? [];
   const notRead = {
     title: cut(title, LONGEST_NAME), url: addressOf(url), size: [0, 0], controls: [], texts: [],
-    areas: [], frames: [{ site: (main ? siteOfFrame(main) : siteOf(url)) ?? 'unknown', read: false }], left_out: 0,
+    areas: [], busy: false, frames: [{ site: (main ? siteOfFrame(main) : siteOf(url)) ?? 'unknown', read: false }], left_out: 0,
     loading: status === 'loading',
   };
   // What is secret there is not known, and the title may repeat it or be the address.
@@ -615,7 +695,8 @@ export async function read({ tab, sites, stop }) {
     title: hide(title, LONGEST_NAME),
     url: hide(addressOf(url), LONGEST_ADDRESS),
     size: (await view).size,
-    ...compact(by('nodes'), by('boxes'), by('seen'), LIMITS, hide),
+    ...compact(by('nodes'), by('boxes'), by('seen'), LIMITS, hide, memory(tab).common),
+    busy: parts.some(isBusy),
     frames: others.map(frame => ({
       site: siteOfFrame(frame) ?? 'unknown', read: parts.some(part => part.frame === frame),
     })),

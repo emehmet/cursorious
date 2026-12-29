@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  alarms, ask, atStart, attached, calls, closePort, eventsSent, happens, hold, leftAtStart, methods, port, sent, settle, start, tooEarly, until,
+  alarms, ask, atStart, attached, calls, closePort, eventsSent, happens, hold, leftAtStart, methods, port, sent, settle, start, tabs, tooEarly, until, windowStates,
 } from './fake.js';
 import { SITE, aim, begin, holdPress } from './page.js';
 
@@ -26,6 +26,18 @@ test('a command from before a stop is dropped', async () => {
   assert.deepEqual(await ask('activate', { stop: 2, tab: 5 }), { error: 'stopped' });
   assert.deepEqual(methods(5), []);
   assert.deepEqual(await ask('activate', { stop: 3, tab: 5 }), { ok: {} });
+});
+
+test('a tab the user wants to see comes with its window, also out of the Dock', async () => {
+  await start();
+  tabs[5] = { windowId: 40 };
+  tabs[6] = { windowId: 41 };
+  windowStates[41] = 'minimized';
+  for (const tab of [5, 6]) assert.deepEqual(await ask('show', { tab }), { ok: {} });
+  const updates = calls.filter(c => c.method === 'windows.update').map(c => c.params);
+  assert.deepEqual(updates, [{ id: 40, focused: true }, { id: 41, focused: true, state: 'normal' }]);
+  delete tabs[5];
+  delete tabs[6];
 });
 
 test('after a disconnect one alarm is set', async () => {

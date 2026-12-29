@@ -2,6 +2,8 @@
 
 **Fast & Cursorious: quick hands for AI agents on macOS.**
 
+[Türkçe](README.tr.md)
+
 Cursorious is a small menu bar app that lets an AI agent, such as Claude Code,
 use your Mac applications through [MCP](https://modelcontextprotocol.io). It
 reads a window as text through macOS Accessibility and runs many steps in one
@@ -154,9 +156,11 @@ itself within about half a minute, and the dialog closes then. The folder stays 
 - Every time: before a page gets a file from the agent, in a tab or in Chrome's window for
   files. The question names the file, its folder, what a link leads to and the site. At most
   10 files at a time.
-- Every time: a risky press, right before it, and leaving the page in a tab of yours.
-- Always, also with "Allow everything, don't ask": a yes-or-no question of the page, and
-  leaving a page with text that is not saved.
+- Every time: a risky press, right before it, and leaving the page in a tab of yours. If the
+  button stands in a list or a table, the question also says in which row.
+- Always, also with "Allow everything, don't ask": a yes-or-no question of the page, leaving
+  a page with text that is not saved, and giving a page a hidden file, such as `.env` or
+  anything in `.ssh`, a whole folder, or a link that leads there or nowhere.
 
 No answer within 45 seconds is a no. The sites are also asked for when the agent uses the
 Chrome window without a tab.
@@ -167,7 +171,8 @@ stays as it is, but nothing is done in Chrome, and the next call asks again.
 
 **The bar in Chrome** that says "Cursorious started debugging this browser" is how Chrome
 shows that an extension works in a tab. It goes about eight seconds after the last call.
-**Cancel in that bar is the same as Stop.** The sign in the corner names the site. If you
+**Cancel in that bar is the same as Stop.** The sign in the corner names the site. Click it to
+watch: the tab opens, its window comes to the front, and the agent goes on. If you
 type or click in the agent's tab, the agent waits until you have paused for two seconds.
 
 ## How reliable
@@ -313,7 +318,7 @@ first `do` in a LibreOffice workbook also returns its other sheets, up to 40
 filled rows each, as their rules are often there; the sheet and cell in view are
 selected again afterwards. It stops at the first problem and says which step
 failed. If the window shows the
-same as before, the answer says so under `unchanged`. A control or text that has
+same as before, the answer says so under `unchanged`; in a tab only after presses. A control or text that has
 been scrolled out of view is scrolled into view first. Of a long list in Chrome's window
 for files only the rows in view are read, and `rows_left_out` counts the others: press or
 double-click such a file by its exact name, or use `scroll`. With `"open": true` it
@@ -323,7 +328,9 @@ window. Only installed applications can be started, not one in a download folder
 In Google Chrome both tools take `"tab"`: `look` with `"list"` returns the open tabs with
 their sites, `do` with `"new"` and `"url"` opens one behind yours, and a number from the list
 works with that tab. `{"go": "https://…"}` opens another page in it. Menus and dragging do
-not work in a tab.
+not work in a tab. When several controls of a page have the same name, each comes with the
+text of its row, and goes by that: `{"press": "Delete (in \"Buy milk\")"}`. `still_loading`
+says that the page is not done yet.
 
 When an application has several windows, the answer lists their titles under
 `windows`. Both tools take `"window": "notes.txt"` to work with one of them. Text
@@ -410,7 +417,35 @@ Add it to Claude Code:
 claude mcp add --scope user cursorious -- /Applications/Cursorious.app/Contents/MacOS/cursorious --mcp
 ```
 
-Other MCP clients can start the same command over stdio.
+Add it to Codex:
+
+```bash
+codex mcp add cursorious -- /Applications/Cursorious.app/Contents/MacOS/cursorious --mcp
+```
+
+For the Claude desktop app add this to
+`~/Library/Application Support/Claude/claude_desktop_config.json`, for Cursor to
+`~/.cursor/mcp.json`, beside the servers that are there already. Then quit the application
+completely and open it again:
+
+```json
+{
+  "mcpServers": {
+    "cursorious": {
+      "command": "/Applications/Cursorious.app/Contents/MacOS/cursorious",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+"Copy setup text for an agent" in the menu copies all of this with the right path. You can
+paste it into the conversation with your agent. Other MCP clients can start the same command
+over stdio. We use Cursorious with Claude Code; the lines for the others follow their
+documentation and have not been tried by us.
+
+The menu also shows the version. A click on it opens the latest release in your browser.
+Cursorious does not look for updates itself.
 
 Cursorious is also listed in the
 [Glama MCP directory](https://glama.ai/mcp/servers/emehmet/cursorious), where you
@@ -443,6 +478,10 @@ Save new documents in the Notes folder.
   agent may still get it wrong.
 - The tools cannot change notes, but an agent that can edit files on your Mac can.
 
+- The steps of a task that comes up again belong here too, for example
+  `New order: press "New order", fill Customer and Product, press "Add to list".` On a test
+  page such a note brought a form with six steps from 14 to 10 seconds, five runs each.
+
 No notes were used in the benchmark runs above.
 
 ## You stay in control
@@ -453,12 +492,16 @@ No notes were used in the benchmark runs above.
   and similar words in English and Turkish, Quit, Cmd+Q, and Return after typing.
 - **Press Esc twice to stop.** The running call ends and all approvals are
   withdrawn. The menu bar icon can do the same.
+- **You can look up what was done.** "What the agent did…" in the menu lists the last 200
+  calls: when, which agent, where, what it pressed or was to press, what you were asked and
+  how it ended. What the agent typed is not listed, but a name or a question can contain it. The list is only kept in memory and gone when Cursorious quits.
 - **The whole screen needs your yes too,** right before a step that does not work behind
   your windows. No setting switches this question off.
 - **You can switch the other questions off** with "Allow everything, don't ask" in the
   menu. It is off by default, an agent has no tool to turn it on, and pressing
   Esc twice turns it off again. The agent can then press delete, send and pay
-  buttons without asking you.
+  buttons without asking you. Hidden files, which often hold keys, are still asked about
+  before a page in Chrome gets them.
 - **Some applications are never available,** including common terminals, code
   editors, password managers, System Settings and Cursorious itself.
 - **Password fields** are not read, and typing into one is refused. In a tab of Chrome this
@@ -505,6 +548,11 @@ No notes were used in the benchmark runs above.
   no path can be typed. It can go through all your folders there and sees the names in
   them without a question. If a page holds a frame of another site, the question names the
   site of the page, although the frame may be what gets the file.
+- Whether a file is hidden goes by the dots in its path, so keys in a file with a plain name
+  are not noticed. With "Allow everything" on, a file in Chrome's window for files is also not
+  asked about when that window does not tell which one is chosen.
+- The row of a button in a tab is found where the page marks its lists and tables as such.
+  Otherwise buttons with the same name are told apart by `#2` only.
 - Calendars and similar pop-ups of Chrome are filled in by value, not pressed.
 - While a call runs in a tab, also while it asks you something, links that you click there
   yourself open no new tab, unless you hold cmd. The page also believes that it is being
@@ -569,6 +617,8 @@ cargo build && node tests/chrome/run.js shot   # in a Chrome of its own, which s
 | `src/image.rs` | Optional window pictures and the text in them |
 | `src/mouse.rs` | Pointer events |
 | `src/notes.rs` | The user's notes for single applications |
+| `src/history.rs` | The list of what agents have done, in memory only |
+| `src/setup.rs` | The setup text for agents and the link to new versions |
 | `src/policy.rs` | Blocked applications and risky steps |
 | `src/consent.rs` | The approval dialog |
 | `src/stop.rs` | Double Esc |

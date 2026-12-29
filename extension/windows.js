@@ -66,6 +66,13 @@ export const activate = async tab => {
   await chrome.tabs.update(tab, { active: true });
 };
 
+/** For a user who wants to see it: its window comes to the front, also out of the Dock. */
+export async function show(tab) {
+  const { windowId } = await chrome.tabs.get(tab);
+  const { state } = await chrome.windows.get(windowId);
+  await chrome.windows.update(windowId, { focused: true, ...(state === 'minimized' && { state: 'normal' }) });
+}
+
 /** Tabs opened here that still have the empty page they began with. */
 export const begun = new Set();
 /** Our groups, by window and name. The user may have one with the same name. */

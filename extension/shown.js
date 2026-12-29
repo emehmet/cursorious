@@ -48,10 +48,16 @@ export function shown(dom) {
   /**
    * Without what somebody has typed, and for a press on something that is no
    * control without what has a purpose of its own. Null if something in it cannot
-   * be read, undefined if it is too much.
+   * be read, undefined if it is too much. `isCut`: then only the beginning.
    */
-  const textOf = (from, { isOwn = false, isLeftOut = () => false, longest = LONGEST } = {}) => {
+  const textOf = (from, { isOwn = false, isLeftOut = () => false, longest = LONGEST, isCut = false } = {}) => {
     let [text, left, isReadable, isWhole] = ['', MOST, true, true];
+    // The beginning of it without what is only the layout of the source, which can be long.
+    const say = words => {
+      if (!isCut) return void (text += words);
+      const plain = words.replace(/\s+/g, ' ');
+      text += /^$| $/.test(text) ? plain.trimStart() : plain;
+    };
     const drawn = (e, part) => {
       const words = wordsOf(getComputedStyle(e, part).content);
       if (words === null) isReadable = false;
@@ -63,20 +69,20 @@ export function shown(dom) {
       const { display, visibility } = getComputedStyle(e);
       if (display === 'none') return;
       const gap = /^(inline|contents)/.test(display) ? '' : ' ';
-      if (isButton(e)) return void (text += ` ${faceOf(e)} `);
+      if (isButton(e)) return void say(` ${faceOf(e)} `);
       if (e !== from && isField(e)) return;
-      text += gap + drawn(e, '::before') + (is(e, 'img') ? ` ${read(e, 'alt') ?? ''} ` : '');
+      say(gap + drawn(e, '::before') + (is(e, 'img') ? ` ${read(e, 'alt') ?? ''} ` : ''));
       const slotted = is(e, 'slot') ? HTMLSlotElement.prototype.assignedNodes.call(e) : [];
       for (const child of slotted.length ? slotted : childrenOf(shadowOf(e) ?? e)) {
-        if (typeOf(child) === 3) text += visibility === 'visible' ? child.data : '';
+        if (typeOf(child) === 3) say(visibility === 'visible' ? child.data : '');
         else if (isElement(child) && !isOwn) add(child);
       }
-      text += drawn(e, '::after') + gap;
+      say(drawn(e, '::after') + gap);
     };
     if (!isField(from) || isButton(from)) add(from);
     if (!isReadable) return null;
     text = text.replace(/\s+/g, ' ').trim();
-    return isWhole && text.length <= longest ? text : undefined;
+    return isWhole && text.length <= longest ? text : isCut ? text.slice(0, longest) : undefined;
   };
 
   /**
