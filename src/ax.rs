@@ -12,6 +12,7 @@ use std::{
     collections::VecDeque,
     ffi::{c_char, c_void, CStr, CString},
     ptr,
+    rc::Rc,
     sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -216,8 +217,10 @@ impl Cf {
     fn reveal(&self) -> bool {
         Cf::text("AXScrollToVisible")
             .is_some_and(|a| unsafe { AXUIElementPerformAction(self.0, a.0) } == OK)
-            // Measured: nothing in a panel for files knows that action.
-            || in_panel(self) && self.scroll_to_middle().is_some()
+            // Measured: nothing in a list of files knows that action, neither in a panel nor
+            // in the Finder.
+            || (in_panel(self) || row_around(self).is_some_and(|row| file_in(&row).is_some()))
+                && self.scroll_to_middle().is_some()
     }
     /// Moves the scroll bar around it until it is in the middle.
     fn scroll_to_middle(&self) -> Option<()> {
@@ -267,6 +270,17 @@ impl Cf {
         self.elements("AXChildren")
     }
     fn elements(&self, attribute: &str) -> Vec<Cf> {
+        self.elements_up_to(attribute, 4000)
+    }
+    fn number(&self, attribute: &str) -> Option<i64> {
+        let value = self.get(attribute)?;
+        let mut n = 0i64;
+        // 4: a signed number of 64 bits.
+        let is_one = value.is(unsafe { CFNumberGetTypeID() })
+            && unsafe { CFNumberGetValue(value.0, 4, (&mut n as *mut i64).cast()) } != 0;
+        is_one.then_some(n)
+    }
+    fn elements_up_to(&self, attribute: &str, most: isize) -> Vec<Cf> {
         let Some(list) = self.get(attribute) else {
             return vec![];
         };
@@ -274,7 +288,7 @@ impl Cf {
             if !list.is(CFArrayGetTypeID()) {
                 return vec![];
             }
-            (0..CFArrayGetCount(list.0).min(4000))
+            (0..CFArrayGetCount(list.0).min(most))
                 .filter_map(|i| {
                     let child = CFArrayGetValueAtIndex(list.0, i);
                     (!child.is_null() && CFGetTypeID(child) == AXUIElementGetTypeID())
@@ -283,18 +297,34 @@ impl Cf {
                 .collect()
         }
     }
-    /// What to read of a list in a panel for files, and how many rows that leaves out.
-    /// Measured: 1200 rows take over 4 s, and all of them come before the first name.
-    fn rows_to_read(&self) -> (Vec<Cf>, usize) {
-        const MOST: usize = 60;
-        let count = self.elements("AXRows").len();
-        if count <= MOST {
-            return (self.children(), 0);
+    /// What to read of a list, and how many rows that leaves out. Only rows of files are
+    /// left out, as `files` finds them again. Measured: 1200 rows take over 4 s, and all
+    /// of them come before the first name.
+    fn rows_to_read(&self, role: &str, in_panel: bool) -> (Vec<Cf>, usize) {
+        let most = if in_panel { 60 } else { 30 };
+        let mut children = self.elements_up_to("AXChildren", MOST_ROWS);
+        if children.len() <= most {
+            return (children, 0);
         }
-        let mut rows = self.elements("AXVisibleRows");
-        let left_out = count.saturating_sub(rows.len());
-        rows.extend(self.get("AXHeader"));
-        (rows, left_out)
+        // The menu of a row belongs to the list and comes after all of its rows. It is read
+        // first, as nothing else can be used meanwhile.
+        let last = children.len().saturating_sub(12);
+        let menu = (last..children.len()).find(|i| children[*i].role() == "AXMenu");
+        let menu = menu.map(|i| children.remove(i));
+        // Not asked of a table, as a sheet of LibreOffice has a million rows.
+        if in_panel || role == "AXOutline" {
+            let count = self.elements_up_to("AXRows", MOST_ROWS).len();
+            let rows = self.elements("AXVisibleRows");
+            let of_files = || rows.iter().take(3).any(|row| file_in(row).is_some());
+            if count > most && (in_panel || of_files()) {
+                let left_out = count.saturating_sub(rows.len());
+                let all = menu.into_iter().chain(rows).chain(self.get("AXHeader"));
+                return (all.collect(), left_out);
+            }
+        }
+        children.truncate(4000);
+        children.splice(0..0, menu);
+        (children, 0)
     }
     /// The window server's number of the window this belongs to.
     fn window(&self) -> Option<u32> {
@@ -613,6 +643,7 @@ pub fn inside(pid: i32, number: Option<u32>, x: f64, y: f64) -> Option<Control> 
         enabled: element.flag("AXEnabled").unwrap_or(true),
         value: None,
         tool: false,
+        is_file: false,
         element,
     })
 }
@@ -643,6 +674,8 @@ pub struct Control {
     pub value: Option<String>,
     /// Part of a toolbar.
     pub tool: bool,
+    /// The name of a file in a list, which is a field as it can be changed there.
+    pub is_file: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -664,6 +697,14 @@ impl Press {
 }
 
 impl Control {
+    pub fn again(&self) -> Self {
+        Control {
+            element: self.element.again(),
+            name: self.name.clone(),
+            value: self.value.clone(),
+            ..*self
+        }
+    }
     pub fn press(&self) -> Press {
         let Some(action) = Cf::text("AXPress") else {
             return Press::Unsupported(0);
@@ -754,8 +795,14 @@ pub struct Window {
     pub url: Option<String>,
     /// The texts were recognized in a picture.
     pub seen: bool,
-    /// The rows of long lists that are not in view. Only in a panel for files in Chrome.
+    /// The rows of long lists of files that are not in view.
     pub rows_left_out: usize,
+    /// Those lists.
+    long_lists: Vec<Cf>,
+    /// What a name stands for that is not to be looked up again among the rows in view.
+    pub meant: Option<Rc<Meant>>,
+    /// There was more than could be read in time.
+    pub cut: bool,
     /// Nothing was left out. A large window is read only in part.
     pub complete: bool,
     /// The sites of frames that were left out, as the user has not been asked about
@@ -778,6 +825,37 @@ impl Window {
     }
     pub fn is_text_clipped(&self, index: usize) -> bool {
         self.text_elements.get(index).is_some_and(Cf::is_clipped)
+    }
+    /// Whether a long list may hold several files with one name. Not in a plain folder of
+    /// the Finder, whose path ends with the title of the window, unless folders in it are
+    /// open. Measured: a search has another title, and the levels of 1100 rows take 24 ms.
+    pub fn may_repeat(&self) -> bool {
+        let mut texts = self.texts.iter().enumerate();
+        let is_folder = texts.any(|(i, (text, _))| *text == self.title && self.is_in_path(i));
+        let is_inner = |row: &Cf| row.number("AXDisclosureLevel") != Some(0);
+        let lists = || self.long_lists.iter();
+        !is_folder || lists().any(|l| l.elements_up_to("AXRows", MOST_ROWS).iter().any(is_inner))
+    }
+    /// The text at that place, also once this window is read anew.
+    pub fn text_control(&self, index: usize) -> Option<Control> {
+        let element = self.text_elements.get(index)?.again();
+        Some(Control {
+            role: "Text",
+            name: String::new(),
+            enabled: true,
+            value: None,
+            tool: false,
+            is_file: false,
+            element,
+        })
+    }
+    /// Whether that text is in the bar of the Finder that shows where the chosen file is.
+    pub fn is_in_path(&self, index: usize) -> bool {
+        let around = self
+            .text_elements
+            .get(index)
+            .and_then(|t| t.get("AXParent"));
+        around.is_some_and(|a| a.role() == "AXList")
     }
 }
 
@@ -1803,6 +1881,13 @@ impl Item for Cf {
     }
 }
 
+const MENU_LIST: &str = "That is a menu. It has: ";
+const NO_ITEM: &str = "No menu item is named ";
+/// Whether `item_at` has told what a menu holds, or that something is not in it.
+pub fn is_menu_told(answer: &str) -> bool {
+    answer.starts_with(MENU_LIST) || answer.starts_with(NO_ITEM)
+}
+
 /// An item by its path. `items`: the menus without the Apple menu. With `private`
 /// the menus of Chrome that hold titles of pages are not listed.
 pub fn item_at<T: Item>(mut items: Vec<T>, path: &[String], private: bool) -> Result<T, String> {
@@ -1829,10 +1914,7 @@ pub fn item_at<T: Item>(mut items: Vec<T>, path: &[String], private: bool) -> Re
             .position(|i| plain(&i.title()) == plain(name))
             .ok_or_else(|| match unlisted {
                 true => window::PRIVATE_MENU.into(),
-                false => format!(
-                    "No menu item is named \"{name}\". There are: {}.",
-                    list(&items)
-                ),
+                false => format!("{NO_ITEM}\"{name}\". There are: {}.", list(&items)),
             })?;
         if found.is_none() {
             unlisted = private && window::is_private_menu(at + 1, count);
@@ -1850,7 +1932,7 @@ pub fn item_at<T: Item>(mut items: Vec<T>, path: &[String], private: bool) -> Re
         if unlisted {
             return Err(window::PRIVATE_MENU.into());
         }
-        return Err(format!("That is a menu. It has: {}.", list(&items)));
+        return Err(format!("{MENU_LIST}{}.", list(&items)));
     }
     Ok(item)
 }
@@ -1871,6 +1953,7 @@ pub fn menu_item(pid: i32, path: &[String], private: bool) -> Result<Control, St
         enabled: item.flag("AXEnabled").unwrap_or(true),
         value: None,
         tool: false,
+        is_file: false,
         element: item,
     })
 }
@@ -1957,31 +2040,90 @@ fn row_around(node: &Cf) -> Option<Cf> {
     }
     None
 }
-/// The row of a file in the lists of the panel for files in front, also of one that is
-/// not in view and so not read. The answer scrolls to it.
-pub fn far_row(pid: i32, name: &str) -> Result<impl FnOnce() -> bool, String> {
-    let panel = application(pid).and_then(|app| panel_in_front(&app));
-    let mut queue: VecDeque<Cf> = panel.into_iter().collect();
-    let (mut rows, mut names) = (Vec::new(), Vec::new());
+/// The name of the file in a row of a list. It is in the first cell, behind the picture.
+fn file_in(row: &Cf) -> Option<(String, Cf)> {
+    let cell = row.children().into_iter().next()?;
+    let mut inner = cell.children().into_iter().rev();
+    inner.find_map(|n| Some((visible(&n.filled("AXFilename")?), n)))
+}
+/// More are not looked at.
+const MOST_ROWS: isize = 100_000;
+/// What a name was found to stand for.
+pub struct Meant {
+    pub name: String,
+    /// The name of the file, if it is one.
+    pub file: Option<String>,
+    pub control: Control,
+}
+impl Meant {
+    /// A list that has changed may have another file there.
+    pub fn is_still(&self) -> bool {
+        let now = || self.control.element.filled("AXFilename");
+        self.file.is_none() || now().map(|n| visible(&n)) == self.file
+    }
+}
+/// A file in a list.
+pub struct File {
+    pub name: String,
+    row: Cf,
+    field: Cf,
+}
+impl File {
+    pub fn is_in_view(&self) -> bool {
+        !self.field.is_clipped()
+    }
+    /// Scrolls to it.
+    pub fn show(&self) -> bool {
+        self.row.reveal()
+    }
+    pub fn meant(self, name: &str) -> Meant {
+        Meant {
+            name: name.into(),
+            file: Some(self.name),
+            control: Control {
+                role: "TextField",
+                name: String::new(),
+                enabled: true,
+                value: None,
+                tool: false,
+                is_file: true,
+                element: self.field,
+            },
+        }
+    }
+}
+/// The files in the lists of the window, also those that are not in view and so not read,
+/// and whether these are all. Measured: 3 s for 1100 of them. `is_enough` is asked with
+/// each name.
+pub fn files(
+    pid: i32,
+    is_enough: impl Fn(&str) -> Result<bool, String>,
+) -> Result<(Vec<File>, bool), String> {
+    const LONGEST: Duration = Duration::from_secs(12);
+    let started = Instant::now();
+    let window = application(pid).and_then(|app| front_window(&app));
+    let mut queue: VecDeque<Cf> = window.into_iter().collect();
+    let mut files = Vec::new();
     for _ in 0..600 {
         let Some(node) = queue.pop_front() else { break };
         if !is_list_of_rows(&node.role()) {
             queue.extend(node.children());
             continue;
         }
-        for row in node.elements("AXRows") {
-            // The name is in the first cell, behind the picture. Every question counts here.
-            let cell = row.children().into_iter().next();
-            let inner = cell.map(|c| c.children()).unwrap_or_default();
-            if let Some(file) = inner.iter().rev().find_map(|n| n.filled("AXFilename")) {
-                names.push(visible(&file));
-                rows.push(row);
+        for row in node.elements_up_to("AXRows", MOST_ROWS) {
+            // Every question to the application counts here.
+            let file = file_in(&row);
+            let is_last = is_enough(file.as_ref().map_or("", |(name, _)| name))?;
+            files.extend(file.map(|(name, field)| File { name, row, field }));
+            if is_last {
+                return Ok((files, true));
+            }
+            if started.elapsed() > LONGEST {
+                return Ok((files, false));
             }
         }
     }
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let row = rows.swap_remove(crate::hands::pick_index(&names, name)?);
-    Ok(move || row.reveal())
+    Ok((files, true))
 }
 /// Scrolls what is at that point of a panel for files. `None`: that is not in front.
 pub fn scroll_in_panel(pid: i32, at: (f64, f64), lines: i32) -> Option<Result<(), String>> {
@@ -2292,10 +2434,12 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
     let mut text_elements = Vec::new();
     let mut queue = VecDeque::from([(window, 0, "", (false, false), Within::Chrome)]);
     let mut visited = 0;
-    let mut rows_left_out = 0;
+    let (mut rows_left_out, mut long_lists) = (0, Vec::new());
+    let is_panel = filter.as_ref().is_some_and(|f| f.in_panel);
     let mut complete = true;
     // Something may not have been entered.
     let mut is_cut = false;
+    let mut cut = false;
     // What of a PDF comes last: the small pictures of its sheets, as those of a long one
     // would leave no room for the text, and the sheets before the one in view.
     let mut later = VecDeque::new();
@@ -2324,6 +2468,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         visited += 1;
         if visited > 4000 || controls.len() >= 400 || started.elapsed() > limit {
             is_cut = !is_late;
+            cut = !is_late && at != Within::Paper;
             is_part |=
                 at == Within::Paper || queue.iter().chain(&later).any(|n| n.4 == Within::Paper);
             complete = false;
@@ -2382,12 +2527,16 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         if depth < 45 {
             let parent = if role == "AXTable" { "table" } else { "" };
             let tool = tool || role == "AXToolbar";
-            let in_panel = filter.as_ref().is_some_and(|f| f.in_panel);
-            let (children, left_out) = match in_panel && is_list_of_rows(&role) {
-                true => node.rows_to_read(),
+            // Chrome's own lists are read as they are, except for those of a panel.
+            let is_list = is_list_of_rows(&role) && (is_panel || filter.is_none());
+            let (children, left_out) = match is_list {
+                true => node.rows_to_read(&role, is_panel),
                 false => (node.children(), 0),
             };
             rows_left_out += left_out;
+            if left_out > 0 {
+                long_lists.push(node.again());
+            }
             if at == Within::Paper && sheets.is_none() {
                 sheets = window::Sheets::of(&node.name(), &children);
             }
@@ -2444,8 +2593,10 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
                     continue;
                 }
             }
+            let is_file = role == "TextField" && name.is_empty() && !hides;
             controls.push(Control {
                 role,
+                is_file: is_file && node.filled("AXFilename").is_some(),
                 name,
                 enabled: node.flag("AXEnabled").unwrap_or(true),
                 value: match hides {
@@ -2503,7 +2654,11 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         url,
         seen: false,
         rows_left_out,
-        complete: complete && rows_left_out == 0,
+        long_lists,
+        meant: None,
+        cut,
+        // Of another list what is left out is not in view, so nothing at a point is missing.
+        complete: complete && !(is_panel && rows_left_out > 0),
         frames,
         asks,
         unfinished,
