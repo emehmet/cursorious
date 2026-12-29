@@ -476,6 +476,12 @@ fn describe(pid: i32, window: &Window, positions: bool, started: Instant) -> Val
     if texts.len() < window.texts.len() {
         result["texts_left_out"] = json!(window.texts.len() - texts.len());
     }
+    if let Some((total, _)) = window
+        .pdf
+        .filter(|(_, is_part)| *is_part || texts.len() < window.texts.len())
+    {
+        result["pages_left_out"] = json!(format!("This PDF has {total} pages, and only a part of them is told here, from the one in view on. To read on, fill the field for the page number in its bar and press Return. Chrome describes the pages of a PDF one after the other, so for a far one look again after a while."));
+    }
     if window.rows_left_out > 0 {
         result["rows_left_out"] = json!(window.rows_left_out);
     }

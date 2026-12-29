@@ -792,20 +792,65 @@ fn holds_nothing_yet<N: Node>(page: &N) -> bool {
     }
     false
 }
-/// Whether something of a sheet of a PDF is there.
+/// Whether something of the sheet in view of a PDF is there.
 fn has_sheet<N: Node>(paper: &N) -> bool {
-    let mut queue = std::collections::VecDeque::from(paper.inner());
+    let mut queue = std::collections::VecDeque::from([paper.clone()]);
     for _ in 0..MOST {
         let Some(node) = queue.pop_front() else {
             return false;
         };
         let inner = node.inner();
-        if node.subrole() == "AXLandmarkRegion" && !inner.is_empty() {
-            return true;
+        if let Some(sheets) = Sheets::of(&node.name(), &inner) {
+            // One that others follow has come to its end, and may be blank.
+            return sheets.in_view.is_some_and(|i| {
+                i + 1 < sheets.first + sheets.count || !inner[i].inner().is_empty()
+            });
         }
         queue.extend(inner);
     }
     true
+}
+/// The sheets of a PDF, as far as Chrome has described them. Measured: it does so one after
+/// the other, between five and twenty in a second, so a long PDF takes a while.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sheets {
+    /// The place of the first one among what is beside it.
+    pub first: usize,
+    /// How many there are by now.
+    pub count: usize,
+    /// How many the PDF has.
+    pub total: usize,
+    /// The place of the first one that is to be seen.
+    pub in_view: Option<usize>,
+}
+impl Sheets {
+    /// With more than these not everything is read, so it begins with the one in view.
+    const FEW: usize = 10;
+    /// `name` and `inner`: of the group that may hold them. Its name has the number of all
+    /// in it, in every language.
+    pub fn of<N: Node>(name: &str, inner: &[N]) -> Option<Self> {
+        let is_sheet = |n: &N| n.role() == "AXGroup" && n.subrole() == "AXLandmarkRegion";
+        let first = inner.iter().position(is_sheet)?;
+        let count = inner[first..].iter().take_while(|n| is_sheet(n)).count();
+        let sheets = &inner[first..first + count];
+        // Measured: those above the view have a height of 1 and those below it none, and
+        // `place` gives nothing for either.
+        let is_seen = |n: &N| n.place().is_some();
+        let digits: String = name.chars().filter(char::is_ascii_digit).collect();
+        Some(Sheets {
+            first,
+            count,
+            total: digits.parse().unwrap_or(0).max(count),
+            in_view: sheets.iter().position(is_seen).map(|i| first + i),
+        })
+    }
+    /// Those before the one in view, if they are read last.
+    pub fn later(&self) -> std::ops::Range<usize> {
+        match self.in_view {
+            Some(seen) if self.total > Self::FEW => self.first..seen,
+            _ => 0..0,
+        }
+    }
 }
 /// Whether a text of Chrome itself tells the title of a tab. Tabs add to it what
 /// they do, and a preview cuts it.
@@ -2531,7 +2576,8 @@ mod tests {
                 vec![node("AXButton", "Zoom in", vec![]), group(inner)],
             )
         };
-        let sheet = |inner| of("AXLandmarkRegion", group(inner));
+        let away = |inner| of("AXLandmarkRegion", group(inner));
+        let sheet = |inner| at(327.0, 195.0, 578.0, 505.0, away(inner));
         let text = || node("AXStaticText", "Invoice", vec![]);
         // As measured, one after the other.
         for (step, inner) in [
@@ -2552,6 +2598,16 @@ mod tests {
         assert!(cut.is_unfinished(false) && !cut.is_unfinished(true));
         let done = vec![paper(vec![text(), group(vec![sheet(vec![text()])])])];
         assert!(!is_unfinished(shown(vec![viewer(done)])));
+        let with = |sheets| shown(vec![viewer(vec![paper(vec![group(sheets)])])]);
+        // The one in view has not come yet, or is blank.
+        assert!(is_unfinished(with(vec![
+            away(vec![text()]),
+            away(vec![text()])
+        ])));
+        assert!(!is_unfinished(with(vec![
+            sheet(vec![]),
+            away(vec![text()])
+        ])));
         // Other pages, also empty ones and those with an empty place.
         for inner in [
             vec![],
@@ -2569,6 +2625,26 @@ mod tests {
                 .1
                 .is_unfinished(false)
         );
+    }
+
+    #[test]
+    fn a_long_pdf_is_read_from_the_sheet_in_view_on() {
+        let away = || Fake {
+            subrole: "AXLandmarkRegion",
+            ..node("AXGroup", "", vec![])
+        };
+        let seen = || at(327.0, 195.0, 578.0, 505.0, away());
+        let status = || node("AXGroup", "", vec![]);
+        let inner = vec![status(), away(), away(), seen(), away()];
+        let sheets = Sheets::of("PDF document containing 1,200 pages", &inner).unwrap();
+        assert_eq!((sheets.first, sheets.count, sheets.total), (1, 4, 1200));
+        assert_eq!((sheets.in_view, sheets.later()), (Some(3), 1..3));
+        // A short one keeps its order, and so does one whose sheet in view has not come yet.
+        let short = Sheets::of("4 sayfa", &inner).unwrap();
+        assert!(short.total == 4 && short.later().is_empty());
+        let far = Sheets::of("300", &[away()]).unwrap();
+        assert!(far.in_view.is_none() && far.later().is_empty());
+        assert!(Sheets::of("300", &[status()]).is_none());
     }
 
     #[test]
