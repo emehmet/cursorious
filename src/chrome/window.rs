@@ -801,10 +801,16 @@ fn has_sheet<N: Node>(paper: &N) -> bool {
         };
         let inner = node.inner();
         if let Some(sheets) = Sheets::of(&node.name(), &inner) {
-            // One that others follow has come to its end, and may be blank.
-            return sheets.in_view.is_some_and(|i| {
-                i + 1 < sheets.first + sheets.count || !inner[i].inner().is_empty()
-            });
+            return match sheets.in_view {
+                // One that others follow has come to its end, and may be blank.
+                Some(i) => i + 1 < sheets.first + sheets.count || !inner[i].inner().is_empty(),
+                // It is one of those still to come.
+                None if sheets.count < sheets.total && paper.place().is_some() => false,
+                // The whole PDF is out of view, such as in a frame further down.
+                None => inner[sheets.first..][..sheets.count]
+                    .iter()
+                    .any(|n| !n.inner().is_empty()),
+            };
         }
         queue.extend(inner);
     }
@@ -2599,15 +2605,18 @@ mod tests {
         let done = vec![paper(vec![text(), group(vec![sheet(vec![text()])])])];
         assert!(!is_unfinished(shown(vec![viewer(done)])));
         let with = |sheets| shown(vec![viewer(vec![paper(vec![group(sheets)])])]);
+        let of_300 = |sheets| paper(vec![node("AXGroup", "300 pages", sheets)]);
         // The one in view has not come yet, or is blank.
-        assert!(is_unfinished(with(vec![
-            away(vec![text()]),
-            away(vec![text()])
-        ])));
+        let far = || of_300(vec![away(vec![text()]), away(vec![text()])]);
+        assert!(is_unfinished(shown(vec![viewer(vec![large(far())])])));
         assert!(!is_unfinished(with(vec![
             sheet(vec![]),
             away(vec![text()])
         ])));
+        // Out of view as a whole, no sheet has a place.
+        assert!(!is_unfinished(shown(vec![viewer(vec![far()])])));
+        assert!(!is_unfinished(with(vec![away(vec![text()])])));
+        assert!(is_unfinished(with(vec![group(vec![text()]), away(vec![])])));
         // Other pages, also empty ones and those with an empty place.
         for inner in [
             vec![],
