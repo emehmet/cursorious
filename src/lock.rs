@@ -12,6 +12,7 @@
 //! ends in any way, macOS removes the listener and the input is free again.
 use crate::{
     ax,
+    chrome::channel::find_tab,
     cover::{self, Found},
     direct, mouse,
     owners::{self, Owner},
@@ -40,6 +41,8 @@ use std::{
 const COMMAND: u64 = 0x10_0000;
 /// The agent thinks between two calls. The screen stays its own meanwhile.
 const LINGER: Duration = Duration::from_secs(8);
+/// So long Chrome has to come to the front with the window of the tab.
+const COMES: Duration = Duration::from_millis(700);
 const WARNING: Duration = Duration::from_millis(3500);
 /// How long the sign shows the camera, and how long a sign only for that stands.
 const CAMERA: Duration = Duration::from_millis(1000);
@@ -52,8 +55,9 @@ const SMALL: Duration = Duration::from_millis(1500);
 enum Kept {
     Screen,
     Window(Claim),
-    /// With its site. The user goes on beside the agent, so all input is theirs.
-    Tab(String),
+    /// With its site and its number. The user goes on beside the agent, so all input is
+    /// theirs.
+    Tab(String, u32),
 }
 /// The screen or a window, and a tab. They are kept side by side, as the end of one
 /// is not the end of the other.
@@ -62,7 +66,7 @@ const TAB: usize = 1;
 impl Kept {
     fn place(&self) -> usize {
         match self {
-            Kept::Tab(_) => TAB,
+            Kept::Tab(..) => TAB,
             _ => FRONT,
         }
     }
@@ -152,8 +156,8 @@ const BESIDE: u8 = 2;
 static HELD: AtomicU32 = AtomicU32::new(0);
 /// Where the stop buttons are: left, top, right and bottom on the screen.
 static BUTTONS: Mutex<Vec<[f64; 4]>> = Mutex::new(Vec::new());
-/// Where the sign for a window or a tab is. A click on that for a window leads there,
-/// and none reaches what is behind it.
+/// Where the sign for a window or a tab is. A click on that leads there, and none reaches
+/// what is behind it.
 static SIGN: Mutex<Vec<[f64; 4]>> = Mutex::new(Vec::new());
 /// Where the sign was that the user has just stopped with, and when. It is gone at
 /// once, but the second click of a double click is still meant for it.
@@ -215,8 +219,8 @@ impl Hold {
         Self::start(Kept::Window(claim), label, is_last)
     }
     /// Only the sign, with the way to stop.
-    pub fn tab(site: &str, label: &str, is_last: bool) -> Result<Self, String> {
-        Self::start(Kept::Tab(site.into()), label, is_last)
+    pub fn tab(site: &str, number: u32, label: &str, is_last: bool) -> Result<Self, String> {
+        Self::start(Kept::Tab(site.into(), number), label, is_last)
     }
     fn start(kept: Kept, label: &str, is_last: bool) -> Result<Self, String> {
         let place = kept.place();
@@ -425,6 +429,30 @@ fn show_window() {
     });
 }
 
+/// The same for the tab, if the sign is for one. Chrome is sent back otherwise when it
+/// comes to the front during a call, and so is the tab.
+fn show_tab() {
+    let number = match &*guard(&KEPT) {
+        [None, Some((Kept::Tab(_, number), _))] => *number,
+        _ => return,
+    };
+    spawn(move || {
+        let Some((chrome, tab)) = find_tab(number) else {
+            return;
+        };
+        let pid = chrome.pid();
+        crate::guard::let_come(pid);
+        chrome.show(tab);
+        // Usually Chrome comes with its window. Asked earlier, another one could come first.
+        let until = Instant::now() + COMES;
+        while !direct::in_front(pid) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ax::come_forward(pid);
+        crate::guard::until_left(pid);
+    });
+}
+
 /// Whether the agent has what this click, scrolling or key of the user is for.
 fn is_kept(kind: u32, event: Ref) -> bool {
     if tap::is_press(kind) && is_on_stopped(unsafe { mouse::place(event) }) {
@@ -528,6 +556,9 @@ extern "C" fn on_event(_proxy: Ref, kind: u32, event: Ref, info: Ref) -> Ref {
             show_window();
         }
         if is_on_sign(at) {
+            if kind == tap::LEFT_DOWN {
+                show_tab();
+            }
             return nothing;
         }
     } else {
@@ -637,10 +668,10 @@ fn texts(kept: &Kept, who: &str, turkish: bool) -> (String, Option<String>) {
     let title = match (kept, turkish) {
         (Kept::Screen, true) => format!("{who} ekranı kullanıyor"),
         (Kept::Screen, false) => format!("{who} is using the screen"),
-        (Kept::Window(Claim { app: at, .. }) | Kept::Tab(at), true) => {
+        (Kept::Window(Claim { app: at, .. }) | Kept::Tab(at, _), true) => {
             format!("{who} çalışıyor: {at}")
         }
-        (Kept::Window(Claim { app: at, .. }) | Kept::Tab(at), false) => {
+        (Kept::Window(Claim { app: at, .. }) | Kept::Tab(at, _), false) => {
             format!("{who} is working: {at}")
         }
     };
@@ -649,7 +680,7 @@ fn texts(kept: &Kept, who: &str, turkish: bool) -> (String, Option<String>) {
         (Kept::Screen, false) => format!("The screen is in use, {who} is working"),
         (Kept::Window(_), true) => format!("Bu pencereyi şu an {who} kullanıyor"),
         (Kept::Window(_), false) => format!("{who} is using this window now"),
-        (Kept::Tab(_), _) => return (title, None),
+        (Kept::Tab(..), _) => return (title, None),
     };
     (title, Some(warning))
 }
@@ -859,7 +890,7 @@ fn appear(mtm: MainThreadMarker, title: &str, of: Option<&(Kept, String)>) {
         if let Some(button) = pill.button {
             buttons.push([x + button, y + 10.0, x + width - 10.0, y + 46.0]);
         }
-        if matches!(kept, Some(Kept::Window(_) | Kept::Tab(_))) {
+        if matches!(kept, Some(Kept::Window(_) | Kept::Tab(..))) {
             places.push([x, y, x + width, y + HEIGHT]);
         }
         panel.orderFrontRegardless();
@@ -931,10 +962,12 @@ pub mod tests {
         /// How often this thread has told of a picture.
         pub static TOLD: Cell<u32> = const { Cell::new(0) };
     }
+    use crate::chrome::channel::{tab_number, tests::Place};
     use objc2_core_foundation::CFRetained;
     use objc2_core_graphics::{
         CGEvent, CGEventField, CGEventType, CGMouseButton, CGScrollEventUnit,
     };
+    use serde_json::json;
     #[test]
     fn only_the_window_of_the_work_and_its_dialogs_are_kept() {
         let claim = Claim {
@@ -975,7 +1008,8 @@ pub mod tests {
         *guard(&STOPPED) = None;
     }
     fn tab() -> Option<Kept> {
-        Some(Kept::Tab("https://shop.example".into()))
+        // No tab has this number.
+        Some(Kept::Tab("https://shop.example".into(), 0))
     }
     fn document() -> Option<Kept> {
         Some(Kept::Window(Claim {
@@ -1034,6 +1068,28 @@ pub mod tests {
         for kind in click {
             assert!(!is_held_back(&mouse_at(kind, 15.0, 25.0)));
         }
+    }
+    #[test]
+    fn a_click_on_the_sign_shows_the_tab() {
+        // No other test can stop meanwhile.
+        let place = Place::new();
+        let mut chrome = place.chrome();
+        let number = tab_number(&chrome.channel, 7);
+        let tab = || Some(Kept::Tab("https://shop.example".into(), number));
+        let click = |x| is_held_back(&mouse_at(CGEventType::LeftMouseDown, x, 25.0));
+        keep([None, tab()]);
+        assert!(!click(300.0));
+        assert!(chrome.hears_nothing());
+        assert!(click(5.0));
+        for cmd in ["activate", "show"] {
+            let command = chrome.command();
+            assert_eq!((&command["cmd"], &command["tab"]), (&json!(cmd), &json!(7)));
+        }
+        // Then the sign is for the window.
+        keep([document(), tab()]);
+        assert!(click(5.0));
+        assert!(chrome.hears_nothing());
+        release();
     }
     #[test]
     fn a_question_keeps_the_tab_and_the_sign() {

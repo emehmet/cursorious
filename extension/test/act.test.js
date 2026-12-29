@@ -22,7 +22,7 @@ test('aim tells what a press would reach', async () => {
   assert.equal(place, 'L1:main 7:5');
   assert.deepEqual(point, [50, 40]);
   assert.deepEqual(told, {
-    page: SITE, site: SITE, under: null, role: 'Button', name: 'Save', text: 'Save',
+    page: SITE, site: SITE, under: null, role: 'Button', name: 'Save', text: 'Save', row: null,
     around: [['Link', 'More'], ['Link', 'Read more'], ['Label', ''], ['Label', 'City']],
     submits: true, search: false, secret: false, secret_form: false, editable: false, canvas: false,
     href: 'https://b.example/', download: false, action: null, disabled: false, opens: null, takes: 'text',
@@ -314,15 +314,30 @@ test('what was aimed at is named without secrets', async () => {
   const secrets = ['hunter22secret'];
   const show = 'Copy hunter22secret';
   Object.assign(page, { secrets, name: show, around: [['link', show]] });
-  Object.assign(page.facts, { text: show, around: [show], labels: [false], href: 'https://a.example/?q=hunter22secret', action: null });
+  Object.assign(page.facts, { text: show, row: `Of ${secrets[0]}`, around: [show], labels: [false], href: 'https://a.example/?q=hunter22secret', action: null });
   const { ok } = await aim();
   const named = () => ask('named', { tab: 7, aim: ok.token });
   assert.deepEqual(await named(), { ok: {
-    name: 'Copy [hidden]', text: 'Copy [hidden]', around: [['Link', 'Copy [hidden]']], href: 'https://a.example/?q=[hidden]', action: null,
+    name: 'Copy [hidden]', text: 'Copy [hidden]', row: 'Of [hidden]', around: [['Link', 'Copy [hidden]']], href: 'https://a.example/?q=[hidden]', action: null,
   } });
   page.secrets = null;
   assert.deepEqual(await named(), { ok: {} }, 'it cannot be found out');
   assert.deepEqual(await ask('named', { tab: 7, aim: ok.token + 1 }), { error: 'changed' });
+});
+
+test('the row has to stay the same only once the user was asked about it', async () => {
+  await open();
+  page.facts.row = 'Report 45 %';
+  const aimed = async () => (await aim()).ok;
+  const press = token => ask('press', { tab: 7, aim: token, count: 1 });
+  const first = await aimed();
+  assert.equal(first.row, 'Report 45 %');
+  page.facts.row = 'Report 46 %';
+  assert.deepEqual(await press(first.token), { ok: { sure: true } }, 'nobody was asked');
+  const { token } = await aimed();
+  await ask('named', { tab: 7, aim: token });
+  page.facts.row = 'Letter';
+  assert.deepEqual(await press(token), { error: 'changed' });
 });
 
 test('a key that the page sends elsewhere is not told as typed', async () => {

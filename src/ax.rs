@@ -763,6 +763,10 @@ pub struct Window {
     pub frames: Vec<String>,
     /// A question of the page is open, which is not read. Only in Chrome.
     pub asks: bool,
+    /// A PDF has not described all of itself yet. Only in Chrome.
+    pub unfinished: bool,
+    /// How many sheets a PDF has, and whether it was read only in part. Only in Chrome.
+    pub pdf: Option<(usize, bool)>,
     /// It shows a new tab, whose page is not read. Only in Chrome.
     pub new_tab: bool,
 }
@@ -1636,6 +1640,28 @@ pub fn glimpse(pid: i32, whole: bool) -> Option<Glimpse> {
     None
 }
 
+/// Waits until the window stands where it says. Measured: Chrome glides back after a
+/// glimpse for 0.25 s and tells the end of that at once, but the places in its page are
+/// those on the way.
+pub fn wait_for_rest(pid: i32) {
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        let (Some(number), Some(told)) = (window_number(pid), window_rect(pid)) else {
+            return;
+        };
+        let list = window_list(1 | 16, 0);
+        // One that is not on the screen does not move.
+        let Some(window) = list.iter().find(|w| w.number == i64::from(number)) else {
+            return;
+        };
+        let [x, y, ..] = window.bounds;
+        if (x - told.x).abs() < 0.5 && (y - told.y).abs() < 0.5 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
 /// Where a window is on the screen.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Place {
@@ -2268,7 +2294,22 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
     let mut visited = 0;
     let mut rows_left_out = 0;
     let mut complete = true;
-    while let Some((node, depth, parent, (tool, marks), at)) = queue.pop_front() {
+    // Something may not have been entered.
+    let mut is_cut = false;
+    // What of a PDF comes last: the small pictures of its sheets, as those of a long one
+    // would leave no room for the text, and the sheets before the one in view.
+    let mut later = VecDeque::new();
+    let (mut sheets, mut is_part) = (None::<window::Sheets>, false);
+    let mut is_split = false;
+    loop {
+        let (next, is_late) = match queue.pop_front() {
+            Some(next) => (next, false),
+            None => match later.pop_front() {
+                Some(next) => (next, true),
+                None => break,
+            },
+        };
+        let (node, depth, parent, (tool, marks), at) = next;
         if parent == "table" && cells.len() < 3000 {
             if let Some(at) = node.filled("AXTitle").and_then(|n| cell_address(&n)) {
                 let value = node.string("AXValue").unwrap_or_default();
@@ -2282,8 +2323,17 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         }
         visited += 1;
         if visited > 4000 || controls.len() >= 400 || started.elapsed() > limit {
+            is_cut = !is_late;
+            is_part |=
+                at == Within::Paper || queue.iter().chain(&later).any(|n| n.4 == Within::Paper);
             complete = false;
             break;
+        }
+        // Nothing more of the paper would be told.
+        if at == Within::Paper && texts.len() >= 500 {
+            is_part = true;
+            complete = false;
+            continue;
         }
         let role = node.string("AXRole").unwrap_or_default();
         let (node, at) = match &mut filter {
@@ -2338,12 +2388,36 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
                 false => (node.children(), 0),
             };
             rows_left_out += left_out;
-            queue.extend(
-                children
-                    .into_iter()
-                    .map(|c| (c, depth + 1, parent, (tool, marks), at)),
-            );
+            if at == Within::Paper && sheets.is_none() {
+                sheets = window::Sheets::of(&node.name(), &children);
+            }
+            let last = match &sheets {
+                Some(sheets) if at == Within::Paper && !is_split => {
+                    is_split = true;
+                    sheets.later()
+                }
+                _ => 0..0,
+            };
+            let children = children
+                .into_iter()
+                .map(|c| (c, depth + 1, parent, (tool, marks), at));
+            if at == Within::Viewer && role == "AXTabGroup" {
+                later.extend(children);
+            } else if at == Within::Paper {
+                // One sheet after the other, or a long PDF would have only sheets and no text.
+                let (late, now): (Vec<_>, Vec<_>) =
+                    children.enumerate().partition(|(i, _)| last.contains(i));
+                for (_, child) in now.into_iter().rev() {
+                    queue.push_front(child);
+                }
+                for (_, child) in late.into_iter().rev() {
+                    later.push_front(child);
+                }
+            } else {
+                queue.extend(children);
+            }
         } else {
+            is_cut = true;
             complete = false;
         }
         if texts.len() >= 500 || areas.len() >= 40 {
@@ -2402,6 +2476,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         }
     }
     let (mut frames, mut asks, mut new_tab) = (Vec::new(), false, false);
+    let mut unfinished = false;
     if let Some(filter) = filter {
         if let Some(problem) = filter.problem() {
             return Err(problem);
@@ -2414,6 +2489,7 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
             title = window::HIDDEN.into();
         }
         (asks, new_tab) = (filter.asks(), filter.new_tab);
+        unfinished = filter.is_unfinished(is_cut);
         frames.extend(filter.frames.into_iter().map(|(site, _)| site));
     }
     Ok(Window {
@@ -2430,6 +2506,9 @@ fn read_once(pid: i32, limit: Duration, mut filter: Option<Filter<Cf>>) -> Resul
         complete: complete && rows_left_out == 0,
         frames,
         asks,
+        unfinished,
+        // Chrome may not have described all of them yet.
+        pdf: sheets.map(|s| (s.total, is_part || s.count < s.total)),
         new_tab,
     })
 }

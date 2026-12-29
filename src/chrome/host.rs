@@ -1,7 +1,7 @@
 //! Tells Chrome which binary to start for our extension: one small file in a
 //! folder that Chrome reads.
 use super::{channel, EXTENSION_IDS, HOST};
-use crate::{consent, turkish};
+use crate::{consent, setup, turkish};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSArray, NSString, NSURL};
@@ -33,17 +33,7 @@ fn origins() -> Vec<String> {
 
 /// Lets our extension, and no other, start `binary`.
 fn connect(folder: &Path, binary: &Path) -> Result<(), String> {
-    // The path would be gone as soon as the disk image is ejected. macOS may
-    // also run a copy opened from there under a random path.
-    let translocated = binary.iter().any(|part| part == "AppTranslocation");
-    if binary.starts_with("/Volumes") || translocated {
-        return Err(if turkish() {
-            "Önce Cursorious’u Uygulamalar klasörüne taşı."
-        } else {
-            "Move Cursorious to the Applications folder first."
-        }
-        .into());
-    }
+    setup::stays(binary)?;
     let manifest: Value = json!({
         "name": HOST,
         "description": "Cursorious",

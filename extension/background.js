@@ -13,6 +13,7 @@ const commands = {
   release: ({ tab }) => tabs.release(tab),
   idle: ({ tab }) => tabs.idle(tab),
   activate: ({ tab }) => windows.activate(tab),
+  show: ({ tab }) => windows.show(tab),
   read,
   hide,
   shot,

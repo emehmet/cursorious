@@ -129,14 +129,14 @@ fn allow_all_question(turkish: bool) -> Texts {
     if turkish {
         (
             "Bundan sonra hiç sorulmasın mı?",
-            "Yapay zekâ izinli olan bütün uygulamaları, Chrome’daki bütün siteleri ve Chrome’da gösterilen bütün dosyaları okuyabilir; silme, gönderme ve ödeme düğmelerine de sormadan basabilir. Bütün ekranı kullanmadan önce yine sorulur. Terminal, parola yöneticileri ve Sistem Ayarları yine kapalı kalır. Esc’e iki kez basınca sorular geri gelir.",
+            "Yapay zekâ izinli olan bütün uygulamaları, Chrome’daki bütün siteleri ve Chrome’da gösterilen bütün dosyaları okuyabilir; silme, gönderme ve ödeme düğmelerine de sormadan basabilir. Bütün ekranı kullanmadan önce ve bir siteye anahtar ya da parola içerebilecek gizli bir dosya vermeden önce yine sorulur. Terminal, parola yöneticileri ve Sistem Ayarları yine kapalı kalır. Esc’e iki kez basınca sorular geri gelir.",
             "Sorma",
             "Vazgeç",
         )
     } else {
         (
             "Stop asking from now on?",
-            "The AI agent can read every available application, every site in Chrome and every file shown in Chrome, and press delete, send and pay buttons without asking. You are still asked before it uses the whole screen. Terminals, password managers and System Settings stay off limits. Pressing Esc twice brings the questions back.",
+            "The AI agent can read every available application, every site in Chrome and every file shown in Chrome, and press delete, send and pay buttons without asking. You are still asked before it uses the whole screen, and before a site gets a hidden file, which may hold keys or passwords. Terminals, password managers and System Settings stay off limits. Pressing Esc twice brings the questions back.",
             "Stop Asking",
             "Cancel",
         )
@@ -160,6 +160,10 @@ pub fn explain(
     is_over: &dyn Fn() -> bool,
 ) -> bool {
     let (other, ticket) = (other.unwrap_or_default(), stop::count());
+    // The window an agent works in stays with it, as this text lies beside that.
+    if crate::lock::screen().is_some() {
+        crate::lock::release_for_question();
+    }
     let limits = (READING, Duration::ZERO);
     show(header, message, other, ok, ticket, is_over, limits) == Some(true)
 }
@@ -189,6 +193,8 @@ pub fn answer(
     ticket: u64,
     is_over: &dyn Fn() -> bool,
 ) -> Option<bool> {
+    // Nobody could click the answer.
+    crate::lock::release_for_question();
     show(header, message, allow, deny, ticket, is_over, (WAIT, SOON))
 }
 
@@ -224,8 +230,6 @@ fn show(
     is_over: &dyn Fn() -> bool,
     (wait, soon): (Duration, Duration),
 ) -> Option<bool> {
-    // Nobody could click the answer.
-    crate::lock::release_for_question();
     let escapes = stop::escapes();
     let mut before = presence::Before::now();
     // The application may be showing a question of its own at the same time.
@@ -364,8 +368,8 @@ mod tests {
         for turkish in [true, false] {
             assert!(allow_all_question(turkish).1.contains("Chrome"));
             let screen = [
-                "still asked before it uses the whole screen",
-                "Bütün ekranı kullanmadan önce yine sorulur",
+                "still asked before it uses the whole screen, and before a site gets a hidden file",
+                "Bütün ekranı kullanmadan önce ve bir siteye anahtar ya da parola içerebilecek gizli bir dosya vermeden önce yine sorulur",
             ][usize::from(turkish)];
             assert!(allow_all_question(turkish).1.contains(screen));
             let question = sites_question(turkish).1;

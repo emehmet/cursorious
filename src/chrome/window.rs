@@ -746,9 +746,116 @@ impl<'a, N: Node> Filter<'a, N> {
         }
         texts
     }
+    /// A PDF has not described all of itself yet. Once everything was entered. Measured:
+    /// first its page only holds an empty group, then the viewer comes, and last the paper
+    /// with its sheets. All of that stops where it is while other windows cover this one.
+    /// `is_cut`: not everything was, so a paper may be missing here only.
+    pub fn is_unfinished(&self, is_cut: bool) -> bool {
+        let of = |place: Within| {
+            let read = self.read.iter().filter(move |(node, at)| {
+                at.enter(node.address().as_deref(), self.pages) == Some(place)
+            });
+            read.map(|(node, _)| node)
+        };
+        self.tops.iter().any(holds_nothing_yet)
+            || !is_cut && of(Within::Viewer).count() > of(Within::Paper).count()
+            || of(Within::Paper).any(|paper| !has_sheet(paper))
+    }
     /// No page at all, which is so for a moment while another one opens.
     pub fn is_empty(&self) -> bool {
         self.tops.is_empty() && !self.new_tab
+    }
+}
+/// Whether a page only has a place for something that fills it, such as the viewer of a
+/// PDF. Chrome gives groups that stay empty a subrole.
+fn holds_nothing_yet<N: Node>(page: &N) -> bool {
+    const NEAR: f64 = 2.0;
+    let Some(whole) = page.place() else {
+        return false;
+    };
+    let mut waits = false;
+    let mut queue = std::collections::VecDeque::from(page.inner());
+    for _ in 0..MOST {
+        let Some(node) = queue.pop_front() else {
+            return waits;
+        };
+        if node.role() != "AXGroup" || node.address().is_some() {
+            return false;
+        }
+        let inner = node.inner();
+        waits |= inner.is_empty()
+            && node.subrole().is_empty()
+            && node
+                .place()
+                .is_some_and(|p| (p.w - whole.w).abs() <= NEAR && (p.h - whole.h).abs() <= NEAR);
+        queue.extend(inner);
+    }
+    false
+}
+/// Whether something of the sheet in view of a PDF is there.
+fn has_sheet<N: Node>(paper: &N) -> bool {
+    let mut queue = std::collections::VecDeque::from([paper.clone()]);
+    for _ in 0..MOST {
+        let Some(node) = queue.pop_front() else {
+            return false;
+        };
+        let inner = node.inner();
+        if let Some(sheets) = Sheets::of(&node.name(), &inner) {
+            return match sheets.in_view {
+                // One that others follow has come to its end, and may be blank.
+                Some(i) => i + 1 < sheets.first + sheets.count || !inner[i].inner().is_empty(),
+                // It is one of those still to come.
+                None if sheets.count < sheets.total && paper.place().is_some() => false,
+                // The whole PDF is out of view, such as in a frame further down.
+                None => inner[sheets.first..][..sheets.count]
+                    .iter()
+                    .any(|n| !n.inner().is_empty()),
+            };
+        }
+        queue.extend(inner);
+    }
+    true
+}
+/// The sheets of a PDF, as far as Chrome has described them. Measured: it does so one after
+/// the other, between five and twenty in a second, so a long PDF takes a while.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sheets {
+    /// The place of the first one among what is beside it.
+    pub first: usize,
+    /// How many there are by now.
+    pub count: usize,
+    /// How many the PDF has.
+    pub total: usize,
+    /// The place of the first one that is to be seen.
+    pub in_view: Option<usize>,
+}
+impl Sheets {
+    /// With more than these not everything is read, so it begins with the one in view.
+    const FEW: usize = 10;
+    /// `name` and `inner`: of the group that may hold them. Its name has the number of all
+    /// in it, in every language.
+    pub fn of<N: Node>(name: &str, inner: &[N]) -> Option<Self> {
+        let is_sheet = |n: &N| n.role() == "AXGroup" && n.subrole() == "AXLandmarkRegion";
+        let first = inner.iter().position(is_sheet)?;
+        let count = inner[first..].iter().take_while(|n| is_sheet(n)).count();
+        let sheets = &inner[first..first + count];
+        // Measured: those above the view have a height of 1 and those below it none, and
+        // `place` gives nothing for either.
+        let is_seen = |n: &N| n.place().is_some();
+        let digits: String = name.chars().filter(char::is_ascii_digit).collect();
+        Some(Sheets {
+            first,
+            count,
+            total: digits.parse().unwrap_or(0).max(count),
+            in_view: sheets.iter().position(is_seen).map(|i| first + i),
+        })
+    }
+    /// Those before the one in view, if they are read last.
+    pub fn later(&self) -> std::ops::Range<usize> {
+        match self.in_view {
+            Some(seen) if self.total > Self::FEW => self.first..seen,
+            _ => 0..0,
+        }
     }
 }
 /// Whether a text of Chrome itself tells the title of a tab. Tabs add to it what
@@ -870,20 +977,37 @@ impl Sight {
 }
 /// Takes a picture if nothing in it belongs to a page that may not be used. That may
 /// change meanwhile, so everything is looked at once more behind it.
+///
+/// Measured: a few seconds after the last work in a tab the bar about the debugging glides
+/// away, and the page with it. So with a change all of this is done anew for a moment, and
+/// only a picture without one is given.
 pub fn picture<T>(
     pages: Pages,
     at: &dyn Fn((f64, f64)) -> Option<Element>,
     sight: impl Fn() -> Result<Sight, String>,
-    take: impl FnOnce(&[Rect]) -> Result<T, String>,
+    take: impl Fn(&[Rect]) -> Result<T, String>,
 ) -> Result<T, String> {
     const MOST: Duration = Duration::from_millis(1500);
-    let before = sight()?;
-    look_into(&before.closed, pages, at, Instant::now() + MOST)?;
-    let picture = take(&before.shown)?;
-    look_into(&before.closed, pages, at, Instant::now() + MOST)?;
-    match sight()? == before {
-        true => Ok(picture),
-        false => Err(CHANGED.into()),
+    const AGAIN: Duration = Duration::from_millis(1000);
+    let until = Instant::now() + AGAIN;
+    loop {
+        let before = sight()?;
+        let look = || look_into(&before.closed, pages, at, Instant::now() + MOST);
+        let picture = look().and_then(|()| {
+            let picture = take(&before.shown)?;
+            look().map(|()| picture)
+        });
+        let is_same = match (sight(), &picture) {
+            (Ok(now), _) => now == before,
+            // What was wrong first is told.
+            (Err(_), Err(_)) => true,
+            (Err(why), Ok(_)) => return Err(why),
+        };
+        match picture {
+            result if is_same => return result,
+            result if Instant::now() >= until => return result.and(Err(CHANGED.into())),
+            _ => sleep(Duration::from_millis(60)),
+        }
     }
 }
 
@@ -1053,6 +1177,10 @@ impl Picked {
             }
             _ => Picked::Unknown,
         }
+    }
+    /// The user is asked about these also with the questions switched off.
+    pub(super) fn needs_a_yes(&self) -> bool {
+        matches!(self, Picked::Files(files) if files.iter().any(File::may_be_hidden))
     }
 }
 
@@ -1315,7 +1443,8 @@ pub fn grant(allowed: &mut Allowed, ask: &Ask, app: &str, wish: &Wish) -> Result
             "The user did not allow this file. The window for files is still open.",
         ),
     };
-    if allowed.all || allowed.hears(|| ask(&header, &message, ticket, &|| false))? {
+    let is_hidden = matches!(wish, Wish::Choose(chosen, _) if chosen.needs_a_yes());
+    if (allowed.all && !is_hidden) || allowed.hears(|| ask(&header, &message, ticket, &|| false))? {
         return Ok(());
     }
     Err(refused.into())
@@ -2436,6 +2565,98 @@ mod tests {
     }
 
     #[test]
+    fn a_pdf_is_unfinished_until_a_sheet_is_there() {
+        let may = |a: Option<&str>| a == Some(PAPER);
+        let is_unfinished = |page: Fake| read(window(vec![page]), &may).1.is_unfinished(false);
+        let group = |inner| node("AXGroup", "", inner);
+        let of = |subrole, node| Fake { subrole, ..node };
+        let large = |node| at(22.0, 137.0, 900.0, 563.0, node);
+        let shown = |inner| large(page(PAPER, vec![large(group(inner))]));
+        let paper = |inner| Fake {
+            address: None,
+            ..page("", inner)
+        };
+        let viewer = |inner| {
+            page(
+                PDF_VIEWER,
+                vec![node("AXButton", "Zoom in", vec![]), group(inner)],
+            )
+        };
+        let away = |inner| of("AXLandmarkRegion", group(inner));
+        let sheet = |inner| at(327.0, 195.0, 578.0, 505.0, away(inner));
+        let text = || node("AXStaticText", "Invoice", vec![]);
+        // As measured, one after the other.
+        for (step, inner) in [
+            vec![large(group(vec![]))],
+            vec![viewer(vec![])],
+            vec![viewer(vec![paper(vec![text()])])],
+            vec![viewer(vec![paper(vec![
+                text(),
+                group(vec![sheet(vec![])]),
+            ])])],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(is_unfinished(shown(inner)), "{step}");
+        }
+        let cut = read(window(vec![shown(vec![viewer(vec![])])]), &may).1;
+        assert!(cut.is_unfinished(false) && !cut.is_unfinished(true));
+        let done = vec![paper(vec![text(), group(vec![sheet(vec![text()])])])];
+        assert!(!is_unfinished(shown(vec![viewer(done)])));
+        let with = |sheets| shown(vec![viewer(vec![paper(vec![group(sheets)])])]);
+        let of_300 = |sheets| paper(vec![node("AXGroup", "300 pages", sheets)]);
+        // The one in view has not come yet, or is blank.
+        let far = || of_300(vec![away(vec![text()]), away(vec![text()])]);
+        assert!(is_unfinished(shown(vec![viewer(vec![large(far())])])));
+        assert!(!is_unfinished(with(vec![
+            sheet(vec![]),
+            away(vec![text()])
+        ])));
+        // Out of view as a whole, no sheet has a place.
+        assert!(!is_unfinished(shown(vec![viewer(vec![far()])])));
+        assert!(!is_unfinished(with(vec![away(vec![text()])])));
+        assert!(is_unfinished(with(vec![group(vec![text()]), away(vec![])])));
+        // Other pages, also empty ones and those with an empty place.
+        for inner in [
+            vec![],
+            vec![text()],
+            vec![of("AXEmptyGroup", large(group(vec![])))],
+            vec![at(22.0, 137.0, 900.0, 20.0, group(vec![]))],
+            vec![large(group(vec![])), text()],
+            vec![page(SHOP, vec![])],
+        ] {
+            assert!(!is_unfinished(large(page(PAPER, inner))));
+        }
+        // Nothing is looked into that may not be used.
+        assert!(
+            !read(window(vec![shown(vec![large(group(vec![]))])]), &|_| false)
+                .1
+                .is_unfinished(false)
+        );
+    }
+
+    #[test]
+    fn a_long_pdf_is_read_from_the_sheet_in_view_on() {
+        let away = || Fake {
+            subrole: "AXLandmarkRegion",
+            ..node("AXGroup", "", vec![])
+        };
+        let seen = || at(327.0, 195.0, 578.0, 505.0, away());
+        let status = || node("AXGroup", "", vec![]);
+        let inner = vec![status(), away(), away(), seen(), away()];
+        let sheets = Sheets::of("PDF document containing 1,200 pages", &inner).unwrap();
+        assert_eq!((sheets.first, sheets.count, sheets.total), (1, 4, 1200));
+        assert_eq!((sheets.in_view, sheets.later()), (Some(3), 1..3));
+        // A short one keeps its order, and so does one whose sheet in view has not come yet.
+        let short = Sheets::of("4 sayfa", &inner).unwrap();
+        assert!(short.total == 4 && short.later().is_empty());
+        let far = Sheets::of("300", &[away()]).unwrap();
+        assert!(far.in_view.is_none() && far.later().is_empty());
+        assert!(Sheets::of("300", &[status()]).is_none());
+    }
+
+    #[test]
     fn a_pdf_is_used_where_its_page_is_allowed() {
         for address in [PAPER, SHOP] {
             let user = match File::of(address) {
@@ -3079,12 +3300,39 @@ mod tests {
     fn a_page_that_changes_during_a_picture_gives_none() {
         let (button, itself) = harmless();
         let turn = Cell::new(0);
-        let sight = || match turn.replace(turn.get() + 1) {
+        let changing = || match turn.replace(turn.get() + 1) % 2 {
             0 => sight(vec![button.clone()]),
             _ => sight(vec![]),
         };
-        let taken = picture(&only_shop, &|_| Some(itself.clone()), sight, |_| Ok(()));
+        let taken = picture(&only_shop, &|_| Some(itself.clone()), changing, |_| Ok(()));
         assert_eq!(taken.unwrap_err(), CHANGED);
+        // Measured: a bar of Chrome glides away. Only what comes behind that counts, also
+        // when a point meanwhile reaches something else.
+        for (at_first, before) in [(Some(itself.clone()), 1), (None, 0)] {
+            let (turn, taken) = (Cell::new(0), Cell::new(0));
+            let gliding = || match turn.replace(turn.get() + 1) {
+                0 => sight(vec![button.clone()]),
+                _ => sight(vec![node("AXStaticText", "Total", vec![])]),
+            };
+            let take = |_: &[Rect]| Ok(taken.replace(taken.get() + 1));
+            let result = picture(&only_shop, &|_| at_first.clone(), gliding, take);
+            assert_eq!(result, Ok(before));
+        }
+        // Nothing is done anew when `sight` refuses, as after the user has gone to another
+        // window or has stopped.
+        for (says, told) in [(Ok(()), CHANGED), (Err("Stopped".to_string()), "Stopped")] {
+            let (turn, taken) = (Cell::new(0), Cell::new(0));
+            let gone = || match turn.replace(turn.get() + 1) {
+                0 => sight(vec![button.clone()]),
+                _ => Err(CHANGED.to_string()),
+            };
+            let take = |_: &[Rect]| {
+                taken.set(taken.get() + 1);
+                says.clone()
+            };
+            let result = picture(&only_shop, &|_| Some(itself.clone()), gone, take);
+            assert_eq!((result.unwrap_err().as_str(), taken.get()), (told, 1));
+        }
     }
 
     #[test]
@@ -4796,6 +5044,8 @@ mod tests {
 
     const LETTER: &str = "file:///Users/ada/My%20files/letter.txt";
     const FOLDER: &str = "file:///Users/ada/My%20files/";
+    /// One that every Mac has, so it is known to be no link.
+    const PLAIN: &str = "file:///System/Library/CoreServices/SystemVersion.plist";
     fn files(addresses: &[&str]) -> Picked {
         Picked::of(&some(addresses))
     }
@@ -5078,12 +5328,30 @@ mod tests {
         assert!(user.asked().is_empty());
         drop(user);
         // "Allow everything" covers it.
+        choose(files(&[PLAIN]));
         let user = User::new(|| panic!("asked"));
         user.allowed.borrow_mut().all = true;
         user.with(&over(SHOP), &open_button(), |web| {
             assert_eq!(send(web, key("return")), Ok(()));
             assert_eq!(click(web, 1), Ok(1));
         });
+        drop(user);
+        // But not files that often hold keys, nor what may hold or be one.
+        for address in [
+            "file:///System/.key",
+            "file:///System/.ssh/id",
+            "file:///System/Applications/",
+            LETTER,
+        ] {
+            choose(files(&[PLAIN, address]));
+            let user = User::new(|| false);
+            user.allowed.borrow_mut().all = true;
+            user.with(&over(SHOP), &open_button(), |web| {
+                let error = send(web, key("return")).unwrap_err();
+                assert!(error.contains("did not allow"), "{address}: {error}");
+            });
+            assert_eq!(user.asked().len(), 1, "{address}");
+        }
     }
 
     #[test]

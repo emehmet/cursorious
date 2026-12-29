@@ -17,6 +17,8 @@ export const answers = {};
 export const alarms = [];
 /** What Chrome knows of a tab besides its id. */
 export const tabs = {};
+/** Of windows that are not `normal`, by their id. */
+export const windowStates = {};
 /** Tabs the debugger is attached to. */
 export const attached = new Set();
 /** Everything sent to the application since the last port was opened. */
@@ -128,6 +130,8 @@ globalThis.chrome = {
     WINDOW_ID_NONE: -1,
     ...events(['onCreated', 'onFocusChanged', 'onRemoved']),
     getLastFocused: async () => ({ id: WINDOW }),
+    get: async id => ({ id, state: windowStates[id] ?? 'normal' }),
+    update: (id, params) => note('windows.update', { id, ...params }),
     getAll: look('windows', () => [{ id: WINDOW, focused: true, tabs: [{ id: shown, active: true }] }]),
   },
 };

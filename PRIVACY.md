@@ -1,6 +1,6 @@
 # Privacy
 
-Last changed: December 24, 2026. This covers the Cursorious application for macOS and the
+Last changed: December 29, 2026. This covers the Cursorious application for macOS and the
 Cursorious extension for Google Chrome.
 
 **In short:** Cursorious has no server, no account, no advertising and no statistics about you. What
@@ -36,7 +36,8 @@ the files shown in Chrome without a question.
 
 When a page asks for a file and Chrome shows the window for choosing one, an agent that may use that
 site can look through your folders there and sees the names in them, not the contents. The page gets a file only after you
-have been asked with the names of the file and the site, unless "Allow everything, don't ask" is on.
+have been asked with the names of the file and the site, unless "Allow everything, don't ask" is on. Hidden
+files, which often hold keys, are asked about even then, as far as the name of the file is known.
 
 ## What is held back
 
@@ -49,9 +50,15 @@ These are safeguards with gaps, which the
 
 The application reads other applications through macOS Accessibility, and takes pictures of their
 windows if you allow it, in the same way: for your agent, after your yes. It opens no network
-connection of its own. On your Mac it keeps your settings, the notes you write under "Edit app
-notes…", and a small file that lets Chrome find it. Your approvals are kept in memory only and end
-when Cursorious quits or you stop it.
+connection of its own; the menu item with the version only opens a page in your browser.
+
+On your Mac it keeps your settings, the notes you write under "Edit app notes…", and a small file that
+lets Chrome find it. Your approvals are kept in memory only and end when Cursorious quits or you stop it.
+
+The list under "What the agent did…" is kept in memory only too: the last 200 calls with their time,
+the agent, the application or site, the names of what was pressed or filled in, the questions and your
+answers. What the agent typed is not listed, but a name or a question can contain it. It is not written to the disk, no agent can read it, and it is gone
+when Cursorious quits.
 
 ## No sale, no other use
 

@@ -6,7 +6,7 @@ mod events;
 use super::{
     channel::{self, Channel, Event, Failure},
     leaving::Stay,
-    page::{describe, Page},
+    page::{describe, names_a_row, Page},
     sites::{site_shown, web, Allowed, File, Leads, Site},
     window::Picked,
 };
@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -626,6 +627,26 @@ fn needs_front(step: &Step) -> bool {
     )
 }
 
+/// What nothing may come of. A text goes to places that cannot be read, such as a drawing,
+/// and whoever is told that nothing has changed types it again.
+fn is_press(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Press(_)
+            | Step::Click(_)
+            | Step::DoubleClick(_)
+            | Step::RightClick(_)
+            | Step::ShiftClick(_)
+            | Step::CmdClick(_)
+    )
+}
+fn only_presses(steps: &[Step]) -> bool {
+    let is_quiet =
+        |step: &Step| matches!(step, Step::Hover(_) | Step::WaitText(_) | Step::WaitMs(_));
+    steps.iter().any(is_press) && steps.iter().all(|step| is_press(step) || is_quiet(step))
+}
+const UNCHANGED: &str = "What can be read of the page is the same as before these steps. If they were meant to change something here, look for another way before you repeat them. What is only drawn or sent in the background does not show here.";
+
 /// Chrome would open another tab or window for it, in front of the user.
 const LEADS: &str = "This leads to another page, and with cmd or shift Chrome would open it in a new tab or window. Nothing was pressed. Press it, or open its address with \"tab\": \"new\".";
 /// The page has asked for them and has not got them yet.
@@ -670,6 +691,8 @@ struct Aimed {
     element: Element,
     opens: Option<String>,
     is_list: bool,
+    /// If it was found by its row: its `ref`, and what the row says.
+    row: Option<(String, String)>,
 }
 impl Aimed {
     fn stays_closed(&self) -> Result<(), String> {
@@ -691,13 +714,35 @@ struct Wanted {
     /// Of the frame it is in.
     site: String,
 }
+fn whole(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => path.into(),
+    }
+}
+/// Whether a row says what it said before. The pointer has come there meanwhile, and that
+/// often brings a few words more or takes some away. The extension cuts long ones.
+fn is_same_row(before: &str, now: &str) -> bool {
+    const CUT: usize = 50;
+    let words = |row: &str| -> Vec<String> {
+        let mut words: Vec<String> = row.split_whitespace().map(String::from).collect();
+        if row.chars().count() > CUT && words.len() > 1 {
+            words.pop();
+        }
+        words
+    };
+    let (before, now) = (words(before), words(now));
+    let is_part = |some: &[String], all: &[String]| {
+        let mut all = all.iter();
+        !some.is_empty() && some.iter().all(|word| all.any(|one| one == word))
+    };
+    is_part(&before, &now) || is_part(&now, &before)
+}
 /// Where a file really is. The page gets that one, and the user is asked about it.
 fn real_file(path: &str) -> Result<String, String> {
-    let whole = match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) => std::path::Path::new(&home).join(rest),
-        _ => path.into(),
-    };
-    let real = std::fs::canonicalize(whole).ok().filter(|p| p.is_file());
+    let real = std::fs::canonicalize(whole(path))
+        .ok()
+        .filter(|p| p.is_file());
     let real = real.and_then(|real| real.into_os_string().into_string().ok());
     real.ok_or_else(|| format!("There is no file {path} that can be given."))
 }
@@ -706,6 +751,7 @@ fn real_file(path: &str) -> Result<String, String> {
 struct Shown {
     name: Option<String>,
     text: Option<String>,
+    row: Option<String>,
     around: Option<Vec<(String, String)>>,
     href: Option<String>,
     action: Option<String>,
@@ -838,6 +884,12 @@ pub struct Run<'a> {
     /// An event could not be allowed, and that has ended the running request after
     /// it was sent.
     is_refused: bool,
+    /// An event has ended a command, as when the user has said no.
+    is_ended: bool,
+    /// Something was sent to the tab since `page` was read.
+    is_old: bool,
+    /// Where the next input has to go, as in `Aimed`.
+    in_row: Option<(String, String)>,
     /// Sites the user has said no to. Nobody is asked twice in a call.
     refused: HashSet<Site>,
     /// The sign on the screen, and what it says.
@@ -877,6 +929,9 @@ impl<'a> Run<'a> {
             is_going: false,
             has_acted: false,
             is_refused: false,
+            is_ended: false,
+            is_old: false,
+            in_row: None,
             refused: HashSet::new(),
             sign: None,
         };
@@ -915,9 +970,13 @@ impl<'a> Run<'a> {
         stop::keep_awake_unless_stopped(self.ticket);
         args["tab"] = json!(self.tab.chrome_tab);
         // Left behind by an event that has ended the last one.
-        self.handle_all()?;
+        self.handle_all().inspect_err(|_| self.is_ended = true)?;
         let (channel, ticket) = (self.tab.channel.clone(), self.ticket);
-        let mut on_event = |event| self.on_event(event);
+        let mut on_event = |event| {
+            let result = self.on_event(event);
+            self.is_ended |= result.is_err();
+            result
+        };
         let answer = channel.request(ticket, cmd, args, limit, &mut on_event);
         answer.map_err(|e| {
             self.is_refused &= !matches!(e, Failure::Unsent(_));
@@ -947,6 +1006,7 @@ impl<'a> Run<'a> {
             true => None,
             false => Some(lock::Hold::tab(
                 &site_shown(site),
+                self.tab.number,
                 &self.client,
                 self.is_last,
             )?),
@@ -1054,9 +1114,13 @@ impl<'a> Run<'a> {
 
         let mut sites = vec![page.to_string(), site.to_string()];
         sites.dedup();
-        let address = |path: &String| Url::from_file_path(path).ok().map(String::from);
-        let picked = Picked::of(&files.iter().map(address).collect::<Vec<_>>());
-        if !self.tab.allowed.all {
+        let address = |path: &Path| Url::from_file_path(path).ok().map(String::from);
+        let real: Vec<_> = files.iter().map(|path| address(path.as_ref())).collect();
+        let picked = Picked::of(&real);
+        // A hidden name may also be a link to one that is not.
+        let sent: Vec<_> = paths.iter().map(|path| address(&whole(path))).collect();
+        let is_hidden = picked.needs_a_yes() || Picked::of(&sent).needs_a_yes();
+        if !self.tab.allowed.all || is_hidden {
             self.is_there()?;
             let started = Instant::now();
             let questions = &mut self.questions;
@@ -1122,8 +1186,26 @@ impl<'a> Run<'a> {
     /// as it is once it has come to rest.
     pub fn steps(&mut self, steps: &[Step]) -> Result<Value, String> {
         let n = steps.len();
+        // The first name is looked for in the same reading.
+        (self.page, self.is_ended) = (None, false);
+        if only_presses(steps) {
+            let page = self.read();
+            self.sure()?;
+            match page {
+                Ok(page) => (self.page, self.is_old) = (Some(page), false),
+                // The user has said no to something meanwhile, for example.
+                Err(e) if self.is_ended => {
+                    return self.failed(format!("Step 1 of {n} failed: {e}"), self.has_acted);
+                }
+                Err(_) => {}
+            }
+        }
+        let before = self.page.clone();
+        self.sure()?;
         for (i, step) in steps.iter().enumerate() {
-            self.page = None;
+            if i > 0 {
+                self.page = None;
+            }
             let result = self.step(step);
             // Also when a stop came together with something else.
             self.sure()?;
@@ -1148,7 +1230,14 @@ impl<'a> Run<'a> {
             return Ok(result);
         }
         match self.settled() {
-            Ok(page) => self.told(&page),
+            Ok(page) => {
+                let mut result = self.told(&page)?;
+                let is_same = before.is_some_and(|before| page.says_the_same(&before));
+                if is_same && !page.loading && !page.busy && self.page_said().is_empty() {
+                    result["unchanged"] = json!(UNCHANGED);
+                }
+                Ok(result)
+            }
             Err(e) => {
                 self.sure()?;
                 let ran = match n {
@@ -1385,6 +1474,8 @@ impl<'a> Run<'a> {
             Some(Element {
                 name: named.name?,
                 text: named.text?,
+                // The one the agent has named, as `stays_in_row` looks for that.
+                row: aimed.row.clone().map(|(_, row)| row).or(named.row),
                 around: named.around?,
                 href: named.href,
                 action: named.action,
@@ -1439,6 +1530,7 @@ impl<'a> Run<'a> {
                     element,
                     opens: aim.opens,
                     is_list: aim.takes.as_deref() == Some("option"),
+                    row: None,
                 });
             }
         }
@@ -1471,20 +1563,38 @@ impl<'a> Run<'a> {
     }
     fn aim_once(&mut self, name: &str, fill: bool) -> Result<(String, Aimed), String> {
         let page = match self.page.take() {
-            Some(page) => page,
-            None => self.read()?,
+            // After an input another row may stand where this one was.
+            Some(page) if !(self.is_old && names_a_row(name)) => page,
+            _ => {
+                self.is_old = false;
+                self.read()?
+            }
         };
         let page = self.page.insert(page);
-        let item = match page.find(name) {
-            Err(_) if fill => page.find(&page.field(name))?,
+        let (item, by_row) = match page.find_by(name) {
+            Err(_) if fill => page.find_by(&page.field(name))?,
             found => found?,
         };
         if !item.enabled {
             return Err(disabled(name));
         }
         let role = item.role.clone();
+        let row = item.row.clone().filter(|_| by_row);
+        let row = row.map(|row| (item.r#ref.clone(), row));
         let query = json!({"ref": item.r#ref, "role": item.role, "name": item.name, "fill": fill});
-        Ok((role, self.aim(query)?))
+        let aimed = self.aim(query)?;
+        Ok((role, Aimed { row, ..aimed }))
+    }
+    /// Whether what was found by its row still stands in that one. Pages often keep their
+    /// elements and only write something else into them.
+    fn stays_in_row(&mut self, (node, row): &(String, String)) -> Result<(), String> {
+        let page = self.read()?;
+        let mut same = page.controls.iter().filter(|i| i.r#ref == *node);
+        let is_same = |now: &str| is_same_row(row, now);
+        match same.any(|i| i.row.as_deref().is_some_and(is_same)) {
+            true => Ok(()),
+            false => shown_as_changed(Err(CHANGED.into())),
+        }
     }
 
     fn press_named(&mut self, name: &str, count: u8) -> Result<(), String> {
@@ -1513,6 +1623,7 @@ impl<'a> Run<'a> {
             return Err(LEADS.into());
         }
         self.may(&aimed, &Act::Press)?;
+        self.in_row = aimed.row.clone();
         let answer = self.act("click", json!({"aim": aimed.token, "how": how}));
         let answer = answer.map_err(|e| match e.contains("Unknown command") {
             true => TOO_OLD.into(),
@@ -1531,13 +1642,23 @@ impl<'a> Run<'a> {
             _ => Act::Press,
         };
         self.may(aimed, &act)?;
+        self.in_row = aimed.row.clone();
         let answer = self.act("press", json!({"aim": aimed.token, "count": count}))?;
         has_arrived(&answer)
     }
     fn act(&mut self, cmd: &str, args: Value) -> Result<Value, String> {
         // What was aimed at is checked by the extension, also after a wait.
         self.give_way()?;
-        (self.has_acted, self.is_refused) = (true, false);
+        if let Some(row) = self.in_row.take() {
+            // The user may work in this tab meanwhile, and then all of it may have changed.
+            loop {
+                self.stays_in_row(&row)?;
+                if !self.give_way()? {
+                    break;
+                }
+            }
+        }
+        (self.has_acted, self.is_refused, self.is_old) = (true, false, true);
         let answer = shown_as_changed(self.request(cmd, args, ACT));
         self.tab.stay.has_input();
         answer.map_err(|e| match self.is_refused {
@@ -1564,6 +1685,7 @@ impl<'a> Run<'a> {
         }
         self.is_usable(&aimed)?;
         self.may(&aimed, &act)?;
+        self.in_row = aimed.row.clone();
         let answer = self.act("set", json!({"aim": aimed.token, "text": text}))?;
         if answer["sure"] == false {
             return Err(NOT_SURE.into());
@@ -1791,7 +1913,7 @@ pub mod tests {
                 page["frames"] = json!([{"site": "https://frame.example", "read": false}, {"site": "unknown", "read": false}]);
                 let controls = self.controls.iter().enumerate().map(|(i, c)| {
                     json!({
-                        "ref": format!("F:L:{i}"), "role": c["role"], "name": c["name"], "value": c["value"],
+                        "ref": format!("F:L:{i}"), "role": c["role"], "name": c["name"], "value": c["value"], "row": c["row"], "several": c["row"].is_string(),
                         "rect": [0.0, 0.0, 10.0, 10.0], "enabled": true, "secret": c["secret"],
                     })
                 });
@@ -3251,6 +3373,112 @@ pub mod tests {
     }
 
     #[test]
+    fn a_no_before_the_first_press_ends_the_call() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![control("Button", "Bold")]);
+        let mut client = worker(|_| false, &chrome);
+        let mut is_first = true;
+        let what = json!([{"press": "Bold"}]);
+        let error = run_steps(&mut client, &mut chrome, what, |browser, command| {
+            if command["cmd"] == "read" && std::mem::take(&mut is_first) {
+                browser.is_told(held(NEWS, false));
+            }
+            false
+        })
+        .unwrap_err();
+        assert!(error.starts_with("Step 1 of 1 failed: "), "{error}");
+        assert!(error.contains("did not allow https://news.example"));
+        assert!(!chrome.commands().contains(&"press"));
+    }
+
+    #[test]
+    fn a_row_may_say_more_while_the_pointer_is_there() {
+        for (before, now, is_same) in [
+            ("Buy milk", "Buy milk", true),
+            ("Buy milk", "Buy milk Edit Share", true),
+            ("Ada Lunch 12:30", "Ada Lunch", true),
+            ("Milk", "Bread", false),
+            ("Order 1", "Order 10", false),
+            ("Buy milk", "Buy bread", false),
+            ("Milk", "", false),
+        ] {
+            assert_eq!(is_same_row(before, now), is_same, "{before} {now}");
+        }
+        // What the pointer brings pushes the end of a long one out.
+        let long = "One two three four five six seven eight nine ten elev";
+        assert!(is_same_row(
+            long,
+            "One two three four five six seven eight nine ten eleven tw"
+        ));
+        assert!(!is_same_row(long, "Six seven eight nine ten"));
+    }
+
+    #[test]
+    fn a_press_goes_only_to_the_row_it_names() {
+        let place = Place::new();
+        let row = |name: &str, says: &str| {
+            let mut one = control("Button", name);
+            one["row"] = json!(says);
+            one
+        };
+        let pressed = |chrome: &Browser| -> Vec<u64> {
+            let all = chrome.heard.iter().filter(|c| c["cmd"] == "press");
+            all.map(|c| c["aim"].as_u64().unwrap() - 100).collect()
+        };
+        // The page keeps its elements and only writes the next row into them.
+        let list = || vec![row("Done", "A"), row("Done", "B"), row("Done", "C")];
+        let mut chrome = page_of(&place, list());
+        let mut client = worker(|_| true, &chrome);
+        let what = json!([{"press": ["Done (in \"A\")", "Done (in \"B\")"]}]);
+        run_steps(&mut client, &mut chrome, what, |browser, command| {
+            if command["cmd"] == "press" && browser.controls.len() == 3 {
+                browser.controls = vec![row("Done", "B"), row("Done", "C")];
+            }
+            false
+        })
+        .unwrap();
+        assert_eq!(pressed(&chrome), [0, 0]);
+
+        // It is another one by the time it was aimed at, or the user was asked.
+        for (name, cmd) in [("Done", "aim"), ("Delete", "named")] {
+            let mut chrome = page_of(&place, vec![row(name, "A"), row(name, "B")]);
+            let mut client = worker(|_| true, &chrome);
+            let what = json!([{"press": format!("{name} (in \"A\")")}]);
+            let error = run_steps(&mut client, &mut chrome, what, |browser, command| {
+                if command["cmd"] == cmd {
+                    let answer = match cmd {
+                        "aim" => browser.aim(command),
+                        // Read in another way, this one can say something else.
+                        _ => row(name, "Of the whole list"),
+                    };
+                    browser.fake.answer(command, answer);
+                    browser.controls[0]["row"] = json!("Z");
+                }
+                command["cmd"] == cmd
+            })
+            .unwrap_err();
+            assert!(error.contains("changed meanwhile"), "{error}");
+            assert!(pressed(&chrome).is_empty());
+            if name == "Delete" {
+                assert!(client.user.asked[0].contains("(in the row “A”)"));
+            }
+        }
+        // Without a row nothing more is read.
+        let mut chrome = page_of(&place, vec![control("Button", "Bold")]);
+        let mut client = worker(|_| true, &chrome);
+        run_steps(
+            &mut client,
+            &mut chrome,
+            json!([{"press": "Bold"}]),
+            |_, _| false,
+        )
+        .unwrap();
+        let commands = chrome.commands();
+        let at = commands.iter().position(|c| *c == "press").unwrap();
+        assert_eq!(commands[..at].iter().filter(|c| **c == "read").count(), 1);
+    }
+
+    #[test]
     fn a_site_is_refused_once_and_the_page_is_not_read_again() {
         let place = Place::new();
         for in_step in [true, false] {
@@ -3573,6 +3801,28 @@ pub mod tests {
                 run_steps(&mut client, &mut chrome, what, wanted(several, OWN)).unwrap_err();
             assert!(error.contains(says), "{error}");
         }
+        // With the questions switched off only one that may hold keys is asked about.
+        std::fs::write(folder.join(".env"), "").unwrap();
+        std::os::unix::fs::symlink(".env", folder.join("plain.txt")).unwrap();
+        std::os::unix::fs::symlink("a.txt", folder.join(".netrc")).unwrap();
+        for (name, asked, is_given) in [
+            ("a.txt", 0, true),
+            (".env", 1, false),
+            ("plain.txt", 1, false),
+            (".netrc", 1, false),
+        ] {
+            chrome.heard.clear();
+            let mut client = worker(|_| false, &chrome);
+            client.allowed.all = true;
+            let result = run_steps(&mut client, &mut chrome, what(&[name]), wanted(false, OWN));
+            assert_eq!(
+                (client.user.asked.len(), result.is_ok()),
+                (asked, is_given),
+                "{name}"
+            );
+            assert_eq!(given(&chrome).len(), usize::from(is_given), "{name}");
+        }
+        chrome.heard.clear();
         // Without a wish of the page there is nothing to give it to.
         let error =
             run_steps(&mut client, &mut chrome, what(&["a.txt"]), |_, _| false).unwrap_err();
@@ -4094,6 +4344,64 @@ pub mod tests {
         .unwrap();
         let time = started.elapsed();
         assert!(time > Duration::from_millis(2500) && time < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn presses_that_change_nothing_are_told() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![control("Button", "Bold")]);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        let mut unchanged = |what: Value, change: fn(&mut Value, bool)| {
+            let mut is_pressed = false;
+            let page = run_steps(&mut client, &mut chrome, what, |browser, command| {
+                is_pressed |= ["press", "scroll"].contains(&command["cmd"].as_str().unwrap());
+                let is_read = command["cmd"] == "read";
+                if is_read {
+                    let mut page = browser.read(command);
+                    change(&mut page, is_pressed);
+                    browser.fake.answer(command, page);
+                }
+                is_read
+            });
+            page.unwrap()["unchanged"].is_string()
+        };
+        let press = || json!([{"press": "Bold"}]);
+        assert!(unchanged(press(), |_, _| {}));
+        assert!(unchanged(
+            json!([{"click": [0, 0]}, {"wait_ms": 1}]),
+            |_, _| {}
+        ));
+        // It has only been scrolled to.
+        let moved = |page: &mut Value, is_pressed: bool| {
+            page["controls"][0]["rect"][1] = json!(if is_pressed { 0.0 } else { 900.0 });
+        };
+        assert!(unchanged(press(), moved));
+        for change in [
+            |page: &mut Value, is_pressed: bool| {
+                page["controls"][0]["value"] = json!(["off", "on"][usize::from(is_pressed)])
+            },
+            |page: &mut Value, is_pressed: bool| {
+                page["title"] = json!(["Cart", "Paid"][usize::from(is_pressed)])
+            },
+            // The same page once more.
+            |page: &mut Value, is_pressed: bool| {
+                page["controls"][0]["ref"] = json!(["F:L:0", "F:M:0"][usize::from(is_pressed)])
+            },
+            // Nobody can tell.
+            |page: &mut Value, _: bool| page["controls"][0]["secret"] = json!(true),
+            |page: &mut Value, _: bool| page["left_out"] = json!(1),
+            |page: &mut Value, _: bool| page["busy"] = json!(true),
+        ] {
+            assert!(!unchanged(press(), change));
+        }
+        // What was typed may only be drawn, and nobody should type it again.
+        for what in [
+            json!([{"press": "Bold"}, {"key": "escape"}]),
+            json!([{"scroll": [1, 1, 5]}]),
+            json!([{"wait_ms": 1}]),
+        ] {
+            assert!(!unchanged(what, |_, _| {}));
+        }
     }
 
     #[test]

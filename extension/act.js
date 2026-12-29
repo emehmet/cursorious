@@ -74,14 +74,16 @@ export async function aim({ tab, sites, stop, id, cmd, ...query }) {
  * `read` would hide. Empty if it cannot be found out what is secret.
  */
 export async function named({ tab, aim: number }) {
-  const { token, sites } = aimedAt(tab, number);
+  const aim = aimedAt(tab, number);
+  const { token, sites } = aim;
+  aim.isTold = true;
   const known = await hiding(tab, sites, PATIENT);
   if (!known) return {};
   const hide = text => (typeof text === 'string' ? known.hide(text, text.length) : text);
   try {
-    const { name, text, around, href, action } = token;
+    const { name, text, row, around, href, action } = token;
     return {
-      name: hide(name), text: hide(text), around: around?.map(([role, what]) => [role, hide(what)]), href: hide(href), action: hide(action),
+      name: hide(name), text: hide(text), row: hide(row), around: around?.map(([role, what]) => [role, hide(what)]), href: hide(href), action: hide(action),
     };
   } catch {
     // Too much to look through.
@@ -91,6 +93,11 @@ export async function named({ tab, aim: number }) {
 
 /** Every part, so that nobody can say yes to one thing and get another. */
 const isSame = (one, other) => JSON.stringify(one) === JSON.stringify(other);
+/**
+ * The row an element stands in may count or show a progress, so it only has to stay the
+ * same once the user was asked about it.
+ */
+const isSameBut = isTold => (one, other) => isSame(...[one, other].map(it => (isTold ? it : { ...it, row: null })));
 /** While something is typed a list of suggestions may open, and the name may count. */
 const isSameField = (one, other) =>
   ['document', 'frame', 'node', 'page', 'site', 'secret', 'editable', 'canvas'].every(key => one[key] === other[key]);
@@ -143,7 +150,7 @@ async function pressed(tab, number, count, stop, { button, down, modifiers }) {
       }
       return isRight;
     });
-    sure = await again(tab, stop, aim, 'press', isSame, click).catch(error => {
+    sure = await again(tab, stop, aim, 'press', isSameBut(aim.isTold), click).catch(error => {
       check(stop);
       throw clickCount > 1 ? new Told(TWICE) : error;
     });
@@ -153,7 +160,7 @@ async function pressed(tab, number, count, stop, { button, down, modifiers }) {
 
 export async function key({ tab, aim: number, key: combo, stop }) {
   const params = keyOf(combo);
-  const sure = await again(tab, stop, aimedAt(tab, number), 'key', isSame, found => strike(tab, stop, found, params));
+  const sure = await again(tab, stop, aimedAt(tab, number), 'key', isSameBut(false), found => strike(tab, stop, found, params));
   return { sure };
 }
 const strike = (tab, stop, { frame, input }, params) =>
@@ -210,7 +217,7 @@ const put = (tab, stop, token, text) =>
 export async function set({ tab, aim: number, text, stop }) {
   if (typeof text !== 'string') throw new Error('The text is missing.');
   const { query, token, sites } = aimedAt(tab, number);
-  const { held, ...answer } = await again(tab, stop, { query, token }, null, isSame, async found => {
+  const { held, ...answer } = await again(tab, stop, { query, token }, null, isSameBut(false), async found => {
     const { frame, hit, takes, element, call } = found;
     check(stop);
     if (takes === 'option') {

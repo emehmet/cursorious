@@ -221,6 +221,8 @@ pub struct Element {
     /// What is written in it. Never what somebody has typed, so it is empty for
     /// fields, contenteditable among them.
     pub text: String,
+    /// The beginning of what is written in the row of a list or a table around it.
+    pub row: Option<String>,
     /// Buttons, links and labels around it: role and name.
     pub around: Vec<(String, String)>,
     pub site: String,
@@ -252,6 +254,7 @@ impl Default for Element {
             role: String::new(),
             name: UNREAD.into(),
             text: UNREAD.into(),
+            row: None,
             around: vec![(String::new(), UNREAD.into())],
             site: String::new(),
             submits: true,
@@ -534,7 +537,12 @@ impl Element {
         };
         let returns = by.is_return() && self.is_field();
         let (verb, tail) = by.words(returns);
+        // Only a press is asked about once. For more the question has to stay the same.
+        let row = self.row.as_deref().filter(|_| by.is_press()).map(brief);
+        let row = row.filter(|row| !row.is_empty());
         let ask = |what: &str, notes: &[String]| {
+            let row = row.iter().map(|row| format!("in the row “{row}”"));
+            let notes: Vec<String> = row.chain(notes.iter().cloned()).collect();
             let notes = match notes.is_empty() {
                 true => String::new(),
                 false => format!(" ({})", notes.join(", ")),
@@ -1272,7 +1280,7 @@ mod tests {
     /// As the extension reports it. Everything else is plain, unless given.
     fn whole(given: Value) -> Value {
         let mut whole = json!({
-            "role": "Button", "name": "", "text": "", "around": [], "site": SITE,
+            "role": "Button", "name": "", "text": "", "row": null, "around": [], "site": SITE,
             "submits": false, "search": false, "secret": false, "secret_form": false,
             "editable": false, "canvas": false, "href": null, "download": false,
             "action": null,
@@ -1864,7 +1872,8 @@ mod tests {
             ),
         ] {
             let whole = whole(given);
-            for key in whole.as_object().unwrap().keys() {
+            // The row is only for the question.
+            for key in whole.as_object().unwrap().keys().filter(|k| *k != "row") {
                 let mut part = whole.clone();
                 part.as_object_mut().unwrap().remove(key);
                 let part: Element = serde_json::from_value(part).unwrap();
@@ -1983,6 +1992,17 @@ mod tests {
                 Press,
                 "press “De lete” on https://example.com",
             ),
+            (
+                json!({"name": "Sil", "text": "Sil", "row": "Buy\nmilk”"}),
+                Press,
+                "press “Sil” on https://example.com (in the row “Buy milk'”)",
+            ),
+            (
+                json!({"name": "Sil", "text": "Sil", "row": "Buy milk", "submits": true}),
+                PressTwice,
+                "press “Sil” on https://example.com twice (in the row “Buy milk”)",
+            ),
+            (json!({"name": "Bold", "text": "Bold", "row": "Sil"}), Press, ""),
             (
                 button(""),
                 Press,

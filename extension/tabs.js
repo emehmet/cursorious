@@ -89,8 +89,8 @@ const newState = tab => ({
   offs: null,
   /** The page is about to leave in a way that only Chrome can ask about. */
   isLeaving: false,
-  /** What was secret in the document `page` when it was last looked at, see `hide` in read.js. */
-  memory: { page: null, frames: new Map() },
+  /** What was secret in the document `page` when it was last looked at, see `hide` in read.js, and `common` as in `tellRows`. */
+  memory: { page: null, frames: new Map(), common: new Set() },
   /** What the guards have said of pages that are left, by frame: `asks` and `at`. */
   reports: new Map(),
   /** Called with the next report. */

@@ -10,6 +10,7 @@ mod cursor;
 mod direct;
 mod guard;
 mod hands;
+mod history;
 mod image;
 mod keys;
 mod launch;
@@ -20,6 +21,7 @@ mod owners;
 mod policy;
 mod presence;
 mod server;
+mod setup;
 mod show;
 mod stop;
 mod tap;
@@ -77,6 +79,18 @@ define_class!(
         #[unsafe(method(editNotes:))]
         fn edit_notes(&self, _sender: Option<&AnyObject>) {
             std::thread::spawn(notes::edit);
+        }
+        #[unsafe(method(showHistory:))]
+        fn show_history(&self, _sender: Option<&AnyObject>) {
+            history::show(self.mtm());
+        }
+        #[unsafe(method(copySetup:))]
+        fn copy_setup(&self, _sender: Option<&AnyObject>) {
+            setup::copy();
+        }
+        #[unsafe(method(openReleases:))]
+        fn open_releases(&self, _sender: Option<&AnyObject>) {
+            setup::open_releases();
         }
         /// Called for each item right before the menu opens.
         #[unsafe(method(validateMenuItem:))]
@@ -226,6 +240,16 @@ fn main() {
     let notes_item = item(notes_title, sel!(editNotes:));
     unsafe { notes_item.setTarget(Some(&target)) };
     menu.addItem(&notes_item);
+    let history_item = item(history::title(turkish()), sel!(showHistory:));
+    unsafe { history_item.setTarget(Some(&target)) };
+    menu.addItem(&history_item);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let setup_item = item(setup::title(turkish()), sel!(copySetup:));
+    unsafe { setup_item.setTarget(Some(&target)) };
+    menu.addItem(&setup_item);
+    let version_item = item(&setup::version_title(turkish()), sel!(openReleases:));
+    unsafe { version_item.setTarget(Some(&target)) };
+    menu.addItem(&version_item);
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&item(quit_title, sel!(terminate:)));
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(-1.0);

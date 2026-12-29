@@ -11,7 +11,7 @@ use crate::{
     consent, direct,
     guard::{self, Guard},
     hands::{self, Need, Step},
-    image, launch, lock, notes, policy, show, stop, turkish,
+    history, image, launch, lock, notes, policy, show, stop, turkish,
 };
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
@@ -63,6 +63,8 @@ pub struct Told {
     screen: Arc<std::sync::Mutex<Option<Yes>>>,
     /// What it may do in Chrome.
     pub allowed: Arc<std::sync::Mutex<Allowed>>,
+    /// The call that runs, in the list for the user.
+    call: std::sync::Mutex<Option<u64>>,
 }
 impl Told {
     pub fn client(&self) -> String {
@@ -168,7 +170,7 @@ fn tools() -> Value {
         {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, named areas, the filled cells of a LibreOffice sheet, the address of a web page, and the menus of the menu bar. Fast, takes no screenshot and does not bring the window forward. An application that describes nothing, such as GnuCash, is read with text recognition instead; every text then comes with its position. The application has to be running.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":look_tab,"positions":positions,"image":image}},
          "annotations":{"readOnlyHint":true}},
-        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. In Chrome's window for files rows_left_out counts the rows that are not in view: press or double_click such a file by its exact name, which scrolls to it, or use scroll. Add #2 to a name for the second control with that name. One without a name is given as look shows it, here and in fill: \"[TextField]\" or \"[PopUpButton]#2\"; such a number can change when controls come or go.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button and checks the result. A TextArea also takes \\n, which presses no Return here. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. So do {\"right_click\":\"notes.txt\"}, which opens the menu of what is there and needs the window in front, {\"cmd_click\":\"b.txt\"}, which chooses one more, and {\"shift_click\":\"c.txt\"}, which chooses all up to there. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move, drag_to, pressing a pop-up button and some other steps need the window in front. Just send them: Cursorious asks the user itself when it comes to such a step, and then goes on there. If the user says no, the steps before it have run; do not send it again unless they tell you to.",
+        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. unchanged in it means that the window or page reads as it did before; something may still have been drawn or sent in the background. still_loading means that a page in a tab is not done yet. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. In Chrome's window for files rows_left_out counts the rows that are not in view: press or double_click such a file by its exact name, which scrolls to it, or use scroll. Add #2 to a name for the second control with that name. In a tab, controls with the same name are given with the text of their row, such as Delete (in \"Buy milk\"): send that whole name. One without a name is given as look shows it, here and in fill: \"[TextField]\" or \"[PopUpButton]#2\"; such a number can change when controls come or go.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button and checks the result. A TextArea also takes \\n, which presses no Return here. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. So do {\"right_click\":\"notes.txt\"}, which opens the menu of what is there and needs the window in front, {\"cmd_click\":\"b.txt\"}, which chooses one more, and {\"shift_click\":\"c.txt\"}, which chooses all up to there. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move, drag_to, pressing a pop-up button and some other steps need the window in front. Just send them: Cursorious asks the user itself when it comes to such a step, and then goes on there. If the user says no, the steps before it have run; do not send it again unless they tell you to.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":do_tab,"url":url,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the window to the front from the first step on and use the real pointer and keyboard. This reserves the whole screen, so Cursorious asks the user itself, also when they have switched its other questions off. Usually leave it out, as a step that needs the front asks for it. Only to reach a window on another desktop, or when an answer names it."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The user then has the window, the tab or the screen back at once. Without it that takes 8 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
     ]})
 }
@@ -304,10 +306,14 @@ fn show_question(header: &str, message: &str, ticket: u64, is_over: &dyn Fn() ->
     #[cfg(debug_assertions)]
     if let Some(file) = answers() {
         let question = format!("{header}\n{message}");
-        return answer_from(&file, &question, ticket, is_over);
+        let is_yes = answer_from(&file, &question, ticket, is_over);
+        history::asked(header, message, Some(is_yes));
+        return is_yes;
     }
     let (allow, deny) = buttons();
-    consent::ask(header, message, allow, deny, ticket, is_over)
+    let answer = consent::answer(header, message, allow, deny, ticket, is_over);
+    history::asked(header, message, answer);
+    answer == Some(true)
 }
 fn buttons() -> (&'static str, &'static str) {
     if turkish() {
@@ -425,7 +431,9 @@ async fn ask_about_sites(ticket: u64) -> Result<(), String> {
     let work = move || {
         let (allow, deny) = buttons();
         consent::ask_about_sites(|header, message| {
-            consent::answer(header, message, allow, deny, ticket, &|| false)
+            let answer = consent::answer(header, message, allow, deny, ticket, &|| false);
+            history::asked(header, message, answer);
+            answer
         })
     };
     let answer = tokio::task::spawn_blocking(work).await;
@@ -531,6 +539,7 @@ const URL_NEEDS_NEW: &str = "\"url\" works only together with \"tab\": \"new\"."
 
 async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Value, String> {
     let invalid = |e: serde_json::Error| format!("Invalid arguments: {e}");
+    let sent = args.clone();
     let mut target = None;
     let (app, window, open, steps, positions, with_image, front, last) = match name {
         "look" => {
@@ -594,6 +603,8 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         .apps
         .try_lock()
         .map_err(|_| "Another call is still running.")?;
+    let id = history::begin(&told.client(), &sent);
+    *told.call.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
     // Tests use no window, and also run while the screen is locked.
     if !cfg!(test) && answers().is_none() && ax::screen_locked() {
         return Err(
@@ -834,7 +845,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                 hold_screen()
             };
             let mut result = match steps {
-                None => hands::look(pid, positions, Instant::now(), pages),
+                None => hands::look(pid, positions, Instant::now(), ticket, pages),
                 Some(steps) => {
                     let web = pages.map(|pages| (pages, &asks as window::Asks, text_focused));
                     hands::run(pid, &steps, positions, (front, &go_front), receivers, ticket, web)
@@ -878,7 +889,13 @@ async fn answer(state: &State, told: &Told, line: &str) -> Option<Value> {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
-            match call(state, told, &name, req["params"]["arguments"].clone()).await {
+            let result = call(state, told, &name, req["params"]["arguments"].clone()).await;
+            // What was refused before it began is not in the list.
+            let id = told.call.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(id) = id {
+                history::end(id, &result);
+            }
+            match result {
                 Ok(mut v) => {
                     let picture = v.as_object_mut().and_then(|o| o.remove("image"));
                     let mut content = vec![json!({"type":"text","text":v.to_string()})];
@@ -1088,6 +1105,38 @@ mod tests {
             answer(&state, &told, "nonsense").await.unwrap()["error"]["code"],
             -32700
         );
+    }
+
+    #[tokio::test]
+    async fn only_calls_that_begin_are_in_the_list_for_the_user() {
+        let (state, told) = (State::default(), Told::default());
+        told.name.set("Lister".into()).unwrap();
+        let call = |app: &str, more: Value| {
+            let mut args = json!({"app": app});
+            args.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"look","arguments":args}}).to_string()
+        };
+        answer(&state, &told, &call("No Such Application 4712", json!({}))).await;
+        answer(
+            &state,
+            &told,
+            &call("No Such Application 4713", json!({"wrong": 1})),
+        )
+        .await;
+        let list = history::text();
+        let (_, one) = list
+            .split_once("  Lister  No Such Application 4712\n")
+            .unwrap();
+        // Another test may stop it.
+        let end = one.lines().nth(1).unwrap();
+        let running = ["    = still running", "    = sürüyor"];
+        assert!(
+            end.starts_with("    = ") && !running.contains(&end),
+            "{one}"
+        );
+        assert!(!list.contains("4713"));
     }
 
     /// A user who is told what is asked, and one client.

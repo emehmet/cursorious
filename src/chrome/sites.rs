@@ -105,6 +105,18 @@ impl File {
     pub(super) fn holds(&self, other: &File) -> bool {
         self != other && self.is_folder() && other.path.starts_with(&self.path)
     }
+    /// Keys and passwords are often kept where a name begins with a dot, such as in .ssh
+    /// or .env. What is in a folder, or where a link leads, may not be known.
+    pub(super) fn may_be_hidden(&self) -> bool {
+        let has_dot = |path: &str| path.split('/').any(|part| part.starts_with('.'));
+        self.is_folder()
+            || has_dot(&self.path)
+            || match &self.target {
+                None => false,
+                Some(Leads::Path(path)) => has_dot(path),
+                Some(Leads::Unknown) => true,
+            }
+    }
     /// The folder it is in, its name, and whether it is a folder itself.
     pub fn parts(&self) -> (&str, &str, bool) {
         let path = self.path.trim_end_matches('/');

@@ -108,6 +108,17 @@ export default async t => {
     const made = await reads();
     ok('a PDF that a site has made counts as that site', !made.asked.length && made.result.url?.startsWith(`blob:${site}/`) && made.all.includes('Invoice 4711'), made);
 
+    // Out of view none of its sheets has a place, and nothing more of it comes.
+    await show(`${site}/user.html`);
+    await page(user, `void (document.body.innerHTML = '<p>around<div id="above"></div><iframe src="/paper.pdf" style="width:800px;height:500px"></iframe>')`);
+    const framed = await reads();
+    ok('a PDF in a frame is read', framed.all.includes('Invoice 4711') && !framed.result.note, framed);
+    await page(user, `void (above.style.height = '3000px')`);
+    await sleep(700);
+    await look();
+    const below = await look();
+    ok('and is not waited for once it is out of view', below.all.includes('Invoice 4711') && !below.result.note, below);
+
     for (const url of [VIEWER, `${VIEWER}?${file('paper.pdf')}`, `view-source:${file('one.html')}`, 'chrome://version/']) {
       await devtools('Page.navigate', { url }, session);
       await sleep(700);

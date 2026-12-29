@@ -109,6 +109,93 @@ test('what a control already says is no text of its own', () => {
   assert.deepEqual([names(controls).slice(0, 2), names(texts), names(areas)], [['Next', 'Country'], ['Sil', 'Details', 'Price'], ['Main menu']]);
 });
 
+test('of several with the same name each tells its row', () => {
+  let id = 0;
+  const nodes = [];
+  const make = (role, name, more, ...children) => {
+    nodes.push({ id: ++id, bounds: [0, 0, 9, 9] });
+    return [role, name, id, more ?? {}, children];
+  };
+  const words = name => make('StaticText', name);
+  const button = name => make('button', name, null, words(name));
+  const item = (...children) => make('listitem', '', null, ...children);
+  const rows = (...roots) => short(nodes, tree(...roots)).controls.map(c => [c.name || c.role, c.several ? c.row : c.row && [c.row]]);
+  assert.deepEqual(rows(
+    item(words('Buy milk'), button('Edit'), button('Delete')),
+    item(make('link', 'Call Ada', null, words('Call Ada')), button('Edit'), button('delete')),
+    // Only a row around it says something.
+    item(words('Garden'), make('list', '', null, item(button('Delete')))),
+    button('Delete'), button('Save'),
+  ), [
+    ['Edit', 'Buy milk'], ['Delete', 'Buy milk'], ['Call Ada', undefined], ['Edit', 'Call Ada'], ['delete', 'Call Ada'],
+    ['Delete', 'Garden'], ['Delete', undefined], ['Save', undefined],
+  ]);
+  // One without a name goes by its role, and what a field holds says nothing of the row.
+  const box = checked => make('checkbox', '', { checked });
+  assert.deepEqual(rows(
+    make('row', '', null, box('true'), make('cell', 'Ada', null, words('Ada')), make('textbox', 'Seats', { value: '4' }, words('4'))),
+    make('row', '', null, box('false'), make('cell', 'Eva', null, words('Eva')), make('textbox', 'Seats', { value: '9' }, words('9'))),
+  ), [['CheckBox', 'Ada'], ['Seats', 'Ada'], ['CheckBox', 'Eva'], ['Seats', 'Eva']]);
+  // The same link twice in one row is what it is about, but not one that stands in every row.
+  const shirt = name => item(make('link', name, null, words(name)), make('link', name, null, words(name)), words('$20'), make('link', 'More', null, words('More')), button('Add'));
+  assert.deepEqual(rows(shirt('Blue'), shirt('Red')).filter(([name]) => name === 'Add'), [['Add', 'Blue $20'], ['Add', 'Red $20']]);
+  // A button can be what a row is about, but only without another text.
+  assert.deepEqual(rows(item(button('Buy milk'), button('Delete')), item(words('Eggs'), button('Undo'), button('Delete'))).filter(([name]) => name === 'Delete'),
+    [['Delete', 'Buy milk'], ['Delete', 'Eggs']]);
+});
+
+test('only what stands in most rows of a list is left out', () => {
+  let id = 0;
+  const nodes = [];
+  const make = (role, name, ...children) => {
+    nodes.push({ id: ++id });
+    return [role, name, id, {}, children];
+  };
+  const link = name => make('link', name, make('StaticText', name));
+  const row = (role, ...children) => make(role, '', ...children, make('button', 'Delete'));
+  const { controls } = short(nodes, tree(
+    make('navigation', '', make('listitem', '', link('Apollo')), make('listitem', '', link('Gemini'))),
+    make('table', '', ...['Apollo', 'Gemini'].map(name => row('row', link(name), link('Open')))),
+    // Two of five are by the same person.
+    make('feed', '', ...['Ada', 'Ada', 'Eva', 'Ben', 'Kim'].map((name, i) => row('article', link(name), make('StaticText', `No ${i}`), link('Share')))),
+  ));
+  assert.deepEqual(controls.filter(c => c.name === 'Delete').map(c => c.row), ['Apollo', 'Gemini', 'Ada No 0', 'Ada No 1', 'Eva No 2', 'Ben No 3', 'Kim No 4']);
+});
+
+test('the last row is called as before', () => {
+  const common = new Set();
+  const read = all => {
+    const nodes = [];
+    const list = all.map((name, i) => {
+      for (const n of [1, 2, 3, 4, 5, 6]) nodes.push({ id: 10 * i + n });
+      const link = (what, id) => ['link', what, id, {}, [['StaticText', what, id + 1]]];
+      return ['listitem', '', 10 * i + 1, {}, [['StaticText', name, 10 * i + 2], link('Edit', 10 * i + 3), link('Delete', 10 * i + 5)]];
+    });
+    const boxes = boxesOf(snapshot({ f: { nodes } }), 'f', PLACE, 1, new Set());
+    const { controls } = compact(new Map([['f', tree(...list)]]), new Map([['f', boxes]]), new Map([['f', VIEW]]), LIMITS, undefined, common);
+    return controls.map(c => [c.name, c.row, c.several]);
+  };
+  assert.deepEqual(read(['Milk', 'Bread']).at(-1), ['Delete', 'Bread', true]);
+  assert.deepEqual(read(['Bread']), [['Edit', 'Bread', undefined], ['Delete', 'Bread', undefined]]);
+});
+
+test('a row tells no secret and is not endless', () => {
+  const list = [];
+  const nodes = [{ id: 1, tag: 'INPUT', input: 'hunter22', attributes: { type: 'password' } }];
+  for (let id = 2; id < 1802; id += 3) {
+    nodes.push({ id }, { id: id + 1 }, { id: id + 2 });
+    list.push(['article', '', id, {}, [['StaticText', `Of hunter22 ${'long '.repeat(400)}`, id + 1], ['button', 'Delete', id + 2]]]);
+  }
+  const started = Date.now();
+  const { controls } = short(nodes, tree(...list));
+  assert.ok(Date.now() - started < 1500);
+  assert.equal(controls.length, 600);
+  assert.ok(!JSON.stringify(controls).includes('hunter22'));
+  const told = controls.map(c => c.row).filter(Boolean);
+  assert.match(told[0], /^Of \[hidden\] long/);
+  assert.ok(told.length > 50 && told.join('').length < 11_000 && told.every(row => row.length <= 60));
+});
+
 test('what is in view comes first', () => {
   const nodes = [[1, 2000], [2, 10], [3, -50], [4, 700]].map(([id, y]) => ({ id, bounds: [0, y, 10, 10] }));
   const ax = tree(...nodes.map(({ id }) => ['button', `b${id}`, id]), ...nodes.map(({ id }) => ['StaticText', `t${id}`, id]));
@@ -430,7 +517,7 @@ test('of a page that is not allowed only its address and title are given', async
   await open();
   assert.deepEqual(await read(B, C, 'null'), {
     title: `Shop ${SECRET}`, url: `${A}/page?q=${SECRET}`, size: [0, 0],
-    controls: [], texts: [], areas: [], frames: [{ site: A, read: false }], left_out: 0, loading: false,
+    controls: [], texts: [], areas: [], busy: false, frames: [{ site: A, read: false }], left_out: 0, loading: false,
   });
   assert.deepEqual([asked('Accessibility.getFullAXTree'), asked('DOMSnapshot.captureSnapshot')], [[], []]);
 });
