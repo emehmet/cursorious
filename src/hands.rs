@@ -485,6 +485,9 @@ fn describe(pid: i32, window: &Window, positions: bool, started: Instant) -> Val
     if window.rows_left_out > 0 {
         result["rows_left_out"] = json!(window.rows_left_out);
     }
+    if window.cut {
+        result["cut"] = json!("This window holds more than could be read in time, so something is missing here. Search or scroll in it, or make it show less.");
+    }
     if let Some(url) = &window.url {
         result["url"] = json!(clean(url, 2000));
     }
@@ -1136,8 +1139,89 @@ pub(crate) fn is_missing(error: &str) -> bool {
     error.starts_with("No control")
 }
 
-/// Where something with this name is: a control, a displayed text, an area, or
-/// an unnamed control that shows the name, as files in Finder do.
+/// What a name stands for in a window.
+enum Named<'a> {
+    Control(&'a Control),
+    /// By its place in the list.
+    Text(usize),
+    Area(usize),
+}
+
+/// Which is meant, counted through the files of a list and then the texts. `None` if no
+/// file has this name. The path of a chosen file ends with its name, which is no other
+/// thing, but a folder may also be at the side.
+fn file_or_text(
+    files: &[&str],
+    texts: &[&str],
+    in_path: impl Fn(usize) -> bool,
+    name: &str,
+) -> Option<Result<Result<usize, usize>, String>> {
+    let (wanted, plain) = (name.trim().to_lowercase(), |t: &str| {
+        t.trim().to_lowercase()
+    });
+    let is_meant = |t: &str| {
+        let rest = wanted.strip_prefix(&plain(t));
+        let is_number = |r: &str| {
+            r.strip_prefix('#')
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+        };
+        !t.trim().is_empty() && rest.is_some_and(|r| r.is_empty() || is_number(r))
+    };
+    if !files.iter().any(|f| is_meant(f)) {
+        return None;
+    }
+    let others = (0..texts.len()).filter(|i| is_meant(texts[*i]) && !in_path(*i));
+    let all: Vec<_> = (0..files.len()).map(Ok).chain(others.map(Err)).collect();
+    let names: Vec<&str> = all
+        .iter()
+        .map(|i| i.map_or_else(|t| texts[t], |f| files[f]))
+        .collect();
+    let found = pick_index(&names, name).map(|i| all[i]);
+    Some(found.map_err(|e| match is_missing(&e) {
+        true => e,
+        false => format!("{e} Those in the list of files come first."),
+    }))
+}
+
+/// What has this name: a control, a file in a list, a displayed text, an area, or an
+/// unnamed control that shows the name.
+fn find<'a>(window: &'a Window, name: &str) -> Result<Named<'a>, String> {
+    let meant = window.meant.as_deref().filter(|m| m.name == name);
+    if let Some(meant) = meant.filter(|m| m.is_still()) {
+        return Ok(Named::Control(&meant.control));
+    }
+    let error = match pick(&window.controls, name) {
+        Ok(control) => return Ok(Named::Control(control)),
+        Err(e) if !is_missing(&e) => return Err(e),
+        Err(e) => e,
+    };
+    let unnamed = window.controls.iter().filter(|c| c.name.is_empty());
+    let (files, unnamed): (Vec<&Control>, Vec<&Control>) = unnamed.partition(|c| c.is_file);
+    fn shown<'b>(list: &[&'b Control]) -> Vec<&'b str> {
+        let values = list.iter().map(|c| c.value.as_deref().unwrap_or_default());
+        values.collect()
+    }
+    fn names(list: &[(String, Option<Rect>)]) -> Vec<&str> {
+        list.iter().map(|(n, _)| n.as_str()).collect()
+    }
+    let texts = names(&window.texts);
+    if let Some(found) = file_or_text(&shown(&files), &texts, |i| window.is_in_path(i), name) {
+        return found.map(|i| i.map_or_else(Named::Text, |f| Named::Control(files[f])));
+    }
+    let found = pick_index(&texts, name).map(Named::Text);
+    let or = |found: Result<_, String>, next: &dyn Fn() -> Result<_, String>| match found {
+        Err(e) if is_missing(&e) => next(),
+        other => other,
+    };
+    let area = || pick_index(&names(&window.areas), name).map(Named::Area);
+    let value = || pick_index(&shown(&unnamed), name).map(|i| Named::Control(unnamed[i]));
+    or(or(found, &area), &value).map_err(|other| match is_missing(&other) {
+        true => error,
+        false => other,
+    })
+}
+
+/// Where something with this name is.
 fn locate(window: &Window, name: &str) -> Result<Rect, String> {
     if window.seen {
         return locate_seen(window, name);
@@ -1145,38 +1229,10 @@ fn locate(window: &Window, name: &str) -> Result<Rect, String> {
     if let Some(cell) = window.cells.iter().find(|c| c.name() == name) {
         return cell.rect().ok_or(format!("\"{name}\" has no position."));
     }
-    let found = match pick(&window.controls, name) {
-        Ok(control) => control.rect(),
-        Err(e) if !is_missing(&e) => return Err(e),
-        Err(e) => {
-            let named = |list: &[(String, Option<Rect>)]| {
-                let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
-                pick_index(&names, name).map(|i| list[i].1)
-            };
-            let shown = || {
-                let unnamed: Vec<&Control> = window
-                    .controls
-                    .iter()
-                    .filter(|c| c.name.is_empty())
-                    .collect();
-                let values: Vec<&str> = unnamed
-                    .iter()
-                    .map(|c| c.value.as_deref().unwrap_or_default())
-                    .collect();
-                pick_index(&values, name).map(|i| unnamed[i].rect())
-            };
-            let or = |found: Result<_, String>, next: &dyn Fn() -> Result<_, String>| match found {
-                Err(e) if is_missing(&e) => next(),
-                other => other,
-            };
-            or(or(named(&window.texts), &|| named(&window.areas)), &shown).map_err(|other| {
-                if is_missing(&other) {
-                    e
-                } else {
-                    other
-                }
-            })?
-        }
+    let found = match find(window, name)? {
+        Named::Control(control) => control.rect(),
+        Named::Text(i) => window.texts[i].1,
+        Named::Area(i) => window.areas[i].1,
     };
     let rect = found.ok_or_else(|| format!("\"{name}\" has no position."))?;
     let ((x, y), w) = (rect.center(), window.rect);
@@ -1199,19 +1255,73 @@ fn is_out_of_view(error: &str) -> bool {
 
 /// Asks the application to scroll to a control or a text.
 fn reveal(window: &Window, name: &str) -> bool {
-    if let Ok(control) = pick(&window.controls, name) {
-        return control.reveal();
+    match find(window, name) {
+        Ok(Named::Control(control)) => control.reveal(),
+        Ok(Named::Text(i)) => window.reveal_text(i),
+        _ => false,
     }
-    let texts: Vec<&str> = window.texts.iter().map(|(t, _)| t.as_str()).collect();
-    pick_index(&texts, name).is_ok_and(|i| window.reveal_text(i))
 }
 
 fn is_clipped(window: &Window, name: &str) -> bool {
-    if let Ok(control) = pick(&window.controls, name) {
-        return control.is_clipped();
+    match find(window, name) {
+        Ok(Named::Control(control)) => control.is_clipped(),
+        Ok(Named::Text(i)) => window.is_text_clipped(i),
+        _ => false,
     }
-    let texts: Vec<&str> = window.texts.iter().map(|(t, _)| t.as_str()).collect();
-    pick_index(&texts, name).is_ok_and(|i| window.is_text_clipped(i))
+}
+
+/// A text that is waited for. A link is told only by its name, which is a displayed text.
+/// Any other control counts once it has come, as a button Done may have been there all along.
+pub(crate) struct Awaited {
+    wanted: String,
+    /// Those that were there before the step that may bring it.
+    earlier: HashSet<String>,
+    /// The control that has it in its name, but was there before.
+    other: Option<String>,
+}
+/// Controls by role and name, to know them again.
+pub(crate) fn labels<'a>(controls: impl Iterator<Item = (&'a str, &'a str)>) -> HashSet<String> {
+    controls.map(label_of).collect()
+}
+fn label_of((role, name): (&str, &str)) -> String {
+    format!("{name} [{role}]")
+}
+impl Awaited {
+    pub fn new(text: &str, earlier: HashSet<String>) -> Self {
+        Awaited {
+            wanted: text.to_lowercase(),
+            earlier,
+            other: None,
+        }
+    }
+    /// `controls`: role and name.
+    pub fn is_in<'a>(
+        &mut self,
+        mut texts: impl Iterator<Item = &'a str>,
+        controls: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> bool {
+        let has_it = |text: &str| text.to_lowercase().contains(&self.wanted);
+        if texts.any(has_it) {
+            return true;
+        }
+        let with_it: Vec<_> = controls.filter(|(_, name)| has_it(name)).collect();
+        let is_new = |c: &(&str, &str)| c.0 == "Link" || !self.earlier.contains(&label_of(*c));
+        let found = with_it.iter().any(is_new);
+        self.other = with_it.first().map(|c| label_of(*c));
+        found
+    }
+    pub fn missed(&self, text: &str) -> String {
+        let other = self.other.as_ref().map(|c| {
+            format!(
+                " A control that was there before has it in its name: {}.",
+                shorten(c)
+            )
+        });
+        format!(
+            "\"{text}\" did not appear within 5 seconds.{}",
+            other.unwrap_or_default()
+        )
+    }
 }
 
 /// The recognized text that follows on the same line, if it is close.
@@ -1390,6 +1500,10 @@ struct Hands<'a> {
     number: Option<u32>,
     /// The texts of the picture that the client has seen, and where the window was then.
     pictured: Option<(Rect, Texts)>,
+    /// What a name in this step was found to stand for in a long list.
+    meant: RefCell<Option<Rc<ax::Meant>>>,
+    /// The controls before the last step that may have changed them, see `Awaited`.
+    earlier: HashSet<String>,
     /// The stop counter this call started with.
     ticket: u64,
     patience: &'a Patience,
@@ -1517,7 +1631,9 @@ impl<'a> Hands<'a> {
         self.web.as_ref().map(|web| web.pages)
     }
     fn read_window(&self) -> Result<Window, String> {
-        ax::read_window(self.pid, READ_LIMIT, self.pages())
+        let mut window = ax::read_window(self.pid, READ_LIMIT, self.pages())?;
+        window.meant = self.meant.borrow().clone();
+        Ok(window)
     }
     fn settled(&self) -> Result<Window, String> {
         settled(self.pid, self.pages(), self.patience)
@@ -2271,13 +2387,23 @@ impl<'a> Hands<'a> {
             Some(_) => self.not_shared()?,
         }
         let _cover = behind.as_ref().map(|_| Cover::over(self.pid));
-        let mut item = ax::menu_item(self.pid, path, self.web.is_some())?;
+        let find = || ax::menu_item(self.pid, path, self.web.is_some());
         let mut _active = None;
+        let mut item = match (find(), &behind) {
+            (Err(e), Some(target)) if ax::is_menu_told(&e) => {
+                let (item, active) = self.menu_behind(target, e, find)?;
+                _active = active;
+                item
+            }
+            (found, _) => found?,
+        };
         if let Some(target) = behind {
             // An item acts on the window with the keyboard, and many are only
             // available while the application is active. Measured: for about a second
             // after the last step one is still called available that does nothing.
-            _active = self.hold_keys(&target)?;
+            if _active.is_none() {
+                _active = self.hold_keys(&target)?;
+            }
             item = ax::menu_item(self.pid, path, self.web.is_some())?;
             // Many applications update their menus only a second after that.
             let until = Instant::now() + ms(1500);
@@ -2294,6 +2420,43 @@ impl<'a> Hands<'a> {
             Press::Unsupported(_) => Err(format!("\"{}\" cannot be chosen.", path.join(" > "))),
             // An item that opens a dialog often answers only once it is closed.
             Press::Done | Press::Unclear(_) => Ok(()),
+        }
+    }
+
+    /// The same for a window behind, when what the menu holds would be told. Until that
+    /// window has the keyboard the menu may still be about another one: measured in the
+    /// Finder, it named the file chosen there and called everything disabled.
+    fn menu_behind(
+        &self,
+        target: &Target,
+        told: String,
+        find: impl Fn() -> Result<Control, String>,
+    ) -> Result<(Control, Option<Active>), String> {
+        if ax::has_keys(self.pid) && direct::in_front(self.pid) {
+            return Err(told);
+        }
+        let Ok(active) = self.hold_keys(target) else {
+            self.check()?;
+            return Err(told);
+        };
+        // One in which all can be used is hardly about a window that is not active.
+        let longest = if told.contains("(disabled)") {
+            1200
+        } else {
+            300
+        };
+        let until = Instant::now() + ms(longest);
+        let mut last = told.clone();
+        loop {
+            self.pause(ms(60))?;
+            let now = match find() {
+                Ok(item) => return Ok((item, active)),
+                Err(e) => e,
+            };
+            if now == last && now != told || Instant::now() > until {
+                return Err(now);
+            }
+            last = now;
         }
     }
 
@@ -2918,25 +3081,102 @@ impl<'a> Hands<'a> {
             }
             return Ok(());
         }
-        while matches!(locate(window, name), Err(e) if is_missing(&e)) {
+        /// So long another step may still be bringing it up, before a long list is
+        /// looked through.
+        const SOON: Duration = Duration::from_millis(150);
+        let started = Instant::now();
+        let mut until = started + ms(700);
+        let (mut is_fresh, mut looked) = (false, false);
+        loop {
+            let is_missing = matches!(locate(window, name), Err(e) if is_missing(&e));
+            let is_unsure = |hands: &Self| !looked && hands.may_be_out_of_view(window, name);
+            if !is_missing && !is_unsure(self) {
+                return Ok(());
+            }
             self.check()?;
-            if Instant::now() > until {
-                break;
+            let may_look = !is_missing || is_fresh && started.elapsed() > SOON;
+            // Nothing in a list can be meant while a menu is open.
+            if window.rows_left_out > 0 && !looked && may_look && !ax::has_popup(self.pid) {
+                looked = true;
+                if self.look_through(window, name)? {
+                    return Ok(());
+                }
+                until = Instant::now() + ms(200);
+            } else if !is_missing || Instant::now() > until {
+                return Ok(());
             }
             sleep(ms(40));
-            if window.rows_left_out > 0 {
-                match ax::far_row(self.pid, name) {
-                    Ok(show) => {
-                        self.check()?;
-                        show();
-                    }
-                    Err(e) if !is_missing(&e) => return Err(e),
-                    Err(_) => {}
-                }
-            }
             *window = self.read_window()?;
+            is_fresh = true;
         }
-        Ok(())
+    }
+
+    /// Whether a file in a long list may be meant that is not in view, although something
+    /// in view has this name: the path of the chosen file, a folder at the side, or a
+    /// namesake in another folder.
+    fn may_be_out_of_view(&self, window: &Window, name: &str) -> bool {
+        // In a panel of Chrome the files themselves are texts.
+        if window.rows_left_out == 0 || self.web.is_some() {
+            return false;
+        }
+        match find(window, name) {
+            Ok(Named::Control(c)) if window.meant.as_ref().is_some_and(|m| m.name == name) => {
+                c.rect().is_none()
+            }
+            Ok(Named::Control(c)) => c.is_file && window.may_repeat(),
+            Ok(Named::Text(_) | Named::Area(_)) => true,
+            Err(e) if is_missing(&e) => false,
+            // Several things have it. The numbers have to count the files too.
+            Err(_) => {
+                let files = window.controls.iter().filter(|c| c.is_file);
+                let files: Vec<&str> = files.filter_map(|c| c.value.as_deref()).collect();
+                file_or_text(&files, &[], |_| false, name).is_none() || window.may_repeat()
+            }
+        }
+    }
+
+    /// Looks for a file among all rows, scrolls to it and notes that it is meant. False if
+    /// none has this name.
+    fn look_through(&self, window: &mut Window, name: &str) -> Result<bool, String> {
+        // Then the first one is the only one.
+        let is_unique = self.web.is_none() && !window.may_repeat();
+        let wanted = name.trim().to_lowercase();
+        let (mut files, is_all) = ax::files(self.pid, |file| {
+            self.check()?;
+            Ok(is_unique && file.trim().to_lowercase() == wanted)
+        })?;
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        let texts: Vec<&str> = match self.web {
+            Some(_) => vec![],
+            None => window.texts.iter().map(|(t, _)| t.as_str()).collect(),
+        };
+        let found = file_or_text(&names, &texts, |i| window.is_in_path(i), name);
+        // What is not a file is in view and can be used all the same.
+        let is_other = || matches!(find(window, name), Ok(Named::Text(_) | Named::Area(_)));
+        if !is_all && (!is_unique || found.is_none()) && !is_other() {
+            return Err(format!("This list is too long to look through all of it for \"{name}\". Search for it in the window, or scroll until it is in view and use the point where it is."));
+        }
+        let meant = match found {
+            None => return Ok(false),
+            Some(Err(e)) if is_missing(&e) => return Ok(false),
+            Some(Err(e)) => return Err(e),
+            Some(Ok(Err(text))) => window.text_control(text).map(|control| ax::Meant {
+                name: name.into(),
+                file: None,
+                control,
+            }),
+            Some(Ok(Ok(file))) => {
+                let file = files.swap_remove(file);
+                if !file.is_in_view() {
+                    file.show();
+                    self.wait_for(|| file.is_in_view())?;
+                }
+                Some(file.meant(name))
+            }
+        };
+        *self.meant.borrow_mut() = meant.map(Rc::new);
+        *window = self.read_window()?;
+        Ok(true)
     }
 
     /// Where it is, after scrolling there if necessary.
@@ -3007,6 +3247,38 @@ impl<'a> Hands<'a> {
                 Ok(self.visible(window, name)?.center())
             }
         }
+    }
+
+    /// The points of a drag. Scrolling to one name may take another one away.
+    fn path(&self, window: &mut Window, places: &[Place]) -> Result<Vec<(f64, f64)>, String> {
+        for _ in 0..2 {
+            let mut points = Vec::new();
+            let mut named: Vec<(usize, Control)> = Vec::new();
+            for (i, place) in places.iter().enumerate() {
+                points.push(self.place(window, place)?);
+                let Place::Name(name) = place else { continue };
+                if window.seen {
+                    continue;
+                }
+                let element = match find(window, name) {
+                    Ok(Named::Control(c)) => Some(c.again()),
+                    Ok(Named::Text(t)) => window.text_control(t),
+                    _ => None,
+                };
+                named.extend(element.map(|e| (i, e)));
+            }
+            let is_there = |(i, control): &(usize, Control)| {
+                let (x, y): (f64, f64) = points[*i];
+                let now = control.rect().map(|r| r.center());
+                now.is_some_and(|(a, b)| (a - x).abs() < 2.0 && (b - y).abs() < 2.0)
+            };
+            if named.iter().all(is_there) {
+                return Ok(points);
+            }
+            // The places may also be older than the last step.
+            *window = self.reread(window)?;
+        }
+        Err("These are too far apart in a list that scrolls: with one in view the other is not. Nothing was dragged. Make both visible at once, for example with a search, a larger window or another window.".into())
     }
 
     /// Drags a list item to just above or below another one.
@@ -3143,9 +3415,12 @@ impl<'a> Hands<'a> {
 
     fn key(&mut self, combo: &str) -> Result<(), String> {
         let keys = keys::parse(combo)?;
-        if !keys.contains(&keys::Named::Escape) {
+        let closes = keys.contains(&keys::Named::Escape);
+        if !closes {
             self.no_menu()?;
         }
+        // Read before, as a menu takes a moment to fade away.
+        let has_popup = closes && ax::has_popup(self.pid);
         let pressed = Pressed::of_keys(&keys);
         self.panel_keys()?;
         if let Some(target) = self.behind()? {
@@ -3153,9 +3428,23 @@ impl<'a> Hands<'a> {
             let mut held = Some(self.hold(&target)?);
             self.hold_for(&target, &mut held, pressed)?;
             self.sent = true;
-            return target.stroke(code, flags);
+            target.stroke(code, flags)?;
+        } else {
+            self.strike(keys, Some(pressed))?;
         }
-        self.strike(keys, Some(pressed))
+        if has_popup {
+            self.wait_for(|| !ax::has_popup(self.pid))?;
+            // Measured: the Finder describes a menu for half a second after that.
+            let until = Instant::now() + ms(800);
+            let has_items = |w: Window| w.controls.iter().any(|c| c.role == "MenuItem");
+            while !is_chromium(self.pid)
+                && Instant::now() < until
+                && self.read_window().is_ok_and(has_items)
+            {
+                self.pause(ms(40))?;
+            }
+        }
+        Ok(())
     }
     /// A key on the real keyboard. `pressed`: it has to be decided about.
     fn strike(&mut self, keys: Vec<keys::Named>, pressed: Option<Pressed>) -> Result<(), String> {
@@ -3311,7 +3600,7 @@ impl<'a> Hands<'a> {
 
     fn wait_text(&mut self, window: &mut Window, text: &str) -> Result<(), String> {
         let until = Instant::now() + Duration::from_secs(5);
-        let wanted = text.to_lowercase();
+        let mut awaited = Awaited::new(text, self.earlier.clone());
         loop {
             self.check()?;
             let read = self.place_window(window);
@@ -3326,15 +3615,15 @@ impl<'a> Hands<'a> {
             if self.web.is_none() {
                 recognize(self.pid, window, false);
             }
-            if window
-                .texts
-                .iter()
-                .any(|(t, _)| t.to_lowercase().contains(&wanted))
-            {
+            let files = window.controls.iter().filter(|c| c.is_file);
+            let files = files.filter_map(|c| c.value.as_deref());
+            let texts = window.texts.iter().map(|(t, _)| t.as_str());
+            let controls = window.controls.iter().map(|c| (c.role, c.name.as_str()));
+            if awaited.is_in(texts.chain(files), controls) {
                 return Ok(());
             }
             if Instant::now() > until {
-                return Err(format!("\"{text}\" did not appear within 5 seconds."));
+                return Err(awaited.missed(text));
             }
             sleep(ms(60));
         }
@@ -3378,14 +3667,10 @@ impl<'a> Hands<'a> {
             Step::CmdClick(place) => self.click_place(window, place, 1, With::Command),
             Step::Menu(path) => self.menu(path),
             Step::Drag(points) => {
-                let path = |hands: &Self, window: &mut Window| {
-                    let path = points.iter().map(|p| hands.place(window, p));
-                    path.collect::<Result<Vec<_>, _>>()
-                };
-                let mut found = path(self, window)?;
+                let mut found = self.path(window, points)?;
                 if !self.real.get() {
                     self.needs_front(window, Need::Drag)?;
-                    found = path(self, window)?;
+                    found = self.path(window, points)?;
                 }
                 self.drag(&found, self.pid)
             }
@@ -3484,6 +3769,8 @@ pub fn run(
         number: ax::window_number(pid),
         // Points are taken from the picture the client has seen.
         pictured: window.seen.then(|| (window.rect, window.texts.clone())),
+        meant: RefCell::default(),
+        earlier: HashSet::new(),
         ticket,
         patience,
         real,
@@ -3551,6 +3838,11 @@ pub fn run(
             Ok(())
         };
         hands.sent = false;
+        hands.meant.take();
+        window.meant = None;
+        if i == 0 || !passive(step) {
+            hands.earlier = labels(window.controls.iter().map(|c| (c.role, &*c.name)));
+        }
         // What opens from now on may be the work of this step.
         if !real.get() && !passive(step) {
             owners::step(pid);
@@ -3640,7 +3932,7 @@ pub fn run(
                 && steps.iter().any(acts)
                 && before == (window.title.clone(), contents(&window))
             {
-                result["unchanged"] = json!("The window shows the same as before these steps. If they were meant to change something here, it needs another way, for example a command in one of the menus.");
+                result["unchanged"] = json!("The window shows the same as before these steps. If they were meant to change something here, it needs another way, for example a command in one of the menus. Something may still have been copied, drawn or sent in the background, so check that before you repeat them.");
             }
             if !real.get() && is_chromium(pid) && ax::is_covered(pid) {
                 result["note"] = json!("Other windows cover this one completely, so its page may show old content here although the steps have reached it. Ask the user to let a part of the window show before you repeat a step.");
@@ -3660,6 +3952,41 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_file_in_a_list_comes_before_the_path_that_ends_with_it() {
+        let (files, texts) = (["a.txt", "Music"], ["Music", "Home", "a.txt"]);
+        let which = |name| file_or_text(&files, &texts, |i| i == 2, name);
+        assert_eq!(which("A.txt"), Some(Ok(Ok(0))));
+        assert_eq!(which("Home"), None);
+        // A folder may also be at the side.
+        let error = which("Music").unwrap().unwrap_err();
+        assert!(error.contains("Use \"Music#1\" to \"Music#2\". Those in the list"));
+        assert_eq!(which("Music#1"), Some(Ok(Ok(1))));
+        assert_eq!(which("music#2"), Some(Ok(Err(0))));
+        assert!(is_missing(&which("Music#3").unwrap().unwrap_err()));
+        // Such a number may also belong to a name.
+        let of_name = file_or_text(&["Take #2"], &["Take"], |_| false, "Take #2");
+        assert_eq!(of_name, Some(Ok(Ok(0))));
+    }
+    #[test]
+    fn a_control_is_waited_for_unless_it_was_there_all_along() {
+        let none = || std::iter::empty::<&str>();
+        let button = [("Button", "Done")];
+        let mut awaited = Awaited::new("done", labels(button.into_iter()));
+        assert!(!awaited.is_in(none(), button.into_iter()));
+        assert!(awaited
+            .missed("done")
+            .ends_with("in its name: Done [Button]."));
+        assert!(awaited.is_in(["All done"].into_iter(), button.into_iter()));
+        // The step before has brought it.
+        let mut awaited = Awaited::new("done", labels([("Button", "Export")].into_iter()));
+        assert!(!awaited.is_in(none(), std::iter::empty()));
+        assert!(awaited.missed("done").ends_with("within 5 seconds."));
+        assert!(awaited.is_in(none(), button.into_iter()));
+        // A link is a text.
+        let link = [("Link", "Clip 1.mp4")];
+        assert!(Awaited::new("clip", labels(link.into_iter())).is_in(none(), link.into_iter()));
+    }
     fn steps(v: Value) -> Result<Vec<Step>, String> {
         let s: Vec<Step> = serde_json::from_value(v).map_err(|e| e.to_string())?;
         validate(&s, false).map(|_| s)
@@ -3979,6 +4306,8 @@ mod tests {
             },
             number: None,
             pictured: None,
+            meant: RefCell::default(),
+            earlier: HashSet::new(),
             ticket: stop::count(),
             patience: &Patience::new(stop::count()),
             real: &Cell::new(false),

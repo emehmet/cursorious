@@ -13,7 +13,9 @@ use super::{
 use crate::{
     direct,
     guard::Guard,
-    hands::{clean, is_missing, one_line, quoted, shorten, Fields, Names, Place, Step},
+    hands::{
+        clean, is_missing, labels, one_line, quoted, shorten, Awaited, Fields, Names, Place, Step,
+    },
     image,
     keys::{self, Named},
     lock,
@@ -659,6 +661,10 @@ const NOT_OWN: &str = "Only a tab that you have opened yourself can be closed, a
 const SHOWN: &str = "The user has this tab in view, so it stays open.";
 const TOO_OLD: &str = "The extension in Chrome is older than Cursorious and cannot do this yet, so nothing was done. Ask the user to update it.";
 
+fn controls_of(page: &Page) -> HashSet<String> {
+    labels(page.controls.iter().map(|c| (&*c.role, &*c.name)))
+}
+
 fn fit_a_tab(steps: &[Step]) -> Result<(), String> {
     match steps.iter().position(needs_front) {
         None => Ok(()),
@@ -872,6 +878,10 @@ pub struct Run<'a> {
     waited: Duration,
     /// The page as a step has read it, for the next name in the same step.
     page: Option<Page>,
+    /// The controls before the last step that may have changed them, see `Awaited`.
+    earlier: HashSet<String>,
+    /// These steps begin on a page that this call has opened.
+    is_new_page: bool,
     /// Questions one yes is enough for.
     agreed: HashSet<String>,
     is_attached: bool,
@@ -923,6 +933,8 @@ impl<'a> Run<'a> {
             away: Duration::ZERO,
             waited: Duration::ZERO,
             page: None,
+            earlier: HashSet::new(),
+            is_new_page: false,
             agreed: HashSet::new(),
             is_attached: false,
             is_over: false,
@@ -1172,6 +1184,7 @@ impl<'a> Run<'a> {
         self.attach()?;
         if let Some(url) = url {
             self.go(url)?;
+            self.is_new_page = true;
             if steps.is_some_and(|steps| !steps.is_empty()) {
                 self.settled()?;
             }
@@ -1201,12 +1214,25 @@ impl<'a> Run<'a> {
             }
         }
         let before = self.page.clone();
+        // After the address of a new page everything on it is new.
+        let is_awaited = steps.iter().any(|s| matches!(s, Step::WaitText(_)));
+        if is_awaited && !self.is_new_page {
+            let page = before.clone().or_else(|| self.read().ok());
+            self.earlier = page.as_ref().map(controls_of).unwrap_or_default();
+        }
         self.sure()?;
         for (i, step) in steps.iter().enumerate() {
             if i > 0 {
                 self.page = None;
             }
             let result = self.step(step);
+            // The page as it was read for this step.
+            if let Some(page) = &self.page {
+                self.earlier = controls_of(page);
+            }
+            if matches!(step, Step::Go(_)) {
+                self.earlier.clear();
+            }
             // Also when a stop came together with something else.
             self.sure()?;
             if let Err(e) = result {
@@ -1410,22 +1436,22 @@ impl<'a> Run<'a> {
     }
     fn wait_text(&mut self, text: &str) -> Result<(), String> {
         let until = self.worked() + TEXT_APPEARS;
-        let wanted = text.to_lowercase();
+        let mut awaited = Awaited::new(text, self.earlier.clone());
         loop {
             match self.read() {
-                Ok(page)
-                    if page
-                        .texts
-                        .iter()
-                        .any(|t| t.name.to_lowercase().contains(&wanted)) =>
-                {
-                    return Ok(())
+                Ok(page) => {
+                    let texts = page.texts.iter().map(|t| t.name.as_str());
+                    let controls = page.controls.iter();
+                    let controls = controls.map(|c| (c.role.as_str(), c.name.as_str()));
+                    if awaited.is_in(texts, controls) {
+                        return Ok(());
+                    }
                 }
                 Err(e) if e != READ_CHANGED => return Err(e),
-                _ => {}
+                Err(_) => {}
             }
             if self.worked() > until {
-                return Err(format!("\"{text}\" did not appear within 5 seconds."));
+                return Err(awaited.missed(text));
             }
             self.listen(AGAIN)?;
         }
@@ -4433,6 +4459,35 @@ pub mod tests {
             error.contains("\"Never\" did not appear within 5 seconds."),
             "{error}"
         );
+    }
+
+    /// The text in a link is told only as its name.
+    #[test]
+    fn wait_text_finds_the_text_of_a_link() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![control("Link", "HOLIDAY-001.mp4")]);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        let what = json!([{"wait_text": "holiday"}]);
+        run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap();
+    }
+
+    /// A button that was there all along is not what is waited for, but one that the step
+    /// before has brought is.
+    #[test]
+    fn wait_text_finds_a_button_that_has_come() {
+        let place = Place::new();
+        let mut chrome = page_of(&place, vec![control("Button", "Export")]);
+        let mut client = worker(|question| panic!("{question}"), &chrome);
+        let what = json!([{"key": "tab"}, {"wait_text": "done"}]);
+        let mut brings = |browser: &mut Browser, command: &Value| {
+            if command["cmd"] == "key" {
+                browser.controls.push(control("Button", "Done"));
+            }
+            false
+        };
+        run_steps(&mut client, &mut chrome, what.clone(), &mut brings).unwrap();
+        let error = run_steps(&mut client, &mut chrome, what, |_, _| false).unwrap_err();
+        assert!(error.contains("in its name: Done [Button]."), "{error}");
     }
 
     #[test]

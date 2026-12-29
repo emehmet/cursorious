@@ -319,9 +319,10 @@ filled rows each, as their rules are often there; the sheet and cell in view are
 selected again afterwards. It stops at the first problem and says which step
 failed. If the window shows the
 same as before, the answer says so under `unchanged`; in a tab only after presses. A control or text that has
-been scrolled out of view is scrolled into view first. Of a long list in Chrome's window
-for files only the rows in view are read, and `rows_left_out` counts the others: press or
-double-click such a file by its exact name, or use `scroll`. A long PDF is read from the page
+been scrolled out of view is scrolled into view first. Of a long list of files, in the
+Finder or in Chrome's window for files, only the rows in view are read, and `rows_left_out`
+counts the others: press or double-click such a file by its exact name, or use `scroll`.
+`cut` says that a window held more than could be read in time. A long PDF is read from the page
 in view on, and `pages_left_out` tells how to reach the others. With `"open": true` it
 starts the application first, if it is not running or has no
 window. Only installed applications can be started, not one in a download folder.
@@ -444,6 +445,10 @@ completely and open it again:
 paste it into the conversation with your agent. Other MCP clients can start the same command
 over stdio. We use Cursorious with Claude Code; the lines for the others follow their
 documentation and have not been tried by us.
+
+Several agents can be connected at the same time. One call runs at a time: a call of another
+agent waits up to 20 seconds for its turn, and is then told how long the running one has
+taken. A stop also ends the calls that wait.
 
 The menu also shows the version. A click on it opens the latest release in your browser.
 Cursorious does not look for updates itself.
@@ -600,6 +605,7 @@ cargo clippy --all-targets -- -D warnings
 node --test extension/test/
 scripts/store.sh   # the zip for the Chrome Web Store, in dist/
 cargo build && node tests/chrome/run.js shot   # in a Chrome of its own, which shows a window
+cargo build && node tests/finder/run.js   # in a folder and windows of its own in the Finder
 ```
 
 | File | Purpose |

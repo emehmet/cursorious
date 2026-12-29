@@ -1,6 +1,6 @@
 //! Starts an installed application.
 use crate::{ax, stop};
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_foundation::{NSBundle, NSFileManager, NSString};
 use std::{
     path::{Path, PathBuf},
@@ -17,6 +17,8 @@ const FOLDERS: &[&str] = &[
     "/System/Applications/Utilities",
 ];
 const WAIT: Duration = Duration::from_secs(10);
+/// Most of those never show one.
+const WAIT_IN_MENU_BAR: Duration = Duration::from_secs(4);
 
 #[derive(Debug)]
 pub struct Installed {
@@ -100,6 +102,14 @@ fn running(bundle: &str) -> Option<i32> {
         .find(|pid| *pid > 0)
 }
 
+pub fn only_in_menu_bar(name: &str) -> String {
+    format!("{name} is running, but only as an icon in the menu bar, and it has no window. These tools cannot use that icon. If the task needs it, ask the user to click it.")
+}
+fn is_only_in_menu_bar(pid: i32) -> bool {
+    let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
+    app.is_some_and(|a| a.activationPolicy() == NSApplicationActivationPolicy::Accessory)
+}
+
 /// Starts it, or asks it for a window if it runs without one, and waits for
 /// that window. It comes to the front with the first step.
 pub fn open(app: &Installed, ticket: u64) -> Result<i32, String> {
@@ -119,8 +129,9 @@ pub fn open(app: &Installed, ticket: u64) -> Result<i32, String> {
     if !started.is_ok_and(|s| s.success()) {
         return Err(format!("macOS could not start {}.", app.name));
     }
-    let until = Instant::now() + WAIT;
-    while Instant::now() < until {
+    let started = Instant::now();
+    let mut in_menu_bar = false;
+    while started.elapsed() < if in_menu_bar { WAIT_IN_MENU_BAR } else { WAIT } {
         stop::keep_awake();
         if stop::count() != ticket {
             return Err("Stopped by the user.".into());
@@ -129,8 +140,12 @@ pub fn open(app: &Installed, ticket: u64) -> Result<i32, String> {
             if ax::window_number(pid).is_some() {
                 return Ok(pid);
             }
+            in_menu_bar = is_only_in_menu_bar(pid);
         }
         sleep(Duration::from_millis(20));
+    }
+    if in_menu_bar {
+        return Err(only_in_menu_bar(&app.name));
     }
     Err(format!(
         "{} was started but has not shown a window yet. Look again in a moment.",

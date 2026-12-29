@@ -29,10 +29,15 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::Mutex,
+    sync::{mpsc, Mutex, MutexGuard, Notify},
 };
 
 const MAX_LINE: u64 = 64 * 1024;
+/// So many lines of one client wait to be handled. More are not read yet.
+const MOST_LINES: usize = 100;
+/// So long a call waits for those of other clients. Together with a call of usual length
+/// this is less than the minute after which many clients give up.
+const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The name and the bundle identifier of the only application with tabs.
 const CHROME: (&str, &str) = ("Google Chrome", "com.google.Chrome");
@@ -40,7 +45,11 @@ const CHROME: (&str, &str) = ("Google Chrome", "com.google.Chrome");
 /// Applications the user has allowed, valid for one value of the stop counter.
 type Apps = (u64, HashSet<String>);
 struct State {
+    /// Whoever holds this has the turn. The others get it in the order they came.
     apps: Mutex<Apps>,
+    /// When the call that has the turn got it.
+    since: std::sync::Mutex<Instant>,
+    patience: Duration,
     /// Shows every question. Tests answer them here.
     ask: Ask,
 }
@@ -48,6 +57,8 @@ impl Default for State {
     fn default() -> Self {
         State {
             apps: Mutex::default(),
+            since: std::sync::Mutex::new(Instant::now()),
+            patience: PATIENCE,
             ask: Arc::new(show_question),
         }
     }
@@ -65,11 +76,155 @@ pub struct Told {
     pub allowed: Arc<std::sync::Mutex<Allowed>>,
     /// The call that runs, in the list for the user.
     call: std::sync::Mutex<Option<u64>>,
+    requests: Arc<Requests>,
 }
 impl Told {
     pub fn client(&self) -> String {
         self.name.get().cloned().unwrap_or_else(|| "AI".into())
     }
+}
+
+/// What a client has sent and not got an answer to, as it may take that back meanwhile.
+#[derive(Default)]
+struct Requests(std::sync::Mutex<Open>, Notify);
+#[derive(Default)]
+struct Open {
+    /// By the id, as it was sent.
+    all: HashMap<String, Sent>,
+    /// The one that is handled now, and whether it has had the turn.
+    now: Option<(String, bool)>,
+    /// When the last call that had the turn ended.
+    acted: Option<Instant>,
+    /// The client sends nothing any more, so most likely it has ended.
+    is_over: bool,
+}
+#[derive(Clone, Copy)]
+struct Sent {
+    at: Instant,
+    /// The stop counter then.
+    stops: u64,
+    is_back: bool,
+}
+impl Sent {
+    fn now() -> Self {
+        Sent {
+            at: Instant::now(),
+            stops: stop::count(),
+            is_back: false,
+        }
+    }
+}
+impl Open {
+    fn sent(&self) -> Option<Sent> {
+        let (id, _) = self.now.as_ref()?;
+        self.all.get(id).copied()
+    }
+}
+impl Requests {
+    fn open(&self) -> std::sync::MutexGuard<'_, Open> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// For every line, as soon as it comes.
+    fn came(&self, line: &str) {
+        let Ok(line) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if let Some(id) = line.get("id") {
+            if line["method"] == "tools/call" {
+                self.open().all.insert(id.to_string(), Sent::now());
+            }
+        } else if line["method"] == "notifications/cancelled" {
+            let id = line["params"]["requestId"].to_string();
+            if let Some(sent) = self.open().all.get_mut(&id) {
+                sent.is_back = true;
+            }
+            self.1.notify_waiters();
+        }
+    }
+    fn end(&self) {
+        self.open().is_over = true;
+        self.1.notify_waiters();
+    }
+    fn begin(&self, id: &Value) {
+        self.open().now = Some((id.to_string(), false));
+    }
+    fn answered(&self, id: &Value) {
+        let mut open = self.open();
+        open.all.remove(&id.to_string());
+        if let Some((_, true)) = open.now.take() {
+            open.acted = Some(Instant::now());
+        }
+    }
+    fn has_turn(&self) {
+        if let Some((_, had_it)) = &mut self.open().now {
+            *had_it = true;
+        }
+    }
+    /// The call that is handled now.
+    fn sent(&self) -> Sent {
+        self.open().sent().unwrap_or_else(Sent::now)
+    }
+    /// It was taken back.
+    fn is_back(&self) -> bool {
+        self.open().sent().is_some_and(|sent| sent.is_back)
+    }
+    /// Until nobody waits for the answer any more.
+    async fn nobody_waits(&self) {
+        loop {
+            let news = self.1.notified();
+            tokio::pin!(news);
+            // From here on nothing is missed.
+            news.as_mut().enable();
+            if self.is_back() || self.open().is_over {
+                return;
+            }
+            news.await;
+        }
+    }
+}
+const TAKEN_BACK: &str =
+    "This call was taken back before its steps began, so none of them has run.";
+
+/// Only one client acts at a time. A call waits for those of the others, but not for long,
+/// and not once its own client has taken it back. Calls that were sent together wait
+/// together, while one behind a long call of its own client only waits from then on.
+async fn turn<'a>(
+    state: &'a State,
+    told: &Told,
+    sent: Sent,
+) -> Result<MutexGuard<'a, Apps>, String> {
+    let since = || state.since.lock().unwrap_or_else(|e| e.into_inner());
+    let acted = told.requests.open().acted;
+    let begin = acted.map_or(sent.at, |acted| acted.max(sent.at));
+    let turn = tokio::select! {
+        biased;
+        turn = state.apps.lock() => Some(turn),
+        _ = told.requests.nobody_waits() => None,
+        _ = tokio::time::sleep_until((begin + state.patience).into()) => None,
+    };
+    if told.requests.is_back() {
+        return Err(TAKEN_BACK.into());
+    }
+    let Some(turn) = turn else {
+        if stop::count() != sent.stops {
+            return Err("Stopped by the user.".into());
+        }
+        let (waited, runs) = (begin.elapsed().as_secs(), since().elapsed().as_secs());
+        return Err(format!("Another AI agent is using Cursorious, which runs one call at a time. This call has waited {waited} seconds for its turn and did not begin, so nothing was done. The call that runs now began {runs} seconds ago. Send yours again in a little while."));
+    };
+    *since() = Instant::now();
+    told.requests.has_turn();
+    Ok(turn)
+}
+
+/// Shows no question, and takes no yes, for a call that was taken back meanwhile: its
+/// agent believes that it has failed, and may have sent it again.
+fn ask_for(state: &State, told: &Told) -> Ask {
+    let (ask, requests) = (state.ask.clone(), told.requests.clone());
+    Arc::new(move |header, message, ticket, is_over| {
+        let is_over = || is_over() || requests.is_back();
+        !is_over() && ask(header, message, ticket, &is_over) && !requests.is_back()
+    })
 }
 
 /// The user has given the whole screen for work in one application. It counts for as long
@@ -170,7 +325,7 @@ fn tools() -> Value {
         {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, named areas, the filled cells of a LibreOffice sheet, the address of a web page, and the menus of the menu bar. Fast, takes no screenshot and does not bring the window forward. An application that describes nothing, such as GnuCash, is read with text recognition instead; every text then comes with its position. The application has to be running.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":look_tab,"positions":positions,"image":image}},
          "annotations":{"readOnlyHint":true}},
-        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. unchanged in it means that the window or page reads as it did before; something may still have been drawn or sent in the background. still_loading means that a page in a tab is not done yet. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. In Chrome's window for files rows_left_out counts the rows that are not in view: press or double_click such a file by its exact name, which scrolls to it, or use scroll. Add #2 to a name for the second control with that name. In a tab, controls with the same name are given with the text of their row, such as Delete (in \"Buy milk\"): send that whole name. One without a name is given as look shows it, here and in fill: \"[TextField]\" or \"[PopUpButton]#2\"; such a number can change when controls come or go.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button and checks the result. A TextArea also takes \\n, which presses no Return here. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. So do {\"right_click\":\"notes.txt\"}, which opens the menu of what is there and needs the window in front, {\"cmd_click\":\"b.txt\"}, which chooses one more, and {\"shift_click\":\"c.txt\"}, which chooses all up to there. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move, drag_to, pressing a pop-up button and some other steps need the window in front. Just send them: Cursorious asks the user itself when it comes to such a step, and then goes on there. If the user says no, the steps before it have run; do not send it again unless they tell you to.",
+        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. unchanged in it means that the window or page reads as it did before; something may still have been drawn or sent in the background. still_loading means that a page in a tab is not done yet. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. In a long list of files, as in the Finder, rows_left_out counts the rows that are not in view: press, double_click or right_click such a file by its exact name, which scrolls to it, or use scroll. Add #2 to a name for the second control with that name. In a tab, controls with the same name are given with the text of their row, such as Delete (in \"Buy milk\"): send that whole name. One without a name is given as look shows it, here and in fill: \"[TextField]\" or \"[PopUpButton]#2\"; such a number can change when controls come or go.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button and checks the result. A TextArea also takes \\n, which presses no Return here. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. So do {\"right_click\":\"notes.txt\"}, which opens the menu of what is there and needs the window in front, {\"cmd_click\":\"b.txt\"}, which chooses one more, and {\"shift_click\":\"c.txt\"}, which chooses all up to there. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move, drag_to, pressing a pop-up button and some other steps need the window in front. Just send them: Cursorious asks the user itself when it comes to such a step, and then goes on there. If the user says no, the steps before it have run; do not send it again unless they tell you to.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":do_tab,"url":url,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the window to the front from the first step on and use the real pointer and keyboard. This reserves the whole screen, so Cursorious asks the user itself, also when they have switched its other questions off. Usually leave it out, as a step that needs the front asks for it. Only to reach a window on another desktop, or when an answer names it."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The user then has the window, the tab or the screen back at once. Without it that takes 8 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
     ]})
 }
@@ -183,13 +338,17 @@ struct App {
 
 /// `None` when no such application is running.
 fn find_app(query: &str) -> Result<Option<App>, String> {
+    find_kind(query, NSApplicationActivationPolicy::Regular)
+}
+
+fn find_kind(query: &str, kind: NSApplicationActivationPolicy) -> Result<Option<App>, String> {
     let wanted = query.trim().to_lowercase();
     // Each lookup makes new objects for every running application.
     let mut found: Vec<App> = autoreleasepool(|_| {
         NSWorkspace::sharedWorkspace()
             .runningApplications()
             .iter()
-            .filter(|a| a.activationPolicy() == NSApplicationActivationPolicy::Regular)
+            .filter(|a| a.activationPolicy() == kind)
             .filter_map(|a| {
                 Some(App {
                     pid: a.processIdentifier(),
@@ -239,12 +398,20 @@ fn running() -> Vec<String> {
 }
 
 fn find_running(query: &str) -> Result<App, String> {
-    find_app(query)?.ok_or_else(|| {
-        format!(
-            "No running application is named \"{query}\". Running: {}. To start another one, use do with \"open\": true.",
-            running().join(", ")
-        )
-    })
+    if let Some(app) = find_app(query)? {
+        return Ok(app);
+    }
+    // One that only has an icon in the menu bar is not among the others.
+    if let Some(app) = find_kind(query, NSApplicationActivationPolicy::Accessory)? {
+        return Err(match ax::window_number(app.pid) {
+            Some(_) => format!("{} runs only in the menu bar, but it shows a window now. To work there, use do with \"open\": true in every call.", app.name),
+            None => launch::only_in_menu_bar(&app.name),
+        });
+    }
+    Err(format!(
+        "No running application is named \"{query}\". Running: {}. To start another one, use do with \"open\": true.",
+        running().join(", ")
+    ))
 }
 
 fn find_installed(query: &str) -> Result<launch::Installed, String> {
@@ -322,8 +489,8 @@ fn buttons() -> (&'static str, &'static str) {
         ("Allow", "Don’t Allow")
     }
 }
-async fn ask(state: &State, header: String, message: String, ticket: u64) -> bool {
-    let ask = state.ask.clone();
+async fn ask(ask: &Ask, header: String, message: String, ticket: u64) -> bool {
+    let ask = ask.clone();
     tokio::task::spawn_blocking(move || ask(&header, &message, ticket, &|| false))
         .await
         .unwrap_or(false)
@@ -358,7 +525,7 @@ fn question_for(name: &str, bundle: &str, starting: bool) -> (String, String) {
 
 /// Asks for an application that is not allowed yet.
 async fn allow_app(
-    state: &State,
+    ask_user: &Ask,
     allowed: &mut Apps,
     app: (&str, &str),
     starting: bool,
@@ -369,7 +536,7 @@ async fn allow_app(
         return Ok(());
     }
     let (header, message) = question_for(name, bundle, starting);
-    if !ask(state, header, message, ticket).await {
+    if !ask(ask_user, header, message, ticket).await {
         if stop::count() != ticket {
             return Err("Stopped by the user.".into());
         }
@@ -427,11 +594,13 @@ fn allow_front(ask: &Ask, app: &str, need: Need, ticket: u64) -> Result<(), Stri
 }
 
 /// Comes before every other question about Chrome, see `consent::ask_about_sites`.
-async fn ask_about_sites(ticket: u64) -> Result<(), String> {
+async fn ask_about_sites(told: &Told, ticket: u64) -> Result<(), String> {
+    let requests = told.requests.clone();
     let work = move || {
         let (allow, deny) = buttons();
         consent::ask_about_sites(|header, message| {
-            let answer = consent::answer(header, message, allow, deny, ticket, &|| false);
+            let answer =
+                consent::answer(header, message, allow, deny, ticket, &|| requests.is_back());
             history::asked(header, message, answer);
             answer
         })
@@ -446,14 +615,14 @@ async fn ask_about_sites(ticket: u64) -> Result<(), String> {
 /// Asks for the sites that a window of Chrome shows, before anything is done there. The
 /// answer is the steps, see `window::allow`.
 async fn allow_window(
-    state: &State,
+    ask_user: &Ask,
     told: &Told,
     app: &App,
     window: Option<String>,
     steps: Option<Vec<Step>>,
     ticket: u64,
 ) -> Result<Option<Vec<Step>>, String> {
-    let (allowed, ask) = (told.allowed.clone(), state.ask.clone());
+    let (allowed, ask) = (told.allowed.clone(), ask_user.clone());
     let (pid, bundle) = (app.pid, app.bundle.clone());
     let work = move || {
         autoreleasepool(|_| {
@@ -598,20 +767,25 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         }
         _ => return Err("Unknown tool.".into()),
     };
-    // Held for the whole call, so only one client acts at a time.
-    let mut allowed = state
-        .apps
-        .try_lock()
-        .map_err(|_| "Another call is still running.")?;
+    // Held for the whole call. A stop since it was sent is meant for this one too.
+    let sent_then = told.requests.sent();
+    let mut allowed = turn(state, told, sent_then).await?;
+    let ask_user = ask_for(state, told);
     let id = history::begin(&told.client(), &sent);
     *told.call.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+    let ticket = stop::count();
+    if sent_then.stops != ticket {
+        if allowed.0 != ticket {
+            *allowed = (ticket, HashSet::new());
+        }
+        return Err("Stopped by the user.".into());
+    }
     // Tests use no window, and also run while the screen is locked.
     if !cfg!(test) && answers().is_none() && ax::screen_locked() {
         return Err(
             "The screen is locked, so no window can be read. Ask the user to unlock it.".into(),
         );
     }
-    let ticket = stop::count();
     stop::keep_awake();
     if allowed.0 != ticket {
         *allowed = (ticket, HashSet::new());
@@ -624,10 +798,10 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             return Err(chrome::channel::why_none().into());
         }
         if !matches!(target, Target::List) {
-            ask_about_sites(ticket).await?;
+            ask_about_sites(told, ticket).await?;
         }
         if !consent::allow_all() {
-            allow_app(state, &mut allowed, CHROME, false, ticket).await?;
+            allow_app(&ask_user, &mut allowed, CHROME, false, ticket).await?;
         }
         let always = steps.is_none();
         let args = Args {
@@ -638,7 +812,10 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
             want: with_image,
             last,
         };
-        let result = chrome::call(told, args, ticket, state.ask.clone()).await;
+        if told.requests.is_back() {
+            return Err(TAKEN_BACK.into());
+        }
+        let result = chrome::call(told, args, ticket, ask_user).await;
         return finish(told, &mut allowed, CHROME, always, ticket, result).await;
     }
     let mut starting = None;
@@ -674,13 +851,13 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         receivers.push((name.clone(), found));
     }
     if window::is_chrome(&app.bundle) {
-        ask_about_sites(ticket).await?;
+        ask_about_sites(told, ticket).await?;
     }
     let allow_all = consent::allow_all();
     for app in std::iter::once(&app).chain(receivers.iter().map(|(_, app)| app)) {
         if !allow_all {
             let names = (&*app.name, &*app.bundle);
-            allow_app(state, &mut allowed, names, app.pid == 0, ticket).await?;
+            allow_app(&ask_user, &mut allowed, names, app.pid == 0, ticket).await?;
         }
     }
     // Some applications take the front when they start.
@@ -695,7 +872,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     let receivers = receivers.into_iter().map(|(n, a)| (n, a.pid)).collect();
     let is_chrome = window::is_chrome(&app.bundle);
     let steps = match is_chrome {
-        true => allow_window(state, told, &app, window.clone(), steps, ticket).await?,
+        true => allow_window(&ask_user, told, &app, window.clone(), steps, ticket).await?,
         false => steps,
     };
     let mut text_focused = false;
@@ -717,7 +894,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
                 list = list.chars().take(400).collect::<String>() + "…";
             }
             let header = action_header(&app.name, turkish());
-            if !ask(state, header, list, ticket).await {
+            if !ask(&ask_user, header, list, ticket).await {
                 if stop::count() != ticket {
                     return Err("Stopped by the user.".into());
                 }
@@ -733,7 +910,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         steps.is_some() && yes.as_ref().is_some_and(lasts)
     };
     if front && !goes_on {
-        let (ask, name) = (state.ask.clone(), app.name.clone());
+        let (ask, name) = (ask_user.clone(), app.name.clone());
         let work = move || allow_front(&ask, &name, Need::Sent, ticket);
         tokio::task::spawn_blocking(work)
             .await
@@ -742,6 +919,9 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     let front = front || goes_on;
     if stop::count() != ticket {
         return Err("Stopped by the user.".into());
+    }
+    if told.requests.is_back() {
+        return Err(TAKEN_BACK.into());
     }
     // They may have gone elsewhere while the application started or a question was
     // open, also to the window it is about.
@@ -753,7 +933,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
     let name = app.name.clone();
     let always = steps.is_none();
     let client = told.client();
-    let (allowed_sites, ask) = (told.allowed.clone(), state.ask.clone());
+    let (allowed_sites, ask) = (told.allowed.clone(), ask_user.clone());
     let (screen, bundle) = (told.screen.clone(), app.bundle.clone());
     // The objects macOS hands out for a moment are freed when the call ends,
     // as these threads live on and would keep them all.
@@ -889,11 +1069,13 @@ async fn answer(state: &State, told: &Told, line: &str) -> Option<Value> {
                 .as_str()
                 .unwrap_or_default()
                 .to_string();
+            told.requests.begin(&id);
             let result = call(state, told, &name, req["params"]["arguments"].clone()).await;
+            told.requests.answered(&id);
             // What was refused before it began is not in the list.
-            let id = told.call.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(id) = id {
-                history::end(id, &result);
+            let in_list = told.call.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(in_list) = in_list {
+                history::end(in_list, &result);
             }
             match result {
                 Ok(mut v) => {
@@ -923,22 +1105,43 @@ async fn client(state: Arc<State>, stream: UnixStream, owner: u32) {
     let (read, mut write) = stream.into_split();
     let mut read = BufReader::new(read);
     let told = Told::default();
-    loop {
-        let mut line = String::new();
-        match (&mut read).take(MAX_LINE).read_line(&mut line).await {
-            Ok(n) if n > 0 && line.ends_with('\n') => {}
-            _ => return,
-        }
-        if let Some(reply) = answer(&state, &told, &line).await {
-            if write
-                .write_all(format!("{reply}\n").as_bytes())
-                .await
-                .is_err()
-            {
-                return;
+    let (send, mut lines) = mpsc::channel(MOST_LINES);
+    // Goes on while a call runs or waits, so that it can be taken back.
+    let hear = async {
+        // Dropped at the end, which ends the other side after the last line.
+        let send = send;
+        loop {
+            let mut line = String::new();
+            match (&mut read).take(MAX_LINE).read_line(&mut line).await {
+                Ok(n) if n > 0 && line.ends_with('\n') => {}
+                _ => break,
+            }
+            told.requests.came(&line);
+            if send.send(line).await.is_err() {
+                break;
             }
         }
+        told.requests.end();
+    };
+    let work = async {
+        while let Some(line) = lines.recv().await {
+            if let Some(reply) = answer(&state, &told, &line).await {
+                if write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    };
+    tokio::pin!(work);
+    tokio::select! {
+        _ = &mut work => return,
+        _ = hear => {}
     }
+    work.await;
 }
 
 pub fn folder() -> Option<PathBuf> {
@@ -1055,6 +1258,7 @@ mod tests {
         channel::tests::Place,
         run::tests::{during, Browser},
     };
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     #[tokio::test]
     async fn protocol_lists_two_tools_and_refuses_bad_calls() {
         let (state, told) = (State::default(), Told::default());
@@ -1139,6 +1343,265 @@ mod tests {
         assert!(!list.contains("4713"));
     }
 
+    /// Another client has the turn, and this one is connected as a real one is.
+    struct Line {
+        state: Arc<State>,
+        read: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        write: Option<tokio::net::unix::OwnedWriteHalf>,
+        /// A stop of another test would end what waits here.
+        _alone: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Line {
+        fn new(patience: Duration) -> Self {
+            let _alone = stop::ALONE.lock().unwrap_or_else(|e| e.into_inner());
+            let state = Arc::new(State {
+                apps: Mutex::new((stop::count(), HashSet::new())),
+                patience,
+                ..State::default()
+            });
+            let (here, there) = UnixStream::pair().unwrap();
+            let owner = here.peer_cred().unwrap().uid();
+            tokio::spawn(client(state.clone(), there, owner));
+            let (read, write) = here.into_split();
+            Line {
+                state,
+                read: BufReader::new(read).lines(),
+                write: Some(write),
+                _alone,
+            }
+        }
+        async fn send(&mut self, line: Value) {
+            let line = format!("{line}\n");
+            let write = self.write.as_mut().unwrap();
+            write.write_all(line.as_bytes()).await.unwrap();
+        }
+        async fn call(&mut self, id: Value) {
+            let args = json!({"app": "No Such Application 4714"});
+            let params = json!({"name": "look", "arguments": args});
+            self.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params}))
+                .await;
+        }
+        async fn take_back(&mut self, id: Value) {
+            let params = json!({"requestId": id});
+            self.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":params}))
+                .await;
+        }
+        /// The id and the text of the next answer.
+        async fn answer(&mut self) -> (Value, String) {
+            let line = tokio::time::timeout(Duration::from_secs(10), self.read.next_line());
+            let line = line.await.expect("no answer").unwrap().unwrap();
+            let answer: Value = serde_json::from_str(&line).unwrap();
+            let text = answer["result"]["content"][0]["text"].as_str();
+            (answer["id"].clone(), text.unwrap_or_default().into())
+        }
+    }
+    const LONG: Duration = Duration::from_secs(60);
+    fn a_moment() -> tokio::time::Sleep {
+        tokio::time::sleep(Duration::from_millis(150))
+    }
+
+    #[tokio::test]
+    async fn a_call_waits_for_that_of_another_client() {
+        let mut line = Line::new(LONG);
+        let state = line.state.clone();
+        let other = state.apps.lock().await;
+        line.call(json!(1)).await;
+        let soon = tokio::time::timeout(Duration::from_millis(200), line.read.next_line());
+        assert!(soon.await.is_err(), "it does not wait");
+        drop(other);
+        let (id, text) = line.answer().await;
+        assert_eq!(id, 1);
+        assert!(!text.contains("Another AI agent"), "{text}");
+        assert!(state.apps.try_lock().is_ok(), "it keeps the turn");
+    }
+
+    #[tokio::test]
+    async fn a_call_that_has_waited_long_enough_says_so() {
+        let mut line = Line::new(Duration::from_millis(100));
+        let state = line.state.clone();
+        let other = state.apps.lock().await;
+        *state.since.lock().unwrap() = Instant::now() - Duration::from_secs(34);
+        line.call(json!(1)).await;
+        let (_, text) = line.answer().await;
+        assert!(text.contains("nothing was done"), "{text}");
+        let is_told = |s| text.contains(&format!("began {s} seconds ago"));
+        assert!((34..60).any(is_told), "{text}");
+        // It does not come into its turn later.
+        drop(other);
+        assert!(state.apps.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_call_taken_back_does_not_begin() {
+        let mut line = Line::new(LONG);
+        let state = line.state.clone();
+        let other = state.apps.lock().await;
+        // An id is a number or a text, and these are two.
+        line.call(json!(1)).await;
+        line.call(json!("1")).await;
+        line.call(json!(3)).await;
+        a_moment().await;
+        line.take_back(json!("1")).await;
+        a_moment().await;
+        line.take_back(json!(1)).await;
+        for wanted in [json!(1), json!("1")] {
+            let (id, text) = line.answer().await;
+            assert_eq!(id, wanted);
+            assert_eq!(text, TAKEN_BACK, "{id}");
+        }
+        // Also one that is unknown or answered already.
+        line.take_back(json!(1)).await;
+        line.take_back(json!(4)).await;
+        drop(other);
+        let (id, text) = line.answer().await;
+        assert_eq!(id, 3);
+        assert!(!text.contains("taken back"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_call_of_a_client_that_has_ended_does_not_wait() {
+        let mut line = Line::new(LONG);
+        let state = line.state.clone();
+        let other = state.apps.lock().await;
+        line.call(json!(1)).await;
+        a_moment().await;
+        // As when standard input ends. The answer can still be read.
+        line.write = None;
+        let (_, text) = line.answer().await;
+        assert!(text.contains("nothing was done"), "{text}");
+        drop((other, line));
+        // With the turn free it is answered as ever.
+        let mut line = Line::new(LONG);
+        line.call(json!(1)).await;
+        line.write = None;
+        let (_, text) = line.answer().await;
+        assert!(!text.contains("Another AI agent"), "{text}");
+        assert!(line.read.next_line().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn calls_sent_together_wait_together() {
+        let mut line = Line::new(Duration::from_millis(1000));
+        let state = line.state.clone();
+        let _other = state.apps.lock().await;
+        let start = Instant::now();
+        for id in 1..=4 {
+            line.call(json!(id)).await;
+        }
+        for id in 1..=4 {
+            let (answered, text) = line.answer().await;
+            assert_eq!(answered, id);
+            assert!(text.contains("Another AI agent"), "{text}");
+        }
+        assert!(start.elapsed() < Duration::from_millis(2900), "one by one");
+    }
+
+    #[tokio::test]
+    async fn a_call_behind_a_long_one_of_its_own_still_waits() {
+        let told = Told::default();
+        let state = State {
+            patience: Duration::from_millis(300),
+            ..State::default()
+        };
+        for id in [1, 2] {
+            told.requests
+                .came(&json!({"id": id, "method": "tools/call"}).to_string());
+        }
+        told.requests.begin(&json!(1));
+        drop(turn(&state, &told, told.requests.sent()).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        told.requests.answered(&json!(1));
+        let other = state.apps.lock().await;
+        told.requests.begin(&json!(2));
+        let next = turn(&state, &told, told.requests.sent());
+        tokio::pin!(next);
+        let soon = tokio::time::timeout(Duration::from_millis(50), &mut next);
+        assert!(soon.await.is_err(), "it does not wait");
+        drop(other);
+        assert!(next.await.is_ok());
+    }
+
+    fn look_line(id: u64, app: &str) -> String {
+        let params = json!({"name": "look", "arguments": {"app": app}});
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params}).to_string()
+    }
+
+    #[test]
+    fn a_stop_is_also_meant_for_all_calls_that_wait() {
+        let _alone = stop::ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            for patience in [LONG, Duration::from_millis(700)] {
+                let (told, state) = (
+                    Told::default(),
+                    State {
+                        patience,
+                        ..State::default()
+                    },
+                );
+                let mut other = Some(state.apps.lock().await);
+                let lines = [1, 2].map(|id| look_line(id, "No Such Application 4715"));
+                for line in &lines {
+                    told.requests.came(line);
+                }
+                let first = answer(&state, &told, &lines[0]);
+                tokio::pin!(first);
+                let soon = tokio::time::timeout(Duration::from_millis(1), &mut first);
+                assert!(soon.await.is_err(), "it does not wait");
+                stop::stop();
+                // The call that ran has noticed it, and in the second round only later.
+                other.as_mut().unwrap().0 = stop::count();
+                if patience == LONG {
+                    other = None;
+                }
+                let texts = [first.await, answer(&state, &told, &lines[1]).await]
+                    .map(|a| a.unwrap()["result"]["content"][0]["text"].clone());
+                drop(other);
+                assert_eq!(texts, ["Stopped by the user."; 2]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_yes_for_a_call_taken_back_comes_too_late() {
+        let _alone = stop::ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            for is_back in [false, true] {
+                let told = Told::default();
+                let requests = told.requests.clone();
+                let asked = Arc::new(AtomicU64::new(0));
+                let count = asked.clone();
+                // Whether the question was over, before and after.
+                let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let sees = seen.clone();
+                let ask = move |_: &str, _: &str, _: u64, is_over: &dyn Fn() -> bool| {
+                    count.fetch_add(1, SeqCst);
+                    sees.lock().unwrap().push(is_over());
+                    if is_back {
+                        let params = json!({"requestId": 1});
+                        let method = "notifications/cancelled";
+                        requests.came(&json!({"method": method, "params": params}).to_string());
+                    }
+                    sees.lock().unwrap().push(is_over());
+                    true
+                };
+                let state = State {
+                    apps: Mutex::new((stop::count(), HashSet::new())),
+                    ask: Arc::new(ask),
+                    ..State::default()
+                };
+                let line = look_line(1, "Finder");
+                told.requests.came(&line);
+                answer(&state, &told, &line).await;
+                assert_eq!(asked.load(SeqCst), 1);
+                assert_eq!(*seen.lock().unwrap(), [false, is_back]);
+                let is_allowed = state.apps.lock().await.1.contains("com.apple.finder");
+                assert_eq!(is_allowed, !is_back);
+            }
+        });
+    }
+
     /// A user who is told what is asked, and one client.
     struct Client {
         state: State,
@@ -1160,6 +1623,7 @@ mod tests {
                 state: State {
                     apps,
                     ask: Arc::new(ask),
+                    ..State::default()
                 },
                 told: Told::default(),
                 asked,
