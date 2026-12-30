@@ -28,11 +28,12 @@ function snapshot(frames) {
         nodeValue: nodes.map(n => (n.text === undefined ? -1 : at(n.text))),
         attributes: nodes.map(n => Object.entries(n.attributes ?? {}).flat().map(at)),
         inputValue: rare('input'), textValue: rare('area'),
+        parentIndex: nodes.map(n => (n.in === undefined ? -1 : nodes.findIndex(one => one.id === n.in))),
       },
       layout: {
         nodeIndex: shown.map(([i]) => i),
         bounds: shown.map(([, n]) => n.bounds),
-        styles: shown.map(([, n]) => [at(n.security ?? 'none')]),
+        styles: shown.map(([, n]) => [n.security ?? 'none', n.position ?? 'static', n.overflow ?? 'visible', n.down ?? n.overflow ?? 'visible', n.direction ?? 'ltr', n.writing ?? 'horizontal-tb', n.content ?? 'visible'].map(at)),
       },
     };
   });
@@ -71,8 +72,8 @@ test('names meet their boxes', () => {
   const ax = tree(['RootWebArea', 'Page', 1, {}, [['button', 'Save', 2, { disabled: true }], ['StaticText', ' Total ', 3]]]);
   const page = compact(new Map([['f', ax]]), new Map([['f', boxes]]), new Map([['f', VIEW]]), LIMITS);
   assert.deepEqual(page, {
-    controls: [{ ref: 'f:2', role: 'Button', name: 'Save', value: null, rect: [110, 120, 50, 20], enabled: false, secret: false }],
-    texts: [{ ref: 'f:3', role: 'StaticText', name: 'Total', value: null, rect: [10, 20, 10, 10], enabled: true, secret: false }],
+    controls: [{ ref: 'f:2', role: 'Button', name: 'Save', value: null, rect: [110, 120, 50, 20], enabled: false, secret: false, place: 0 }],
+    texts: [{ ref: 'f:3', role: 'StaticText', name: 'Total', value: null, rect: [10, 20, 10, 10], enabled: true, secret: false, place: 0 }],
     areas: [], left_out: 0,
   });
 });
@@ -93,6 +94,36 @@ test('controls are named and valued as in windows', () => {
   ];
   const { controls } = short(all.map((_, i) => ({ id: i })), tree(...all.map(([role, name, more], i) => [role, name, i, more])));
   assert.deepEqual(controls.map(c => [c.name, c.role, c.value]), all.map(([, name, , role, value]) => [name, role, value]));
+});
+
+test('what nothing can bring into view is told so', () => {
+  const [here, left, above, thin] = [[10, 10, 90, 20], [-300, 10, 90, 20], [10, -40, 90, 20], [10, 10, 1, 1]];
+  const box = (id, bounds, more) => ({ id, bounds, ...more });
+  const isAway = (...nodes) => !!short(nodes, tree(['button', 'Go', nodes[0].id])).controls[0].away;
+  for (const [what, isIt, ...nodes] of [
+    ['in view', false, box(1, here)],
+    ['far below', false, box(1, [10, 9000, 90, 20])],
+    ['not drawn', true, { id: 1 }],
+    ['without a size', true, box(1, thin)],
+    ['left of the page', true, box(1, left)],
+    ['above the page', true, box(1, above)],
+    ['left of a page from the right', false, box(1, left, { in: 2 }), box(2, here, { tag: 'BODY', direction: 'rtl' })],
+    ['in a list that was scrolled', false, box(1, left, { in: 2 }), box(2, here, { overflow: 'auto' })],
+    ['in a list that is out of the page itself', true, box(1, here, { in: 2 }), box(2, left, { overflow: 'auto', position: 'fixed' })],
+    ['folded up', true, box(1, here, { in: 2 }), box(2, [10, 10, 300, 0], { overflow: 'hidden' })],
+    ['placed by what is around that', false, box(1, here, { in: 2, position: 'absolute' }), box(2, [10, 10, 300, 0], { overflow: 'hidden' })],
+    ['placed by what is folded up', true, box(1, here, { in: 2, position: 'absolute' }), box(2, [10, 10, 300, 0], { overflow: 'hidden', position: 'relative' })],
+    ['in a page without a height', false, box(1, here, { in: 2 }), box(2, [0, 0, 900, 0], { tag: 'BODY', overflow: 'hidden' })],
+    ['in a body that scrolls by itself', false, box(1, above, { in: 2 }), box(2, here, { tag: 'BODY', overflow: 'auto', in: 3 }), box(3, here, { tag: 'HTML', overflow: 'hidden' })],
+    ['above a body that scrolls with the window', true, box(1, above, { in: 2 }), box(2, here, { tag: 'BODY', overflow: 'auto', in: 3 }), box(3, here, { tag: 'HTML' })],
+    ['cut off only to the side', false, box(1, here, { in: 2 }), box(2, [0, 10, 900, 0], { overflow: 'clip', down: 'visible' })],
+    ['in a page written from the right', false, box(1, left, { in: 2 }), box(2, here, { tag: 'HTML', writing: 'vertical-rl' })],
+    ['not drawn yet', false, { id: 1, in: 2 }, box(2, [10, 5000, 300, 500], { content: 'auto' })],
+    ['with a label around it', false, box(1, thin, { in: 2 }), box(2, here, { tag: 'LABEL' })],
+    ['with a label elsewhere', false, box(1, left, { attributes: { id: 'a' } }), box(2, here, { tag: 'LABEL', attributes: { for: 'a' } })],
+  ]) assert.equal(isAway(...nodes), isIt, what);
+  // A field is filled in all the same.
+  assert.equal(short([box(1, left)], tree(['textbox', 'Name', 1])).controls[0].away, undefined);
 });
 
 test('what a control already says is no text of its own', () => {
@@ -223,6 +254,8 @@ test('a large page is cut and says so', () => {
   assert.ok(JSON.stringify(long).length < 6000);
   const many = short(nodes, tree(...nodes.map(({ id }) => ['StaticText', 'z', id])));
   assert.deepEqual([many.texts.length, many.left_out], [2000, 38_000]);
+  // Only without some of the controls their numbers change with scrolling.
+  assert.deepEqual([page.controls_cut, many.controls_cut], [true, undefined]);
 });
 
 test('a deep page does not end the reading', () => {
@@ -265,7 +298,7 @@ test('a secret field has no value, and nothing else repeats it', () => {
     const page = withField(field, more);
     const what = JSON.stringify([field, more]);
     assert.deepEqual(page.controls[0], {
-      ref: 'f:1', role: 'TextField', name: 'Field', value: null, rect: [0, 0, 9, 9], enabled: true, secret: true,
+      ref: 'f:1', role: 'TextField', name: 'Field', value: null, rect: [0, 0, 9, 9], enabled: true, secret: true, place: 0,
     }, what);
     assert.ok(!JSON.stringify(page).includes('hunte'), what);
     assert.deepEqual([page.texts.length, page.areas.length], [1, 1], what);

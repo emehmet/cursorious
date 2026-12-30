@@ -4,6 +4,8 @@ const HOST = 'io.github.emehmet.cursorious';
 /** What the application has to speak, see channel.rs. */
 const PROTOCOL = 1;
 const RECONNECT = 'reconnect';
+/** Milliseconds. Soon after the application was there it usually comes back, as after an update. */
+const SOON = 1000;
 
 let port = null;
 /** Whether the application is at the other end, not only the bridge. */
@@ -51,8 +53,8 @@ function post(to, message) {
 }
 
 /**
- * `handle` has `opened()`, `closed()` and `run(command)`. Commands run side by
- * side. Does nothing while there is a port.
+ * `handle` has `opened()`, `closed()`, `again()` and `run(command)`. Commands run side
+ * by side. Does nothing while there is a port. `again` connects if that is still wanted.
  */
 export function connect(handle) {
   if (port) return;
@@ -62,6 +64,8 @@ export function connect(handle) {
     // Chrome complains if nobody reads why, for example that no host is there.
     void chrome.runtime.lastError;
     if (port !== mine) return;
+    // Only once, as a port that nobody has answered may end at once again.
+    if (isAnswered) setTimeout(handle.again, SOON);
     ended(handle);
     // The service worker may sleep until then. 30 seconds are the shortest.
     chrome.alarms.create(RECONNECT, { delayInMinutes: 0.5 });
@@ -82,6 +86,8 @@ export function connect(handle) {
 /** At once, and not tried again. */
 export function disconnect(handle) {
   if (!port) return;
+  // Or it would wait for us to come back.
+  send({ event: 'bye' });
   port.disconnect();
   ended(handle);
 }

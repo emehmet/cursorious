@@ -1,0 +1,48 @@
+<!doctype html><title>Closed</title>
+<style>
+  body { margin: 0; overflow-x: hidden }
+  .box { width: 200px; height: 40px }
+  .small { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0) }
+</style>
+<p id="out">Nothing yet</p>
+<main>
+  <button>Plain</button>
+  <a href="#block"><div>Block link</div></a>
+  <svg width="90" height="20"><a href="#svg"><text y="15">Drawn link</text></a></svg>
+  <label><input type="checkbox" class="small"> Inside label</label>
+  <input type="checkbox" id="far" style="position:absolute;left:-9999px"><label for="far">Label for</label>
+  <div class="box" style="overflow:auto"><div style="width:900px"><button style="margin-left:700px">Far right</button></div></div>
+  <div class="box" id="scrolled" style="overflow:auto"><div style="width:900px"><button>Scrolled past</button></div></div>
+  <div class="box" style="overflow:hidden"><div style="height:200px"></div><button>Cut off below</button></div>
+  <div style="height:0;overflow:hidden"><button style="position:absolute;left:400px;top:60px">Placed outside</button></div>
+  <div style="position:fixed;right:0;bottom:0"><button>In the corner</button></div>
+  <div style="overflow-x:clip;height:0"><button>Cut to the side</button></div>
+</main>
+<p style="height:30px"></p>
+<p id="boxes"><input type="checkbox" aria-label="Choose"><input type="checkbox" aria-label="Choose"><input type="checkbox" aria-label="Choose"><input type="checkbox" aria-label="Choose"><input type="checkbox" aria-label="Choose"></p>
+<nav aria-label="Closed ones">
+  <div style="position:fixed;left:-300px;top:0;width:280px"><a href="#a">Slid out</a></div>
+  <div style="position:fixed;left:-300px;top:0;width:280px;height:100px;overflow:auto"><div style="height:900px"><a href="#b">Slid out in a list</a></div></div>
+  <div style="position:fixed;left:0;top:0;width:280px;transform:translateX(-100%)"><a href="#c">Moved out</a></div>
+  <div style="height:0;overflow:hidden"><button>Folded up</button></div>
+  <div style="width:0;overflow:hidden"><button>Narrow</button></div>
+  <a href="#d" class="small">Skip to content</a>
+</nav>
+<div style="height:1500px"></div>
+<button>Far below</button>
+<section style="content-visibility:auto;contain-intrinsic-size:500px"><button>Drawn late</button></section>
+<table id="table" aria-label="Trips"></table>
+<script>
+  const at = id => document.getElementById(id);
+  at('scrolled').scrollLeft = 600;
+  addEventListener('click', e => {
+    const one = e.target.closest?.('button, a, label');
+    if (one) at('out').textContent = one.textContent.trim();
+    if (one?.matches('a')) e.preventDefault();
+  });
+  at('table').innerHTML = Array.from({ length: 120 }, (_, i) =>
+    `<tr><td>Trip ${i} at stop ${i * 7}<td>${String(i % 24).padStart(2, '0')}:15`).join('');
+  document.body.insertAdjacentHTML('beforeend', '<p><button>Show the way</button>'.repeat(40));
+  const ways = [...document.querySelectorAll('button')].slice(-40);
+  ways.forEach((one, i) => (one.onclick = () => (document.title = `Way ${i + 1}`)));
+</script>

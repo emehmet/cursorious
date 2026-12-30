@@ -18,8 +18,8 @@ const wait = ms => new Promise(done => setTimeout(done, ms));
 
 /** Not what was read, or not what was looked at before. */
 export const CHANGED = 'changed';
-const COVERED = 'Something else lies over it, so it cannot be pressed. Look again.';
-const NO_PLACE = 'It has no place on the page, so it cannot be pressed. Look again.';
+const COVERED = 'Something else lies over it, or it belongs to a part of the page that is closed, so it cannot be pressed. Close what is in front or open that part first, then look again.';
+const NO_PLACE = 'It has no place on the page now, so it cannot be pressed. It may belong to a part of the page that is closed, such as a menu: open that part first, then look again.';
 const OUTSIDE = 'This point is outside of what the page shows. Points are measured from its top left corner, and "size" is its size.';
 const MOVES = 'It does not stand still. Look again.';
 

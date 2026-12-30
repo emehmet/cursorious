@@ -100,6 +100,10 @@ fn extension(binary: &Path) -> Result<PathBuf, String> {
 pub fn update() {
     if let (Some(folder), Ok(binary)) = (folder(), std::env::current_exe()) {
         refresh(&folder, &binary);
+        if file(&folder).is_file() {
+            // How many profiles there were is not known.
+            channel::expect(usize::MAX);
+        }
     }
 }
 
@@ -178,6 +182,7 @@ fn set_up() -> Result<(), String> {
 
 fn undo() -> Result<(), String> {
     disconnect(&chrome_folder()?)?;
+    channel::expect_none();
     for channel in channel::all() {
         channel.close();
     }

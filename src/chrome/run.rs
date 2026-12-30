@@ -6,7 +6,7 @@ mod events;
 use super::{
     channel::{self, Channel, Event, Failure},
     leaving::Stay,
-    page::{describe, names_a_row, Page},
+    page::{describe, leave_out, names_a_row, Known, Page},
     sites::{site_shown, web, Allowed, File, Leads, Site},
     window::Picked,
 };
@@ -541,7 +541,12 @@ fn use_tab(
     number: u32,
     args: &Args,
 ) -> Result<Value, String> {
-    let gone = || format!("There is no tab {number}. Look again with \"tab\": \"list\".");
+    let gone = || {
+        match channel::has_ended(number) {
+        true => format!("Tab {number} was one of a connection to Chrome that has ended, as when Chrome or Cursorious was started again. The tabs have new numbers now. Look with \"tab\": \"list\"."),
+        false => format!("There is no tab {number}. Look again with \"tab\": \"list\"."),
+    }
+    };
     let (channel, chrome_tab) = channel::find_tab(number).ok_or_else(gone)?;
     let stay = Stay::begin(&channel, chrome_tab, args.last);
     let tabs = tabs_of(&channel, allowed.ticket).map_err(|e| e.to_string())?;
@@ -1176,6 +1181,7 @@ impl<'a> Run<'a> {
             });
         }
         self.tab.allowed.own.remove(&number);
+        self.tab.allowed.told.remove(&number);
         Ok(())
     }
 
@@ -1337,8 +1343,16 @@ impl<'a> Run<'a> {
             self.want,
         )
     }
-    fn report(&self, page: &Page) -> Value {
+    fn report(&mut self, page: &Page) -> Value {
         let mut result = describe(page, self.tab.number, self.positions, self.started);
+        // Of texts with their positions nothing is left out, and nothing is kept.
+        let before = self.tab.allowed.told.remove(&self.tab.number);
+        if let Some(now) = Known::of(page).filter(|_| !self.positions) {
+            if let Some(before) = before.filter(|_| self.acts) {
+                leave_out(&mut result, &before, &now);
+            }
+            self.tab.allowed.told.insert(self.tab.number, now);
+        }
         let said = self.page_said();
         if !said.is_empty() {
             result["page_said"] = json!(said);
@@ -1865,6 +1879,8 @@ pub mod tests {
         pub tabs: Vec<(i64, String, String)>,
         /// What is on every page, as `aim` tells it. Its place here is its node.
         pub controls: Vec<Value>,
+        /// And what is written there.
+        pub texts: Vec<String>,
         /// Which of them has the keyboard.
         pub focus: usize,
         /// The commands it has got.
@@ -1887,6 +1903,7 @@ pub mod tests {
                 fake: place.chrome(),
                 tabs: tabs.collect(),
                 controls: vec![control("Button", "Save")],
+                texts: Vec::new(),
                 focus: 0,
                 heard: Vec::new(),
             }
@@ -1944,6 +1961,13 @@ pub mod tests {
                     })
                 });
                 page["controls"] = controls.collect();
+                let texts = self.texts.iter().enumerate().map(|(i, text)| {
+                    json!({
+                        "ref": format!("F:L:{}", 1000 + i), "role": "StaticText", "name": text, "value": null,
+                        "rect": [0.0, 0.0, 10.0, 10.0], "enabled": true, "secret": false, "place": i,
+                    })
+                });
+                page["texts"] = texts.collect();
             }
             page
         }

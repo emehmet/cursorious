@@ -17,7 +17,7 @@ export default async t => {
   ok('and what was held is not loaded', (await page(tab, 'document.getElementById("text")?.value')) === 'half');
   await until('a second connection', () => app.connections === 2 && app.events('visible').length, 35_000);
   ok('it greets again', app.lines[0].bridge.pid > 0 && app.lines[1].event === 'hello', app.lines.slice(0, 2));
-  ok('after about 30 seconds', Date.now() - ended > 25_000, Date.now() - ended);
+  ok('within a few seconds', Date.now() - ended < 10_000, Date.now() - ended);
   await app.ask('attach', { tab });
   ok('and works', await inWorker(isAttached));
 };

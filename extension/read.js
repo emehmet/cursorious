@@ -40,6 +40,8 @@ const SPARE = 1000;
 /** A shorter secret is part of too many words. */
 const SHORTEST_SECRET = 4;
 const MASK = '-webkit-text-security';
+/** What the snapshot tells of every element that is drawn, in this order. */
+const STYLES = [MASK, 'position', 'overflow-x', 'overflow-y', 'direction', 'writing-mode', 'content-visibility'];
 
 const wait = ms => new Promise(done => setTimeout(done, ms));
 
@@ -102,6 +104,7 @@ export function boxesOf({ documents, strings }, frame, place, ratio, marked) {
   const mine = documents.find(d => strings[d.frameId] === frame);
   if (!mine) throw new Error('The frame is not in the snapshot.');
   const { nodes, layout } = mine;
+  const isAway = reaching(mine, strings, ratio);
   const all = nodes.backendNodeId.map((id, i) => {
     const attributes = {};
     const list = nodes.attributes[i] ?? [];
@@ -112,6 +115,7 @@ export function boxesOf({ documents, strings }, frame, place, ratio, marked) {
       secret: (marked ? marked.has(id) : isTyped(strings[nodes.nodeName[i]], attributes.type)) || /^\s*password\s*$/i.test(attributes.type) || SECRET_KIND.test(attributes.autocomplete),
       contents: [attributes.value, strings[nodes.nodeValue[i]]],
       ...(isBusy && { isBusy }),
+      isAway: () => isAway(i),
     };
     boxes.set(id, box);
     return box;
@@ -131,6 +135,64 @@ export function boxesOf({ documents, strings }, frame, place, ratio, marked) {
   });
   if (all.filter(box => box.secret).length > MOST_SECRETS) throw new Error(TOO_MANY);
   return boxes;
+}
+
+/**
+ * Tells of a node, by its place in the snapshot, whether nothing could bring it into view:
+ * it has no size, it is in a part that is folded up, or it lies before the left or the top
+ * edge of the document, where nothing scrolls to. A menu that is closed is often kept so.
+ * In doubt it says no, as with a label, which can be pressed instead.
+ */
+function reaching({ nodes, layout }, strings, ratio) {
+  const drawn = new Map(layout.nodeIndex.map((i, at) => [i, at]));
+  const styleOf = (i, which) => strings[layout.styles[drawn.get(i)]?.[which]] ?? '';
+  const tagOf = i => strings[nodes.nodeName[i]]?.toUpperCase();
+  const attribute = (i, name) => {
+    const list = nodes.attributes[i] ?? [];
+    for (let at = 0; at < list.length; at += 2) if (strings[list[at]].toLowerCase() === name) return strings[list[at + 1]];
+    return null;
+  };
+  const labelled = new Set();
+  // An axis that is `visible` beside one that is not has `clip` there, which cuts only one way.
+  const cutsOff = i => ![2, 3].some(which => /^(visible)?$/.test(styleOf(i, which)));
+  let isFromRight = false;
+  /** Whether the body scrolls by itself and not with the window. */
+  let isBodyOwn = false;
+  nodes.nodeName.forEach((_, i) => {
+    const tag = tagOf(i);
+    if (tag === 'LABEL') labelled.add(attribute(i, 'for'));
+    if (tag !== 'HTML' && tag !== 'BODY') return;
+    isFromRight ||= styleOf(i, 4) === 'rtl' || /-rl$/.test(styleOf(i, 5));
+    if (tag === 'HTML') isBodyOwn = cutsOff(i);
+  });
+  labelled.delete(null);
+  const parents = nodes.parentIndex ?? [];
+  /** As much as a press needs, see `pointsOf` in aim.js. */
+  const isLarge = ([, , width, height]) => width > ratio && height > ratio;
+  return start => {
+    if (labelled.has(attribute(start, 'id'))) return false;
+    let box = layout.bounds[drawn.get(start)] ?? [0, 0, 0, 0];
+    let isGone = !isLarge(box);
+    // Chrome gives what it has not drawn yet no size, and draws it once it comes near.
+    const isLate = isGone;
+    let position = styleOf(start, 1);
+    for (let i = parents[start]; i >= 0; i = parents[i]) {
+      const tag = tagOf(i);
+      if (tag === 'LABEL' || tag === 'SVG' || (isLate && styleOf(i, 6) === 'auto')) return false;
+      // What they cut off is cut off by the window.
+      if (isGone || !drawn.has(i) || tag === 'HTML' || (tag === 'BODY' && !isBodyOwn)) continue;
+      // Such an element is placed, and cut off, by one further out.
+      const own = styleOf(i, 1);
+      if (position === 'fixed' || (position === 'absolute' && own === 'static')) continue;
+      position = own;
+      if (!cutsOff(i)) continue;
+      // Scrolling can bring it to any place in there, but not out of it.
+      box = layout.bounds[drawn.get(i)];
+      isGone = !isLarge(box);
+    }
+    const [x, y, width, height] = box;
+    return isGone || y + height <= ratio || (!isFromRight && x + width <= ratio);
+  };
 }
 
 /** What the secret fields of one frame contain. */
@@ -367,8 +429,14 @@ export function compact(ax, boxes, view, limits, hide = hidingAll(allSecrets(ax,
           ref: `${frame}:${node.backendDOMNodeId}`, role: role ?? node.role?.value ?? '', name, value: null,
           rect: box.rect, enabled: property(node, 'disabled') !== true, secret: box.secret,
         };
-        const isSeen = !!seen && isIn(box.rect, seen);
-        const add = list => list.push({ item, isSeen });
+        // A field is filled in wherever it is.
+        if (role && role !== 'Image' && !HAS_VALUE.has(role) && box.isAway()) item.away = true;
+        const isSeen = !item.away && !!seen && isIn(box.rect, seen);
+        const add = list => {
+          // Its number in the document, as what is in view is taken first.
+          item.place = list.length;
+          list.push({ item, isSeen });
+        };
         if (role) {
           if (!box.secret) item.value = valueOf(node, role);
           if (role !== 'Image' || name) add(found.controls);
@@ -407,10 +475,12 @@ export function compact(ax, boxes, view, limits, hide = hidingAll(allSecrets(ax,
     return taken;
   };
   const controls = take(found.controls, limits.controls);
+  // Then which are kept changes with scrolling, and so does the number of each.
+  const isCut = leftOut > 0;
   tellRows(controls, rows, hide, common);
   const texts = take(found.texts, limits.texts, limits.characters);
   const areas = take(found.areas, limits.areas);
-  return { controls, texts, areas, left_out: leftOut };
+  return { controls, texts, areas, left_out: leftOut, ...(isCut && { controls_cut: true }) };
 }
 
 // --- Asking Chrome for it
@@ -527,7 +597,7 @@ function allowing(sites) {
 function reading(tab, all, view) {
   const place = placing(tab, all, view);
   const snapshot = once(session =>
-    command(tab, { session }, 'DOMSnapshot.captureSnapshot', { computedStyles: [MASK] }));
+    command(tab, { session }, 'DOMSnapshot.captureSnapshot', { computedStyles: STYLES }));
   return async frame => {
     const [{ ratio }, { nodes }, shot, at] = await Promise.all([
       view,
