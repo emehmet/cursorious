@@ -60,6 +60,21 @@ test('after a disconnect one alarm is set', async () => {
   assert.equal(alarms.length, 1);
 });
 
+test('a port that was answered is tried again soon, and only once', async () => {
+  await start();
+  port.onMessage.fire({ event: 'connected' });
+  const first = port;
+  closePort();
+  assert.equal(port, first, 'not at once');
+  await until('a new port', () => port !== first);
+  // Nobody has answered this one, so only the alarm is left.
+  const second = port;
+  closePort();
+  await new Promise(done => setTimeout(done, 1300));
+  assert.equal(port, second);
+  assert.equal(alarms.length, 2);
+});
+
 test('a new port counts stops from the beginning', async () => {
   await start();
   await ask('stop', { stop: 3 });

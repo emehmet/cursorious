@@ -40,6 +40,7 @@ const handle = {
     windows.tellShown();
   },
   closed: () => tabs.releaseAll(),
+  again: () => start(),
   run(command) {
     if (!Object.hasOwn(commands, command.cmd)) throw new Error(`Unknown command: ${command.cmd}`);
     tabs.tellEarlier(command.tab);

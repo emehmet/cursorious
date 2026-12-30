@@ -1,7 +1,10 @@
 //! What the user has allowed one client in Chrome.
-use super::channel::Failure;
+use super::{channel::Failure, page::Known};
 use crate::{ax::alias_target, stop};
-use std::{collections::HashSet, fmt};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+};
 use url::Url;
 
 /// An address of the web, in the form in which it is asked for and opened. The
@@ -149,6 +152,8 @@ pub struct Allowed {
     pub own: HashSet<u32>,
     /// The user has switched the questions off. Read anew for every call.
     pub all: bool,
+    /// The texts of every tab as this client was told them last.
+    pub told: HashMap<u32, Known>,
 }
 impl Allowed {
     pub fn renew(&mut self, ticket: u64) {

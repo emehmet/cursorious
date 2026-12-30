@@ -332,7 +332,11 @@ their sites, `do` with `"new"` and `"url"` opens one behind yours, and a number 
 works with that tab. `{"go": "https://…"}` opens another page in it. Menus and dragging do
 not work in a tab. When several controls of a page have the same name, each comes with the
 text of its row, and goes by that: `{"press": "Delete (in \"Buy milk\")"}`. `still_loading`
-says that the page is not done yet.
+says that the page is not done yet. Equal controls that follow each other are one entry, such as
+`Show#1 to #40`, and `{"press": "Show#7"}` presses the seventh. `(out of reach)` stands behind a
+control that nothing can bring into view, as in a menu that is closed. Once the agent has been
+told a large page, `do` gives `texts_changed` instead of `texts`: what is new and what is gone,
+each with the text in front of it. `look` always gives all texts.
 
 When an application has several windows, the answer lists their titles under
 `windows`. Both tools take `"window": "notes.txt"` to work with one of them. Text
@@ -448,7 +452,8 @@ documentation and have not been tried by us.
 
 Several agents can be connected at the same time. One call runs at a time: a call of another
 agent waits up to 20 seconds for its turn, and is then told how long the running one has
-taken. A stop also ends the calls that wait.
+taken. A stop also ends the calls that wait. If the connection to Chrome has ended a moment ago,
+as when Chrome starts again, a call waits up to 10 seconds for it before it begins.
 
 The menu also shows the version. A click on it opens the latest release in your browser.
 Cursorious does not look for updates itself.

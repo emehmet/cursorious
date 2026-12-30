@@ -15,7 +15,7 @@ use std::{
     fmt, io,
     path::Path,
     sync::{
-        atomic::{AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
         Arc, Condvar, Mutex, MutexGuard, Weak,
     },
     time::{Duration, Instant},
@@ -43,6 +43,9 @@ const MOST_WAITING: usize = 200;
 const WANTED: Duration = Duration::from_secs(5);
 /// A tab that comes up this soon after a click was brought up by the user.
 const SWITCH: Duration = Duration::from_secs(1);
+
+/// A connection that has ended so recently usually comes back by itself.
+const RECENT: Duration = Duration::from_secs(60);
 
 /// Why there is no answer.
 #[derive(Debug, PartialEq)]
@@ -172,6 +175,8 @@ static CHANNELS: Mutex<Vec<Arc<Channel>>> = Mutex::new(Vec::new());
 /// The place of a tab is its number minus one. Nothing is ever removed, so no
 /// number comes twice.
 static TABS: Mutex<Vec<(Weak<Channel>, i64)>> = Mutex::new(Vec::new());
+/// When a connection ended last by itself, or was expected, and how many there were.
+static LOST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -193,13 +198,39 @@ pub fn for_new_tab() -> Option<Arc<Channel>> {
     best.or(all.first()).cloned()
 }
 
+/// From now on so many connections are expected for a while.
+pub fn expect(count: usize) {
+    let mut lost = lock(&LOST);
+    // Those of several profiles end one after the other.
+    let before = lost.filter(|(at, _)| at.elapsed() < RECENT);
+    let count = count.max(before.map_or(0, |(_, count)| count));
+    *lost = Some((Instant::now(), count));
+}
+/// The user has ended it, so nothing comes back.
+pub fn expect_none() {
+    *lock(&LOST) = None;
+}
+/// Whether there are fewer than a moment ago.
+pub fn is_one_missing() -> bool {
+    let lost = lock(&LOST).filter(|(at, _)| at.elapsed() < RECENT);
+    lost.is_some_and(|(_, count)| all().len() < count)
+}
+/// Whether there is none, but may be one again in a moment.
+pub fn is_coming_back() -> bool {
+    all().is_empty() && is_one_missing()
+}
+
 /// Why `all` is empty, for the agent.
 pub fn why_none() -> &'static str {
     let chrome = ns_string!("com.google.Chrome");
-    missing(!NSRunningApplication::runningApplicationsWithBundleIdentifier(chrome).is_empty())
+    let is_running =
+        !NSRunningApplication::runningApplicationsWithBundleIdentifier(chrome).is_empty();
+    missing(is_running, is_coming_back())
 }
-fn missing(is_chrome_running: bool) -> &'static str {
-    if is_chrome_running {
+fn missing(is_chrome_running: bool, is_coming_back: bool) -> &'static str {
+    if is_chrome_running && is_coming_back {
+        "The connection to Chrome was interrupted a moment ago and is not back yet, as when Chrome or Cursorious starts again. Nothing was done. Send this again in half a minute. If it is still missing then, ask the user to choose “Connect Chrome…” in the Cursorious menu."
+    } else if is_chrome_running {
         "The Cursorious extension is not connected. Ask the user to choose “Connect Chrome…” in the Cursorious menu."
     } else {
         "Chrome is not running."
@@ -224,6 +255,13 @@ pub fn find_tab(number: u32) -> Option<(Arc<Channel>, i64)> {
     let channel = channel.upgrade()?;
     let is_gone = lock(&channel.state).gone;
     (!is_gone).then_some((channel, tab))
+}
+
+/// Whether there was a tab with this number, over a connection that has ended.
+pub fn has_ended(number: u32) -> bool {
+    let place = number.checked_sub(1).map(|place| place as usize);
+    let known = place.and_then(|place| lock(&TABS).get(place).cloned());
+    known.is_some_and(|(channel, _)| channel.upgrade().is_none_or(|c| c.is_gone()))
 }
 
 /// The answer to one request.
@@ -279,6 +317,8 @@ pub struct Channel {
     news: Condvar,
     /// The user has disconnected Chrome.
     closed: Notify,
+    /// The user wants its end, here or on the page of the extension.
+    is_wanted: AtomicBool,
 }
 
 /// A call works in this tab as long as this exists.
@@ -459,6 +499,7 @@ impl Channel {
 
     /// The bridge ends with it, and the extension lets every tab go.
     pub fn close(&self) {
+        self.is_wanted.store(true, SeqCst);
         self.closed.notify_one();
     }
 
@@ -478,6 +519,9 @@ impl Channel {
         let Some(event) = message["event"].as_str().map(String::from) else {
             return self.answered(&mut message);
         };
+        if event == "bye" {
+            return self.is_wanted.store(true, SeqCst);
+        }
         if event == "visible" {
             return self.came_up(&message);
         }
@@ -596,7 +640,15 @@ fn refusal(hello: &Value) -> Option<String> {
 struct Open(Arc<Channel>);
 impl Drop for Open {
     fn drop(&mut self) {
-        lock(&CHANNELS).retain(|c| !Arc::ptr_eq(c, &self.0));
+        let left = {
+            let mut all = lock(&CHANNELS);
+            all.retain(|c| !Arc::ptr_eq(c, &self.0));
+            all.len()
+        };
+        match self.0.is_wanted.load(SeqCst) {
+            true => expect_none(),
+            false => expect(left + 1),
+        }
         let mut state = lock(&self.0.state);
         state.gone = true;
         // Nobody could tell Chrome what the user says to them.
@@ -643,6 +695,7 @@ async fn client(stream: UnixStream, owner: u32) -> Option<()> {
         state: Mutex::default(),
         news: Condvar::new(),
         closed: Notify::new(),
+        is_wanted: AtomicBool::new(false),
     });
     let _open = Open(channel.clone());
     lock(&CHANNELS).push(channel.clone());
@@ -1461,8 +1514,43 @@ pub mod tests {
     }
 
     #[test]
+    fn only_an_end_nobody_wanted_is_waited_for() {
+        let place = Place::new();
+        let end = |mut chrome: Fake, how: &dyn Fn(&mut Fake)| {
+            how(&mut chrome);
+            let channel = chrome.channel.clone();
+            drop(chrome);
+            wait_for("it ends", || channel.is_gone());
+        };
+        // `gone` is set right after this.
+        end(place.chrome(), &|_| {});
+        assert!(is_coming_back());
+        end(place.chrome(), &|chrome| chrome.channel.close());
+        assert!(!is_coming_back());
+        end(place.chrome(), &|_| {});
+        end(place.chrome(), &|chrome| {
+            chrome.send(json!({"event": "bye"}));
+            let channel = chrome.channel.clone();
+            wait_for("it is heard", || channel.is_wanted.load(SeqCst));
+        });
+        assert!(!is_coming_back());
+
+        // Of two profiles one is back earlier.
+        let (one, other) = (place.chrome(), place.chrome());
+        end(one, &|_| {});
+        end(other, &|_| {});
+        let _one = place.chrome();
+        assert!(!is_coming_back() && is_one_missing());
+        let _other = place.chrome();
+        assert!(!is_one_missing());
+    }
+
+    #[test]
     fn a_missing_channel_says_what_to_do() {
-        assert_eq!(missing(false), "Chrome is not running.");
-        assert!(missing(true).contains("“Connect Chrome…”"));
+        for is_coming_back in [true, false] {
+            assert_eq!(missing(false, is_coming_back), "Chrome is not running.");
+            assert!(missing(true, is_coming_back).contains("“Connect Chrome…”"));
+        }
+        assert!(missing(true, true).contains("Send this again"));
     }
 }

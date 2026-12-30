@@ -184,9 +184,9 @@ const agent = {
   },
   /** What the user says, as `[part of the question, answer, milliseconds]`. */
   say: (...all) => fs.writeFileSync(answers, JSON.stringify(all.map(([part, says, after = 0]) => [part, says, after]))),
-  /** Every question so far. */
+  /** Every question so far, without one that is just being written. */
   asked: () => (fs.existsSync(`${folder}/answers.asked`) ? fs.readFileSync(`${folder}/answers.asked`, 'utf8') : '')
-    .split('\n').filter(Boolean).map(line => JSON.parse(line)),
+    .split('\n').slice(0, -1).map(line => JSON.parse(line)),
 };
 const sockets = ['mcp', 'chrome'].map(one => path.join(folder, `${one}.sock`));
 /** The application of one test, before the extension looks for it. */

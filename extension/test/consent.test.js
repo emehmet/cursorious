@@ -46,6 +46,8 @@ test('taking the yes back ends the connection and lets the tabs go', async () =>
   await until('the page load', () => methods(7).includes('Page.navigate'));
   await say(false);
   assert.ok(!mine.isOpen);
+  // Or the application would wait for it to come back.
+  assert.deepEqual(sent.at(-1), { event: 'bye' });
   await until('the tab is let go', () => !attached.has(7));
   go();
   // What still comes from it does nothing.

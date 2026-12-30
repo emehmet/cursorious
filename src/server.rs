@@ -38,6 +38,11 @@ const MOST_LINES: usize = 100;
 /// So long a call waits for those of other clients. Together with a call of usual length
 /// this is less than the minute after which many clients give up.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// How long a call waits for a connection to Chrome that has just ended. The extension
+/// tries it again after a second, see link.js.
+const COMES_BACK: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 10_000 });
+/// And then for those of the other profiles, a little longer than `RETRY` in bridge.rs.
+const OTHERS_COME: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 2200 });
 
 /// The name and the bundle identifier of the only application with tabs.
 const CHROME: (&str, &str) = ("Google Chrome", "com.google.Chrome");
@@ -91,6 +96,8 @@ struct Requests(std::sync::Mutex<Open>, Notify);
 struct Open {
     /// By the id, as it was sent.
     all: HashMap<String, Sent>,
+    /// Something was taken back, and then nobody reads its answer.
+    has_lost: bool,
     /// The one that is handled now, and whether it has had the turn.
     now: Option<(String, bool)>,
     /// When the last call that had the turn ended.
@@ -138,8 +145,13 @@ impl Requests {
             if let Some(sent) = self.open().all.get_mut(&id) {
                 sent.is_back = true;
             }
+            self.open().has_lost = true;
             self.1.notify_waiters();
         }
+    }
+    /// Whether the client may not have seen an answer since this was asked last.
+    fn may_have_lost(&self) -> bool {
+        std::mem::take(&mut self.open().has_lost)
     }
     fn end(&self) {
         self.open().is_over = true;
@@ -325,7 +337,7 @@ fn tools() -> Value {
         {"name":"look","description":"Read one application's front window as text: title, size in points, displayed text, control names with their current values, named areas, the filled cells of a LibreOffice sheet, the address of a web page, and the menus of the menu bar. Fast, takes no screenshot and does not bring the window forward. An application that describes nothing, such as GnuCash, is read with text recognition instead; every text then comes with its position. The application has to be running.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":look_tab,"positions":positions,"image":image}},
          "annotations":{"readOnlyHint":true}},
-        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. unchanged in it means that the window or page reads as it did before; something may still have been drawn or sent in the background. still_loading means that a page in a tab is not done yet. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. In a long list of files, as in the Finder, rows_left_out counts the rows that are not in view: press, double_click or right_click such a file by its exact name, which scrolls to it, or use scroll. Add #2 to a name for the second control with that name. In a tab, controls with the same name are given with the text of their row, such as Delete (in \"Buy milk\"): send that whole name. One without a name is given as look shows it, here and in fill: \"[TextField]\" or \"[PopUpButton]#2\"; such a number can change when controls come or go.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button and checks the result. A TextArea also takes \\n, which presses no Return here. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. So do {\"right_click\":\"notes.txt\"}, which opens the menu of what is there and needs the window in front, {\"cmd_click\":\"b.txt\"}, which chooses one more, and {\"shift_click\":\"c.txt\"}, which chooses all up to there. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move, drag_to, pressing a pop-up button and some other steps need the window in front. Just send them: Cursorious asks the user itself when it comes to such a step, and then goes on there. If the user says no, the steps before it have run; do not send it again unless they tell you to.",
+        {"name":"do","description":"Run steps in one application, in order, then return what look returns. Send everything you can predict in ONE call. Waits are not needed: steps wait for the names they use, and the answer comes when the window has stopped changing. unchanged in it means that the window or page reads as it did before; something may still have been drawn or sent in the background. still_loading means that a page in a tab is not done yet. Once you have been told a large page in a tab, do gives texts_changed instead of texts: for each place the text in front of it (after), what is new there and what is gone. All other texts are as before, and look gives all of them. Stops at the first problem, says which step, and shows the window as it is then.\nEach step is an object with one key:\n{\"press\":[\"All Clear\",\"4\",\"Add\"]} presses controls by exact name, also while they move. A displayed text works too; in a list this selects its row. In a long list of files, as in the Finder, rows_left_out counts the rows that are not in view: press, double_click or right_click such a file by its exact name, which scrolls to it, or use scroll. Add #2 to a name for the second control with that name. In a tab, controls with the same name are given with the text of their row, such as Delete (in \"Buy milk\"): send that whole name. Several equal ones that follow each other are one entry, such as Show#1 to #40 or [CheckBox]#1 to #5 = \"off\": send Show#7 or [CheckBox]#2. (out of reach) marks one in a part of the page that is closed, such as a menu: open that part first. One without a name is given as look shows it, here and in fill: \"[TextField]\" or \"[PopUpButton]#2\"; such a number can change when controls come or go.\n{\"fill\":{\"Full name\":\"Ada\",\"Seats\":\"4\"}} replaces the content of text fields by name, or picks the item of a pop-up button and checks the result. A TextArea also takes \\n, which presses no Return here. Prefer it to click and type. In LibreOffice it writes cells by address, all in one step: {\"fill\":{\"B2\":\"paid\",\"C2\":\"12.50\"}}; a cell with a formula is left alone and named; pressing \"B2\" or the name of a sheet goes there.\n{\"menu\":[\"File\",\"Save\"]} chooses from the menu bar without opening it. An incomplete path such as {\"menu\":[\"Actions\"]} returns what that menu holds. Look there when the window itself offers no way to do something.\n{\"hover\":\"Name\"} or {\"hover\":[x,y]} rests the pointer there to reveal hidden controls. A tooltip appears about 3 seconds later ({\"wait_ms\":3000}) and is only visible in a picture.\n{\"click\":[x,y]} {\"double_click\":[x,y]} also take the name of a control or displayed text. So do {\"right_click\":\"notes.txt\"}, which opens the menu of what is there and needs the window in front, {\"cmd_click\":\"b.txt\"}, which chooses one more, and {\"shift_click\":\"c.txt\"}, which chooses all up to there. In a window read from a picture, a point is not clicked once its line has moved since the picture. {\"drag\":[[x,y],...]} one continuous stroke, or drag and drop. Names work here too: {\"drag\":[\"notes.txt\",\"Archive\"]}. {\"move\":{\"item\":\"Milk\",\"above\":\"Bread\"}} reorders a list, or use \"below\"; send all moves together. {\"drag_to\":{\"from\":[x,y],\"app\":\"TextEdit\",\"to\":[x,y]}} drops on another application; \"to\" is relative to its window.\n{\"type_ring\":{\"center\":[x,y],\"radius\":r,\"items\":[\"12\",\"1\",...]}} clicks and types each item around a circle, clockwise from the top.\n{\"type\":\"text\"} types \\n as Return and \\t as Tab. {\"key\":\"cmd+z\"} (shortcuts use cmd, not ctrl) {\"scroll\":[x,y,lines]} {\"wait_text\":\"Done\"} for something slow {\"wait_ms\":200}\nPoints are relative to the window's top-left corner, in points. The window stays where it is, also behind others: the user keeps their own window, pointer and keyboard, and only cannot click or type in the window you use. hover, drag, move, drag_to, pressing a pop-up button and some other steps need the window in front. Just send them: Cursorious asks the user itself when it comes to such a step, and then goes on there. If the user says no, the steps before it have run; do not send it again unless they tell you to.",
          "inputSchema":{"type":"object","additionalProperties":false,"required":["app"],"properties":{"app":app,"window":window,"tab":do_tab,"url":url,"open":{"type":"boolean","description":"Start the application if it is not running, or ask it for a window if it has none. Steps may be left out then; otherwise they run right after it."},"positions":positions,"image":image,"front":{"type":"boolean","description":"Bring the window to the front from the first step on and use the real pointer and keyboard. This reserves the whole screen, so Cursorious asks the user itself, also when they have switched its other questions off. Usually leave it out, as a step that needs the front asks for it. Only to reach a window on another desktop, or when an answer names it."},"last":{"type":"boolean","description":"Send true with the call that should finish the task. The user then has the window, the tab or the screen back at once. Without it that takes 8 seconds. You may still go on afterwards."},"steps":{"type":"array","minItems":1,"maxItems":hands::MAX_STEPS,"items":{"type":"object","minProperties":1,"maxProperties":1}}}}}
     ]})
 }
@@ -641,6 +653,29 @@ async fn allow_window(
         .map_err(|_| "The call failed unexpectedly.".to_string())?
 }
 
+/// Waits for Chrome if its connection has only just ended. Nothing has begun yet.
+async fn chrome_back(told: &Told, ticket: u64) -> Result<(), String> {
+    if !chrome::channel::is_coming_back() {
+        return Ok(());
+    }
+    let mut until = Instant::now() + COMES_BACK;
+    let mut is_there = false;
+    while Instant::now() < until && chrome::channel::is_one_missing() {
+        if stop::count() != ticket {
+            return Err("Stopped by the user.".into());
+        }
+        if told.requests.is_back() {
+            return Err(TAKEN_BACK.into());
+        }
+        if !is_there && !chrome::channel::all().is_empty() {
+            is_there = true;
+            until = Instant::now() + OTHERS_COME;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
 /// Ends every call: a stop withdraws the permissions, and the user's notes are added.
 async fn finish(
     told: &Told,
@@ -794,6 +829,7 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         }
     }
     if let Some(target) = target {
+        chrome_back(told, ticket).await?;
         if chrome::channel::all().is_empty() {
             return Err(chrome::channel::why_none().into());
         }
@@ -814,6 +850,10 @@ async fn call(state: &State, told: &Told, name: &str, args: Value) -> Result<Val
         };
         if told.requests.is_back() {
             return Err(TAKEN_BACK.into());
+        }
+        if told.requests.may_have_lost() {
+            let mut allowed = told.allowed.lock().unwrap_or_else(|e| e.into_inner());
+            allowed.told.clear();
         }
         let result = chrome::call(told, args, ticket, ask_user).await;
         return finish(told, &mut allowed, CHROME, always, ticket, result).await;
@@ -1984,6 +2024,66 @@ mod tests {
         assert!(result.unwrap_err().starts_with("Stopped by the user."));
         client.list(&mut [&mut chrome]).unwrap();
         assert_eq!(client.asked().len(), 3, "Chrome, the site and Chrome again");
+    }
+
+    #[test]
+    fn a_connection_that_has_just_ended_is_waited_for() {
+        let place = Place::new();
+        let shop = [(7, "https://shop.example/", "Cart")];
+        let client = Client::new(true);
+        let old = {
+            let chrome = Browser::new(&place, &shop);
+            chrome.number(7)
+        };
+        let mut chrome = std::thread::scope(|threads| {
+            let list = threads.spawn(|| client.list(&mut []));
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!list.is_finished());
+            let mut chrome = Browser::new(&place, &shop);
+            let listed = during(&mut [&mut chrome], || list.join().unwrap(), |_, _| false);
+            assert_eq!(listed.unwrap()["tabs"].as_array().unwrap().len(), 1);
+            chrome
+        });
+        // Its tabs have other numbers.
+        let args = json!({"app": "Google Chrome", "tab": old.to_string()});
+        let error = client.call(&mut [&mut chrome], "look", args).unwrap_err();
+        assert!(
+            error.contains("has ended") && error.contains("\"list\""),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn what_an_agent_has_not_seen_is_told_again() {
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[(7, "https://shop.example/", "Cart")]);
+        chrome.texts = (0..200).map(|i| format!("row {i} of the table")).collect();
+        let client = Client::new(true);
+        let tab = chrome.number(7).to_string();
+        let mut texts = |tool: &str, more: Value| {
+            let mut args = json!({"app": "Google Chrome", "tab": tab});
+            if tool == "do" {
+                args["steps"] = json!([{"wait_ms": 1}]);
+            }
+            args.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let seen = client.call(&mut [&mut chrome], tool, args).unwrap();
+            seen["texts"].as_array().map_or(0, Vec::len)
+        };
+        assert_eq!(texts("do", json!({})), 200);
+        assert_eq!(texts("do", json!({})), 0);
+        assert_eq!(texts("look", json!({})), 200);
+        assert_eq!(texts("do", json!({})), 0);
+        // With positions they are something else.
+        assert_eq!(texts("do", json!({"positions": true})), 200);
+        assert_eq!(texts("do", json!({})), 200);
+        // The answer to a call that was taken back is read by nobody.
+        client.told.requests.came(
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}"#,
+        );
+        assert_eq!(texts("do", json!({})), 200);
+        assert_eq!(texts("do", json!({})), 0);
     }
 
     #[test]
