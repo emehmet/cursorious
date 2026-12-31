@@ -4,6 +4,7 @@ import {
   USER, answers, ask, attached, calls, closePort, eventsSent, happens, hold, methods, sent, tabs, settle, show, start, until,
 } from './fake.js';
 import { GUARD } from '../guard.js';
+import { isLeaving } from '../windows.js';
 import { press } from './page.js';
 
 const count = (tab, method) => methods(tab).filter(m => m === method).length;
@@ -305,6 +306,49 @@ test('a tab is closed only behind the user and with nothing unsaved', async () =
   assert.deepEqual(await ask('close', { tab: 7 }), { ok: {} });
   assert.equal(count(7, 'tabs.remove'), 1);
   delete answers['Runtime.evaluate'];
+});
+
+test('an empty tab is closed without a look at it, also when it is not attached', async () => {
+  await start();
+  const { ok: { tab } } = await ask('open', { group: 'Empty' });
+  // One that has shown a page before, or is of somebody else, is looked at.
+  tabs[tab] = { url: 'https://b.example/' };
+  tabs[7] = { url: 'about:blank' };
+  for (const one of [tab, 7]) assert.deepEqual(await ask('close', { tab: one }), { error: 'The tab is not attached.' });
+  // The user has sent it elsewhere, and that page has not come yet.
+  for (const url of [undefined, 'about:blank']) {
+    tabs[tab] = { url, pendingUrl: 'https://b.example/' };
+    assert.deepEqual(await ask('close', { tab }), { error: 'leaving' });
+  }
+  tabs[tab] = { pendingUrl: 'about:blank' };
+  show(tab);
+  await settle();
+  assert.deepEqual(await ask('close', { tab }), { error: 'shown' });
+  show(USER);
+  await settle();
+  assert.deepEqual(await ask('close', { tab }), { ok: {} });
+  assert.deepEqual([count(tab, 'tabs.remove'), count(tab, 'attach')], [1, 0]);
+  delete tabs[tab];
+  delete tabs[7];
+});
+
+test('an empty tab need not answer before it is left', async () => {
+  await start();
+  const { ok: { tab } } = await ask('open', { group: 'Empty' });
+  await ask('attach', { tab });
+  // It goes on being empty when the first address was a download.
+  const urls = remembers('about:blank');
+  answers['Page.navigate'] = () => ({ errorText: 'net::ERR_ABORTED' });
+  assert.deepEqual(await ask('go', { tab, url: 'https://b.example/file' }), { error: 'net::ERR_ABORTED' });
+  const go = hold('Runtime.evaluate');
+  // Where the agent goes itself is nothing of the user.
+  assert.deepEqual([{ pendingUrl: 'https://b.example/file' }, { pendingUrl: 'https://c.example/' }].map(one => isLeaving({ id: tab, ...one })), [false, true]);
+  answers['Page.navigate'] = ({ url }) => void setTimeout(() => urls.push(url), 30);
+  assert.deepEqual(await ask('go', { tab, url: 'https://b.example/' }), { ok: {} });
+  // The page that has come has to answer.
+  assert.deepEqual(await ask('go', { tab, url: 'https://c.example/' }), { error: 'The page does not answer.' });
+  go();
+  assert.deepEqual(urls, ['https://b.example/']);
 });
 
 test('a stop right after go lets nothing through', async () => {
@@ -1093,6 +1137,6 @@ test('open keeps to one group with the name of the agent', async () => {
 test('the list has what the application needs', async () => {
   await start();
   assert.deepEqual(await ask('tabs'), {
-    ok: [{ tab: USER, window: 10, url: 'https://user.example/', title: 'User', active: true }],
+    ok: [{ tab: USER, window: 10, url: 'https://user.example/', title: 'User', active: true, leaving: false }],
   });
 });
