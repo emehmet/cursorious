@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { Worker } from 'node:worker_threads';
-import { ask, attached, calls, hold, looks, methods, port, sent, settle, start, stored, told, until } from './fake.js';
+import { application, ask, attached, calls, hold, looks, methods, port, sent, settle, start, stored, told, until } from './fake.js';
 
 const say = agreed => chrome.storage.local.set({ agreed }).then(settle);
 /** Everything that can wake the service worker. */
@@ -81,19 +81,21 @@ test('only a real yes counts', async () => {
 });
 
 test('the page hears whether the application answers', async () => {
+  application.isThere = false;
   await start();
+  application.isThere = true;
   const state = () => {
     let answer;
     chrome.runtime.onMessage.fire('state', {}, value => (answer = value));
     return answer;
   };
   assert.deepEqual(state(), { isConnected: false });
-  told.length = sent.length = 0;
+  told.length = 0;
   port.onMessage.fire({ event: 'connected' });
   await settle();
   assert.deepEqual(state(), { isConnected: true });
   assert.deepEqual(told, [{ isConnected: true }]);
-  assert.deepEqual(sent, [], 'an event gets no answer');
+  assert.ok(!sent.some(m => 'id' in m), 'an event gets no answer');
   await say(false);
   assert.deepEqual(state(), { isConnected: false });
   assert.deepEqual(told.at(-1), { isConnected: false });

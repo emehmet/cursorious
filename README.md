@@ -134,8 +134,12 @@ named `extension`, and a dialog tells the four steps:
 
 The menu then says "Disconnect Chrome". That ends the connection; to remove the extension
 too, use `chrome://extensions`. While Chrome is closed the menu says "Connect Chrome…"
-again, but there is nothing to set up anew. It needs Chrome 125 or later. After an update of
-Cursorious, restart Chrome once so that it loads the new extension. After the update from
+again, but there is nothing to set up anew. It needs Chrome 125 or later.
+
+After an update of Cursorious the extension takes its new code by itself as soon as it has
+connected again. Versions up to 1.3.2 cannot do that yet: after the update from one of them,
+press the round arrow on the card of Cursorious in `chrome://extensions` once. Restarting
+Chrome is not enough, although the card then shows the new version. After the update from
 version 1.2.0 the page of step 4 opens once too, and nothing is connected until you agree.
 
 **To take your consent back,** click Cursorious in Chrome's "Extensions" menu and press

@@ -628,7 +628,9 @@ fn refusal(hello: &Value) -> Option<String> {
     let theirs = hello["protocol"].as_u64().unwrap_or(0);
     let way = match theirs.cmp(&PROTOCOL) {
         std::cmp::Ordering::Equal => return None,
-        std::cmp::Ordering::Less => "restart Chrome, which then loads the new one",
+        std::cmp::Ordering::Less => {
+            "press the round arrow on its card in chrome://extensions, which loads the new one"
+        }
         std::cmp::Ordering::Greater => "update Cursorious",
     };
     Some(format!(
@@ -1243,11 +1245,11 @@ pub mod tests {
             (json!(2), "Ask the user to update Cursorious."),
             (
                 json!(0),
-                "Ask the user to restart Chrome, which then loads the new one.",
+                "Ask the user to press the round arrow on its card in chrome://extensions, which loads the new one.",
             ),
             (
                 json!(null),
-                "Ask the user to restart Chrome, which then loads the new one.",
+                "Ask the user to press the round arrow on its card in chrome://extensions, which loads the new one.",
             ),
         ] {
             let mut chrome = place.chrome_with(json!({"event": "hello", "protocol": protocol}));

@@ -2360,7 +2360,7 @@ pub mod tests {
         assert!(list["not_listed"][0]
             .as_str()
             .unwrap()
-            .contains("restart Chrome"));
+            .contains("chrome://extensions"));
     }
 
     #[test]
@@ -3021,7 +3021,7 @@ pub mod tests {
         let place = Place::new();
         let _old = place.chrome_with(json!({"event": "hello", "protocol": 0}));
         let error = open_in(&mut []).unwrap_err();
-        assert!(error.contains("restart Chrome"), "{error}");
+        assert!(error.contains("chrome://extensions"), "{error}");
         let mut chrome = Browser::new(&place, &[]);
         open_in(&mut [&mut chrome]).unwrap();
         assert_eq!(chrome.commands()[0], "open");

@@ -35,10 +35,8 @@ const commands = {
 };
 
 const handle = {
-  opened() {
-    tabs.cleanUp();
-    windows.tellShown();
-  },
+  begun: () => tabs.cleanUp(),
+  opened: () => windows.tellShown(),
   closed: () => tabs.releaseAll(),
   again: () => start(),
   run(command) {

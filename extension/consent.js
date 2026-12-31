@@ -6,7 +6,7 @@ import { connect, disconnect, isConnected } from './link.js';
 const PAGE = 'welcome.html';
 
 /**
- * `agreed` is all that is kept. It is missing until the page was opened once, then
+ * `agreed` is all that is kept, besides what renew.js needs. It is missing until the page was opened once, then
  * false until the yes. Its changes come from the page.
  */
 const answer = async () => (await chrome.storage.local.get('agreed')).agreed;
