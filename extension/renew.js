@@ -2,7 +2,7 @@
 // after it was started again and shows the new version. Measured with Chrome 159 and 160.
 
 /** Of this code, not of the folder. The same as in manifest.json. */
-export const VERSION = '1.3.2';
+export const VERSION = '1.3.3';
 /** The version it has begun anew for. Kept until then, so that it tries only once. */
 const TRIED = 'renewed';
 
