@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  alarms, ask, atStart, attached, calls, closePort, eventsSent, happens, hold, leftAtStart, methods, port, sent, settle, start, tabs, tooEarly, until, windowStates,
+  alarms, application, ask, atStart, attached, calls, closePort, eventsSent, folder, happens, hold, leftAtStart, methods, port, sent, settle, show, start, stored, tabs, tooEarly, until, windowStates,
 } from './fake.js';
+import { VERSION } from '../renew.js';
 import { SITE, aim, begin, holdPress } from './page.js';
 
 test('a tab an earlier worker has left attached is let go', () => {
@@ -16,7 +17,7 @@ test('a tab an earlier worker has left attached is let go', () => {
 
 test('the extension greets first and says which tab is shown', async () => {
   await start();
-  assert.deepEqual(sent[0], { event: 'hello', protocol: 1, version: '1.2.0' });
+  assert.deepEqual(sent[0], { event: 'hello', protocol: 1, version: VERSION });
   assert.deepEqual(sent[1], { event: 'visible', tab: 1, before: null, focused: true, opener: null });
 });
 
@@ -62,8 +63,10 @@ test('after a disconnect one alarm is set', async () => {
 
 test('a port that was answered is tried again soon, and only once', async () => {
   await start();
-  port.onMessage.fire({ event: 'connected' });
+  // The ports that ended before this one are tried again too.
+  await new Promise(done => setTimeout(done, 1100));
   const first = port;
+  application.isThere = false;
   closePort();
   assert.equal(port, first, 'not at once');
   await until('a new port', () => port !== first);
@@ -73,6 +76,59 @@ test('a port that was answered is tried again soon, and only once', async () => 
   await new Promise(done => setTimeout(done, 1300));
   assert.equal(port, second);
   assert.equal(alarms.length, 2);
+  application.isThere = true;
+});
+
+test('nothing is sent before the application is there', async () => {
+  application.isThere = false;
+  await start();
+  show(5);
+  await settle();
+  assert.deepEqual(sent, []);
+  application.isThere = true;
+  port.onMessage.fire({ event: 'connected' });
+  await settle();
+  assert.deepEqual(sent.map(m => m.event), ['hello', 'visible']);
+});
+
+test('code that is older than its folder begins anew, and only once', async () => {
+  const reloads = () => calls.filter(c => c.method === 'reload').length;
+  const { version } = folder;
+  assert.equal(VERSION, version, 'renew.js and manifest.json have the same version');
+  await start();
+  assert.equal(reloads(), 0);
+
+  folder.version = '9.0.0';
+  calls.length = 0;
+  closePort();
+  await until('it begins anew', reloads);
+  // No call comes to one that is about to end.
+  assert.deepEqual(sent, []);
+  // If that has not helped, it goes on as it is.
+  const again = async () => {
+    const old = port;
+    closePort();
+    calls.length = 0;
+    chrome.alarms.onAlarm.fire({ name: 'reconnect' });
+    await until('it greets', () => port !== old && sent.length);
+  };
+  await again();
+  assert.deepEqual([reloads(), sent[0].event], [0, 'hello']);
+  // Nor does it begin anew if it cannot note that, or it would do so for ever.
+  folder.version = '9.0.1';
+  const { set } = chrome.storage.local;
+  chrome.storage.local.set = () => Promise.reject(new Error('The disk is full'));
+  await again();
+  chrome.storage.local.set = set;
+  assert.deepEqual([reloads(), sent[0].event], [0, 'hello']);
+  // A folder that cannot be read says nothing.
+  folder.version = undefined;
+  await again();
+  assert.deepEqual([reloads(), stored.renewed], [0, '9.0.0']);
+  // Once both are the same the next version has its try, also the same one again.
+  folder.version = version;
+  await again();
+  assert.deepEqual([reloads(), stored.renewed], [0, undefined]);
 });
 
 test('a new port counts stops from the beginning', async () => {

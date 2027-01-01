@@ -56,9 +56,18 @@ chrome.windows.onRemoved.addListener(window => {
   if (front === window) front = null;
 });
 
+/** Tabs opened here that still have the empty page they began with, and where the agent goes from there. */
+export const begun = new Map();
+const isBlank = url => !url || url === EMPTY;
+/** The user has sent an empty tab somewhere, and that page has not come yet. */
+export const isLeaving = ({ id, url, pendingUrl }) =>
+  isBlank(url) && !isBlank(pendingUrl) && pendingUrl !== begun.get(id);
+/** Nobody can have done anything there. */
+export const isUntouched = tab => begun.has(tab.id) && isBlank(tab.url) && !isLeaving(tab);
+
 export const list = async () =>
-  (await chrome.tabs.query({})).map(({ id, windowId, url, title, active }) => ({
-    tab: id, window: windowId, url: url ?? '', title: title ?? '', active,
+  (await chrome.tabs.query({})).map(tab => ({
+    tab: tab.id, window: tab.windowId, url: tab.url ?? '', title: tab.title ?? '', active: tab.active, leaving: isLeaving(tab),
   }));
 
 /** In its window. Neither the window nor Chrome comes to the front. */
@@ -73,8 +82,6 @@ export async function show(tab) {
   await chrome.windows.update(windowId, { focused: true, ...(state === 'minimized' && { state: 'normal' }) });
 }
 
-/** Tabs opened here that still have the empty page they began with. */
-export const begun = new Set();
 /** Our groups, by window and name. The user may have one with the same name. */
 const groups = new Map();
 
@@ -88,7 +95,7 @@ export async function open(name, stop) {
     check(stop);
     await group(tab, windowId, name);
     check(stop);
-    begun.add(tab);
+    begun.set(tab, EMPTY);
   } catch (error) {
     // Nobody will hear of it, so it must not stay behind.
     await chrome.tabs.remove(tab).catch(() => {});

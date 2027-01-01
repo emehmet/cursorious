@@ -1,5 +1,6 @@
 // A Chrome that remembers what it was asked for, with the extension loaded.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 const listeners = () => {
   const all = [];
@@ -24,6 +25,9 @@ export const attached = new Set();
 /** Everything sent to the application since the last port was opened. */
 export let sent = [];
 export let port = null;
+/** Whether it runs, so that the bridge finds it. And what is in the folder of the extension. */
+export const application = { isThere: true };
+export const folder = { version: JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url))).version };
 /** What the extension keeps. With the yes from before, unless a test has begun without. */
 export const stored = globalThis.stored ?? { agreed: true };
 /** Whatever tells of tabs that nobody has named. */
@@ -48,6 +52,11 @@ const targets = [{ tabId: 77, attached: true }, { tabId: 78, attached: true }, {
 
 const look = (what, answer) => async () => (looks.push(what), answer());
 
+globalThis.fetch = async url => {
+  assert.equal(url, 'chrome-extension://ours/manifest.json');
+  if (!folder.version) throw new TypeError('Failed to fetch');
+  return { json: async () => ({ version: folder.version }) };
+};
 globalThis.chrome = {
   storage: {
     ...events(['onChanged']),
@@ -68,7 +77,8 @@ globalThis.chrome = {
     ...events(['onInstalled', 'onStartup', 'onMessage']),
     openOptionsPage: () => note('openOptionsPage'),
     sendMessage: async message => void told.push(message),
-    getManifest: () => ({ version: '1.2.0' }),
+    getURL: path => `chrome-extension://ours/${path}`,
+    reload: () => note('reload'),
     connectNative(host) {
       assert.equal(host, 'io.github.emehmet.cursorious');
       sent = [];
@@ -79,6 +89,7 @@ globalThis.chrome = {
       };
       // The one who ends it hears nothing of it.
       mine.disconnect = () => (mine.isOpen = false);
+      if (application.isThere) queueMicrotask(() => mine.onMessage.fire({ event: 'connected' }));
       return (port = mine);
     },
   },

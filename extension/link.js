@@ -1,5 +1,7 @@
 // The port to Cursorious. Chrome starts the bridge for it, which waits until
 // the application runs and ends together with it.
+import { renew, VERSION } from './renew.js';
+
 const HOST = 'io.github.emehmet.cursorious';
 /** What the application has to speak, see channel.rs. */
 const PROTOCOL = 1;
@@ -10,6 +12,8 @@ const SOON = 1000;
 let port = null;
 /** Whether the application is at the other end, not only the bridge. */
 let isAnswered = false;
+/** Whether the application knows of this port. The greeting has to come first. */
+let isGreeted = false;
 export const isConnected = () => isAnswered;
 /**
  * The highest `stop` seen. Every port counts on from here, so what an earlier
@@ -42,8 +46,8 @@ function tellPage(isNow) {
 /** The page a new tab begins with. */
 export const EMPTY = 'about:blank';
 
-/** An event for the application. Without a port nobody wants to know. */
-export const send = message => post(port, message);
+/** An event for the application. Before it is greeted nobody wants to know. */
+export const send = message => isGreeted && post(port, message);
 function post(to, message) {
   try {
     to?.postMessage(message);
@@ -53,8 +57,9 @@ function post(to, message) {
 }
 
 /**
- * `handle` has `opened()`, `closed()`, `again()` and `run(command)`. Commands run side
- * by side. Does nothing while there is a port. `again` connects if that is still wanted.
+ * `handle` has `begun()`, `opened()` once the application is there, `closed()`, `again()`
+ * and `run(command)`. Commands run side by side. Does nothing while there is a port.
+ * `again` connects if that is still wanted.
  */
 export function connect(handle) {
   if (port) return;
@@ -73,14 +78,21 @@ export function connect(handle) {
   mine.onMessage.addListener(async message => {
     if (port !== mine) return;
     // From the bridge, see bridge.rs.
-    if (message.event === 'connected') return tellPage(true);
+    if (message.event === 'connected') {
+      // Not greeted before, or a call that has waited for us would be interrupted.
+      // If that fails, as with a full disk, the code it has is better than none.
+      if ((await renew().catch(() => false)) || port !== mine) return;
+      isGreeted = true;
+      send({ event: 'hello', protocol: PROTOCOL, version: VERSION });
+      handle.opened();
+      return tellPage(true);
+    }
     const stop = base + (Number(message.stop) || 0);
     highest = Math.max(highest, stop);
     // An answer belongs to its own port, as every port counts its ids anew.
     post(mine, { id: message.id, ...(await answer(handle, { ...message, stop })) });
   });
-  send({ event: 'hello', protocol: PROTOCOL, version: chrome.runtime.getManifest().version });
-  handle.opened();
+  handle.begun();
 }
 
 /** At once, and not tried again. */
@@ -93,6 +105,7 @@ export function disconnect(handle) {
 }
 function ended(handle) {
   port = null;
+  isGreeted = false;
   highest++;
   tellPage(false);
   handle.closed();

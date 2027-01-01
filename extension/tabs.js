@@ -8,7 +8,7 @@ import {
   ACTIVE, SOON, answerDialog, catchAllFiles, catchFiles, dialogCloses, dialogOpens, downloadBegins, filesWanted, isMoving, originOf,
   settleAlone, tellKept, tellOpen, wantsMore, wantsTab,
 } from './wants.js';
-import { begun, isShown } from './windows.js';
+import { begun, isLeaving, isShown, isUntouched } from './windows.js';
 
 const DEBUGGER = '1.3';
 /** Longest wait for a page that may not answer, for example during a dialog. */
@@ -565,16 +565,20 @@ export async function go(tab, address, stop) {
   const state = working(tab);
   const url = web(address);
   if (!url) throw new Error('Only http and https addresses can be opened.');
-  // Whether Chrome itself would ask, for every frame. A press is not looked at like
-  // this: a page that then stays would have heard for nothing that it is left.
-  const asks = await everywhere(state, WOULD_ASK, undefined, SLOW);
-  check(stop);
-  if (asks.includes(true)) throw new Error('unsaved');
-  // It may have something to lose as well.
-  if (asks.includes(undefined)) throw new Error('The page does not answer.');
   // What the user can go back to stays, also in a tab opened here.
   const isNew = begun.has(tab) && (await history(tab))?.isEmpty;
   check(stop);
+  // The empty page has nothing to lose, and on a busy Mac it may take long to say so.
+  if (isNew) begun.set(tab, url);
+  else {
+    // Whether Chrome itself would ask, for every frame. A press is not looked at like
+    // this: a page that then stays would have heard for nothing that it is left.
+    const asks = await everywhere(state, WOULD_ASK, undefined, SLOW);
+    check(stop);
+    if (asks.includes(true)) throw new Error('unsaved');
+    // It may have something to lose as well.
+    if (asks.includes(undefined)) throw new Error('The page does not answer.');
+  }
   const { errorText } = await command(tab, null, 'Page.navigate', { url });
   // A page that could not be loaded is in the history as well.
   if (isNew) await forgetEmpty(tab);
@@ -584,13 +588,18 @@ export async function go(tab, address, stop) {
 /**
  * For a tab that was opened here, which only the application knows. It stays attached
  * meanwhile, so whatever the page still asks does not come up in front of the user.
+ * One that has never shown a page needs neither, as nobody can have done anything there.
  */
 export async function close(tab, stop) {
-  const state = working(tab);
-  const asks = await everywhere(state, ASKS, undefined, SLOW);
+  const now = await chrome.tabs.get(tab);
+  if (isLeaving(now)) throw new Error('leaving');
+  if (!isUntouched(now)) {
+    const asks = await everywhere(working(tab), ASKS, undefined, SLOW);
+    check(stop);
+    if (asks.includes(true)) throw new Error('unsaved');
+    if (asks.some(one => one !== false)) throw new Error('The page does not answer.');
+  }
   check(stop);
-  if (asks.includes(true)) throw new Error('unsaved');
-  if (asks.some(one => one !== false)) throw new Error('The page does not answer.');
   // The user has gone there, or has nothing else open in that window.
   if (isShown(tab)) throw new Error('shown');
   await chrome.tabs.remove(tab);

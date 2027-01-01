@@ -18,7 +18,8 @@ The extension does nothing before you agree on its own page. After that it uses:
   begins, or that you are typing, so that the agent can wait for you.
 
 It uses this for one purpose: to let your agent read and use the tabs you allow. It keeps only
-whether you have agreed. It loads no code from the internet, and it does not read cookies.
+whether you have agreed and, for a moment after an update, the number of the new version. It loads no
+code from the internet, and it does not read cookies.
 
 ## Where it goes
 

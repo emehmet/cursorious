@@ -76,7 +76,17 @@ const SITE_SHOWN: &str =
     "There is no picture, as the page shows a frame of another site that is not allowed.";
 const SECRET_SHOWN: &str =
     "There is no picture while a filled secret field, such as a password, a code or a card, or its content can be seen.";
+/// The page a new tab begins with.
+const EMPTY: &str = "about:blank";
 const NO_PAGE: &str = "This tab shows no page of the web, and only those can be used in a tab. For a PDF or a file from the disk, call without tab.";
+
+/// For a tab of the agent whose first page has not come, as when it was a download or the
+/// user has said no.
+const STILL_EMPTY: &str = "This tab of yours is still empty, as no page has come. Begin with {\"go\":\"https://…\"}, or close it with {\"close_tab\":true}.";
+
+/// Of another page than the agent has sent it to.
+const LEAVING: &str =
+    "Another page is loading in this tab, which the user may have opened. Look again in a moment.";
 
 pub enum Target {
     List,
@@ -431,6 +441,10 @@ struct Listed {
     tab: i64,
     url: String,
     title: String,
+    /// It is empty, and the user has sent it to a page that has not come yet. An older
+    /// extension does not say so.
+    #[serde(default)]
+    leaving: bool,
 }
 /// Every call begins with this or with a new tab, and nothing is attached then. So
 /// what has happened before is over.
@@ -552,10 +566,30 @@ fn use_tab(
     let tabs = tabs_of(&channel, allowed.ticket).map_err(|e| e.to_string())?;
     let tab = tabs.into_iter().find(|t| t.tab == chrome_tab);
     let tab = tab.ok_or_else(gone)?;
-    let site = Site::of(&tab.url).map_err(|_| NO_PAGE)?;
+    // Chrome says nothing of the empty page until it is there.
+    let is_empty = ["", EMPTY].contains(&&*tab.url) && allowed.own.contains(&number);
+    if is_empty && tab.leaving {
+        return Err(LEAVING.into());
+    }
+    let first = args.steps.as_ref().and_then(|steps| steps.first());
+    // Where it goes first counts for one without a page.
+    let address = match (is_empty, first) {
+        (false, _) => None,
+        (true, Some(Step::Go(address))) => Some(web(address)?),
+        (true, Some(Step::CloseTab(_))) => {
+            return close_empty(&channel, chrome_tab, number, allowed)
+        }
+        (true, _) => return Err(STILL_EMPTY.into()),
+    };
+    let site = match &address {
+        Some(url) => Site::from(url),
+        None => Site::of(&tab.url).map_err(|_| NO_PAGE)?,
+    };
     let of = channel.clone();
     questions.until(Arc::new(move || of.is_gone()));
-    allowed.site(&site, || questions.site(&site, None))?;
+    allowed.site(&site, || {
+        questions.site(&site, address.as_ref().map(Url::as_str))
+    })?;
     if args.steps.is_some() {
         let title = match quoted(&tab.title, 80).is_empty() {
             true => site.to_string(),
@@ -572,6 +606,43 @@ fn use_tab(
         stay: &stay,
     };
     work(tab, questions, client, None, args)
+}
+
+/// Nothing of it is looked at, and no site is there to ask for.
+fn close_empty(
+    channel: &Channel,
+    chrome_tab: i64,
+    number: u32,
+    allowed: &mut Allowed,
+) -> Result<Value, String> {
+    let ticket = allowed.ticket;
+    let ask = |cmd, limit| {
+        let args = json!({"tab": chrome_tab});
+        let answer = channel.request(ticket, cmd, args, limit, &mut |_| Ok(()));
+        answer.map_err(|e| e.to_string())
+    };
+    let mut result = ask("close", GO);
+    // It has shown a page before, and the extension has to look at what is there now.
+    if result.as_ref().is_err_and(|e| has_let_go(e)) {
+        result = ask("attach", ATTACH).and_then(|_| ask("close", GO));
+        if result.is_err() {
+            let _ = ask("idle", QUICK);
+        }
+    }
+    result.map_err(not_closed)?;
+    allowed.own.remove(&number);
+    allowed.told.remove(&number);
+    Ok(json!({"closed_tab": number}))
+}
+/// What the extension says instead of closing a tab.
+fn not_closed(e: String) -> String {
+    match e.as_str() {
+        "unsaved" => UNSAVED.into(),
+        "shown" => SHOWN.into(),
+        "leaving" => LEAVING.into(),
+        e if e.contains("Unknown command") => TOO_OLD.into(),
+        _ => e,
+    }
 }
 
 /// Chrome may come to the front by itself while the user is elsewhere.
@@ -887,6 +958,9 @@ pub struct Run<'a> {
     earlier: HashSet<String>,
     /// These steps begin on a page that this call has opened.
     is_new_page: bool,
+    /// The agent has gone to a page that was not read yet. Until Chrome shows it, a new
+    /// tab still has its empty one.
+    is_coming: bool,
     /// Questions one yes is enough for.
     agreed: HashSet<String>,
     is_attached: bool,
@@ -940,6 +1014,7 @@ impl<'a> Run<'a> {
             page: None,
             earlier: HashSet::new(),
             is_new_page: false,
+            is_coming: false,
             agreed: HashSet::new(),
             is_attached: false,
             is_over: false,
@@ -1043,6 +1118,7 @@ impl<'a> Run<'a> {
             false => e,
         })?;
         self.tab.site = Site::from(url);
+        self.is_coming = true;
         Ok(())
     }
 
@@ -1173,12 +1249,7 @@ impl<'a> Run<'a> {
         self.is_attached = false;
         if let Err(e) = self.request("close", json!({}), GO) {
             self.is_attached = true;
-            return Err(match e.as_str() {
-                "unsaved" => UNSAVED.into(),
-                "shown" => SHOWN.into(),
-                e if e.contains("Unknown command") => TOO_OLD.into(),
-                _ => e,
-            });
+            return Err(not_closed(e));
         }
         self.tab.allowed.own.remove(&number);
         self.tab.allowed.told.remove(&number);
@@ -1220,9 +1291,10 @@ impl<'a> Run<'a> {
             }
         }
         let before = self.page.clone();
-        // After the address of a new page everything on it is new.
+        // After the address of a new page everything on it is new, also when the first step goes there.
         let is_awaited = steps.iter().any(|s| matches!(s, Step::WaitText(_)));
-        if is_awaited && !self.is_new_page {
+        let is_left = matches!(steps.first(), Some(Step::Go(_)));
+        if is_awaited && !self.is_new_page && !is_left {
             let page = before.clone().or_else(|| self.read().ok());
             self.earlier = page.as_ref().map(controls_of).unwrap_or_default();
         }
@@ -1433,11 +1505,13 @@ impl<'a> Run<'a> {
     /// The page once nothing changes any more. One that never rests as it is then.
     fn settled(&mut self) -> Result<Page, String> {
         let until = self.worked() + LONGEST_REST;
+        let comes = self.worked() + ACT;
         let mut last = None;
         loop {
             let now = match self.read() {
                 // Between two pages.
                 Err(e) if e == READ_CHANGED && self.worked() < until => None,
+                Err(e) if e == NO_PAGE && self.is_coming && self.worked() < comes => None,
                 now => Some(now?),
             };
             match now {
@@ -1850,6 +1924,7 @@ impl<'a> Run<'a> {
             self.show(&site)?;
             // Only with the questions switched off a site can be new here.
             if page.is_read() || !sites.insert(site) {
+                self.is_coming = false;
                 return Ok(page);
             }
             if sites.len() > self.tab.allowed.sites.len() + 3 {
@@ -2360,7 +2435,7 @@ pub mod tests {
         assert!(list["not_listed"][0]
             .as_str()
             .unwrap()
-            .contains("restart Chrome"));
+            .contains("chrome://extensions"));
     }
 
     #[test]
@@ -3021,7 +3096,7 @@ pub mod tests {
         let place = Place::new();
         let _old = place.chrome_with(json!({"event": "hello", "protocol": 0}));
         let error = open_in(&mut []).unwrap_err();
-        assert!(error.contains("restart Chrome"), "{error}");
+        assert!(error.contains("chrome://extensions"), "{error}");
         let mut chrome = Browser::new(&place, &[]);
         open_in(&mut [&mut chrome]).unwrap();
         assert_eq!(chrome.commands()[0], "open");
@@ -3930,6 +4005,179 @@ pub mod tests {
         })
         .unwrap();
         assert_eq!(result["closed_tab"], number);
+        assert!(!client.allowed.own.contains(&number));
+    }
+
+    #[test]
+    fn a_new_tab_whose_page_never_came_is_used_and_closed() {
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[(8, EMPTY, "")]);
+        let mut client = Client::new(|_| true);
+        // As with a download, or when the page does not answer.
+        let fail = |browser: &mut Browser, command: &Value| {
+            let is_go = command["cmd"] == "go";
+            if is_go {
+                browser.fake.fail(command, "net::ERR_ABORTED");
+            }
+            is_go
+        };
+        let open = |client: &mut Client, chrome: &mut Browser| {
+            let target = Target::New(Url::parse(SHOP).unwrap());
+            let error = client.call(chrome, target, Some(vec![]), fail).unwrap_err();
+            let number = chrome.number(50);
+            assert_eq!(error, format!("net::ERR_ABORTED The new tab is {number}."));
+            chrome.heard.clear();
+            client.user.asked.clear();
+            number
+        };
+        let number = open(&mut client, &mut chrome);
+
+        // It says what to do, and nothing is attached.
+        for what in [None, steps(json!([{"press": "Save"}, {"go": NEWS}]))] {
+            let error = client
+                .call(&mut chrome, Target::Number(number), what, |_, _| false)
+                .unwrap_err();
+            assert_eq!(error, STILL_EMPTY);
+        }
+        assert_eq!(chrome.commands(), ["tabs", "tabs"]);
+        // The site is asked for with its address, before anything is attached.
+        chrome.heard.clear();
+        let go = || steps(json!([{"go": NEWS}, {"wait_ms": 1}]));
+        let page = client
+            .call(&mut chrome, Target::Number(number), go(), |_, _| false)
+            .unwrap();
+        assert_eq!(page["tab"], number);
+        assert_eq!(
+            client.user.asked,
+            [format!("site https://news.example {NEWS}")]
+        );
+        assert_eq!(chrome.commands()[..3], ["tabs", "attach", "go"]);
+
+        // It is closed without a question, a site or an attachment.
+        let number = open(&mut client, &mut chrome);
+        let close = || steps(json!([{"close_tab": true}]));
+        let result = client
+            .call(&mut chrome, Target::Number(number), close(), |_, _| false)
+            .unwrap();
+        assert_eq!(result, json!({"closed_tab": number}));
+        assert_eq!(chrome.commands()[..2], ["tabs", "close"]);
+        assert!(client.user.asked.is_empty() && !client.allowed.own.contains(&number));
+
+        // One of the user stays as it is.
+        let of_user = chrome.number(8);
+        for what in [go(), close()] {
+            let error = client
+                .call(&mut chrome, Target::Number(of_user), what, |_, _| false)
+                .unwrap_err();
+            assert_eq!(error, NO_PAGE);
+        }
+    }
+
+    #[test]
+    fn a_new_page_that_chrome_does_not_show_yet_is_waited_for() {
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[]);
+        let mut client = Client::that_may(SHOP);
+        let mut reads = 0;
+        let target = Target::New(Url::parse(SHOP).unwrap());
+        let what = steps(json!([{"press": "Save"}]));
+        let late = |browser: &mut Browser, command: &Value| {
+            reads += usize::from(command["cmd"] == "read");
+            match (command["cmd"].as_str().unwrap(), reads) {
+                ("go", _) => browser.fake.answer(command, json!({})),
+                ("read", 3) => {
+                    browser.go(50, SHOP);
+                    return false;
+                }
+                _ => return false,
+            }
+            true
+        };
+        let page = client.call(&mut chrome, target, what, late).unwrap();
+        assert_eq!(page["url"], SHOP);
+        assert_eq!(chrome.acts(), ["press Save"]);
+
+        // Not for ever.
+        let target = Target::New(Url::parse(SHOP).unwrap());
+        let what = steps(json!([{"press": "Save"}]));
+        let never = |browser: &mut Browser, command: &Value| {
+            let is_go = command["cmd"] == "go";
+            if is_go {
+                browser.fake.answer(command, json!({}));
+            }
+            is_go
+        };
+        let error = client.call(&mut chrome, target, what, never).unwrap_err();
+        assert!(error.starts_with(NO_PAGE), "{error}");
+    }
+
+    #[test]
+    fn an_empty_tab_the_user_has_sent_elsewhere_is_theirs() {
+        let place = Place::new();
+        for url in ["", EMPTY] {
+            let mut chrome = Browser::new(&place, &[(7, url, "")]);
+            let number = chrome.number(7);
+            let mut client = Client::new(|question| panic!("{question}"));
+            client.allowed.own.insert(number);
+            let close = || steps(json!([{"close_tab": true}]));
+            let go = steps(json!([{"go": NEWS}]));
+            for what in [None, close(), go] {
+                let error = client
+                    .call(
+                        &mut chrome,
+                        Target::Number(number),
+                        what,
+                        |browser, command| {
+                            let list =
+                                json!([{"tab": 7, "url": url, "title": "", "leaving": true}]);
+                            browser.fake.answer(command, list);
+                            true
+                        },
+                    )
+                    .unwrap_err();
+                assert_eq!(error, LEAVING);
+            }
+            let result = client.call(&mut chrome, Target::Number(number), close(), |_, _| false);
+            assert_eq!(result.unwrap()["closed_tab"], number);
+        }
+    }
+
+    #[test]
+    fn an_empty_tab_that_has_shown_a_page_is_looked_at_before_it_is_closed() {
+        let place = Place::new();
+        let mut chrome = Browser::new(&place, &[(7, EMPTY, "")]);
+        let number = chrome.number(7);
+        let mut client = Client::new(|question| panic!("{question}"));
+        client.allowed.own.insert(number);
+        for (why, says) in [("unsaved", UNSAVED), ("shown", SHOWN), ("", "")] {
+            chrome.heard.clear();
+            let mut is_attached = false;
+            let close = steps(json!([{"close_tab": true}]));
+            let result = client.call(
+                &mut chrome,
+                Target::Number(number),
+                close,
+                |browser, command| {
+                    is_attached |= command["cmd"] == "attach";
+                    let why = match is_attached {
+                        true => why,
+                        false => "The tab is not attached.",
+                    };
+                    let is_no = command["cmd"] == "close" && !why.is_empty();
+                    if is_no {
+                        browser.fake.fail(command, why);
+                    }
+                    is_no
+                },
+            );
+            assert_eq!(chrome.commands()[..4], ["tabs", "close", "attach", "close"]);
+            assert_eq!(result.is_ok(), why.is_empty());
+            if let Err(error) = result {
+                assert_eq!(error, says);
+                assert_eq!(chrome.commands()[4], "idle");
+                assert!(client.allowed.own.contains(&number));
+            }
+        }
         assert!(!client.allowed.own.contains(&number));
     }
 
